@@ -83,6 +83,51 @@ async function runChecks(read, URLCtor = URL) {
   const doc={querySelectorAll:()=>[element({"data-message-role":"user"}),element({"data-author-role":"assistant"}),element({"data-message-role":"system"})]};
   const turns=new Function("document","isCqsUi","isVisible",turnSource+";return getConversationTurns;")(doc,()=>false,()=>true)();
   check("explicit new role attributes recognized without class guessing",turns.length===2&&turns[0].role==="user"&&turns[1].role==="assistant");
+
+  // Synthetic DOM derived from the sanitized 2026-12-04 report.
+  function el(attrs={},children=[],visible=true) {
+    const n={attrs,children,visible,parentElement:null,
+      getAttribute:k=>Object.hasOwn(attrs,k)?attrs[k]:null,
+      hasAttribute:k=>Object.hasOwn(attrs,k),
+      matches(s){return s.split(",").some(q=>{
+        const selector=q.trim();
+        const parts=[...selector.matchAll(/\[([\w-]+)(?:='([^']*)')?\]/g)];
+        if(!parts.length||selector.replace(/\[([\w-]+)(?:='([^']*)')?\]/g,""))return false;
+        return parts.every(([,k,v])=>this.hasAttribute(k)&&(v===undefined||this.getAttribute(k)===v));
+      });},
+      closest(s){for(let p=this;p;p=p.parentElement)if(p.matches(s))return p;return null;},
+      querySelectorAll(s){return this.children.flatMap(c=>[...(c.matches(s)?[c]:[]),...c.querySelectorAll(s)]);}
+    };
+    children.forEach(c=>c.parentElement=n);return n;
+  }
+  const modernFn=new Function("isVisible","isCqsUi",extract(content,"  function getModernTurnEvidence(","  function getAssistantCompletionControl(")+";return getModernTurnEvidence;")(n=>n.visible,()=>false);
+  function modernFixture(status="complete",finalMarker=true) {
+    const body=el({"data-markdown-text-style":"assistant-message"});
+    const final=el(finalMarker?{"data-final-response":"","data-chatgpt-assistant-response":""}:{"data-chatgpt-assistant-response":""},[el({"data-response-body":"fixture"},[body])]);
+    const prompt=el({"data-accepted-prompt-id":"fixture-prompt"},[]);
+    const outer=el({"data-talvt-turn-state":status},[el({},[prompt,final]),el({"data-markdown-copy":"exclude"})]);
+    const transcript=el({"data-rail-chat-transcript":"true"},[el({"data-turn-key":"fixture-turn"},[outer])]);
+    return {body,final,outer,transcript,prompt};
+  }
+  const done=modernFixture();
+  check("real diagnostic structure completes without a legacy Copy control",modernFn(done.body).node===done.final);
+  for(const status of ["running","pending","loading","unknown",""]) {
+    const t=modernFixture(status);
+    check("modern nonterminal state blocks "+(status||"empty"),modernFn(t.body).node===null);
+  }
+  const partial=modernFixture("complete",false);
+  check("complete state without final assistant response is insufficient",modernFn(partial.body).node===null);
+  const hidden=modernFixture();hidden.final.visible=false;
+  check("hidden final response is not completion evidence",modernFn(hidden.body).node===null);
+  const newer=el({"data-talvt-turn-state":"running"});done.transcript.children.push(newer);newer.parentElement=done.transcript;
+  check("historical completed turn cannot authorize send during newer turn",modernFn(done.body).node===null);
+  const noState=el({"data-markdown-text-style":"assistant-message"});
+  check("old layout still uses legacy detector",modernFn(noState)===null);
+  const accepted=modernFixture();
+  const modernDoc={querySelectorAll:s=>accepted.transcript.querySelectorAll(s)};
+  const modernTurns=new Function("document","isCqsUi","isVisible",turnSource+";return getConversationTurns;")(modernDoc,()=>false,n=>n.visible)();
+  check("accepted prompt and final assistant are separate roles",modernTurns.length===2&&modernTurns[0].role==="user"&&modernTurns[1].role==="assistant");
+  check("draft and busy guards remain intact",content.includes("if (normalizeText(getComposerText()))")&&content.includes('if (getNativeStopButton()) return "native-stop-visible";')&&content.includes('if (getStreamingIndicator()) return "streaming";')&&content.includes('if (getActiveWorkIndicator()) return "active-work";'));
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;

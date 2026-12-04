@@ -575,15 +575,17 @@
       "[data-turn='user']", "[data-turn='assistant']",
       "[data-markdown-text-style='user-message']", "[data-markdown-text-style='assistant-message']",
       EXTRA_TURN_SELECTORS,
+      "[data-accepted-prompt-id]",
     ];
     for (const element of document.querySelectorAll(selectors.join(","))) {
       if (isCqsUi(element) || !isVisible(element)) continue;
       const role = element.getAttribute("data-message-author-role")
         || element.getAttribute("data-turn")
         || element.getAttribute("data-message-role") || element.getAttribute("data-author-role")
-        || (element.getAttribute("data-markdown-text-style") === "user-message" ? "user" : "assistant");
+        || (element.hasAttribute("data-accepted-prompt-id") || element.getAttribute("data-markdown-text-style") === "user-message" ? "user" : "assistant");
       if (role !== "user" && role !== "assistant") continue;
-      const node = element.closest("[data-testid^='conversation-turn-'], article, [data-turn='user'], [data-turn='assistant']," + EXTRA_TURN_SELECTORS) || element;
+      const acceptedPrompt = role === "user" ? element.closest("[data-accepted-prompt-id]") : null;
+      const node = acceptedPrompt || element.closest("[data-testid^='conversation-turn-'], article, [data-turn='user'], [data-turn='assistant']," + EXTRA_TURN_SELECTORS) || element;
       const existing = turns.find((turn) => turn.node === node && turn.role === role);
       if (existing) {
         if (element.hasAttribute("data-message-author-role")) existing.body = element;
@@ -621,9 +623,11 @@
       || turn.getAttribute?.("data-message-id") || turn.querySelector?.("[data-message-id]")?.getAttribute("data-message-id");
     const order = getTurnOrder(turn);
     const text = normalizeText(body.innerText || body.textContent || "");
-    const identity = id ? "id:" + id : order !== null ? "turn:" + order : "text:" + contentFingerprint(text);
+    const modernKey = role === "user" ? turn.closest?.("[data-accepted-prompt-id]")?.getAttribute("data-accepted-prompt-id")
+      : turn.closest?.("[data-turn-key]")?.getAttribute("data-turn-key");
+    const identity = id ? "id:" + id : modernKey ? "virtual:" + contentFingerprint(modernKey) : order !== null ? "turn:" + order : "text:" + contentFingerprint(text);
     // Edited user messages start a new response too; assistant content is fingerprinted separately.
-    return role + ":" + identity + (role === "user" && id ? ":" + contentFingerprint(text) : "");
+    return role + ":" + identity + (role === "user" && (id || modernKey) ? ":" + contentFingerprint(text) : "");
   }
 
   function isCurrentResponseElement(element) {
@@ -725,9 +729,27 @@
     return turns.slice(userIndex + 1).filter((turn) => turn.role === "assistant").at(-1)?.node || null;
   }
 
+  // In the virtualized transcript, require the current native turn's
+  // explicit terminal state and final assistant response, not a Copy button.
+  function getModernTurnEvidence(turn) {
+    const stateNode = turn?.closest?.("[data-talvt-turn-state]");
+    if (!stateNode) return null;
+    const transcript = stateNode.closest("[data-rail-chat-transcript]");
+    const mounted = transcript ? [...transcript.querySelectorAll("[data-talvt-turn-state]")].filter(n => isVisible(n) && !isCqsUi(n)) : [stateNode];
+    const final = turn.closest("[data-final-response][data-chatgpt-assistant-response]");
+    const latestFinal = [...stateNode.querySelectorAll("[data-final-response][data-chatgpt-assistant-response]")].filter(n => isVisible(n) && !isCqsUi(n)).at(-1);
+    const current = Boolean(isVisible(stateNode) && !isCqsUi(stateNode) && mounted.at(-1) === stateNode);
+    const complete = current && stateNode.getAttribute("data-talvt-turn-state") === "complete"
+      && final && final === latestFinal && isVisible(final) && !isCqsUi(final)
+      && !turn.closest("pre,code,[data-testid*='code-block']");
+    return { current, complete: Boolean(complete), node: complete ? final : null };
+  }
+
   function getAssistantCompletionControl() {
     const turn = getLatestAssistantTurn();
     if (!turn || !isConversationViewCurrent()) return null;
+    const modern = getModernTurnEvidence(turn);
+    if (modern) return modern.node;
     const selectors = [
       "button[data-testid='copy-turn-action-button']",
       "button[data-testid^='copy-turn-action-button']",
@@ -1007,6 +1029,8 @@
     if (getNativeStopButton()) return "native-stop-visible";
     if (getStreamingIndicator()) return "streaming";
     if (getActiveWorkIndicator()) return "active-work";
+    const modern = getModernTurnEvidence(getLatestAssistantTurn());
+    if (modern && !modern.complete) return "completion-control-missing";
     if (getActiveDictationControl() || getTranscriptionIndicator()) return "dictation-active";
     if (!hasStrongIdleComposerControl()) return "idle-control-missing";
     return "";
@@ -2536,7 +2560,7 @@
     composer: "[contenteditable='true'],[data-composer-markdown]",
     composerControls: "[data-composer-surface-variant] button,fieldset button",
     copies: "button[aria-label*='Copy'],button[data-testid*='copy']",
-    turns: "[data-message-author-role],[data-turn],[data-markdown-text-style],[data-message-role],[data-author-role],article,[data-testid^='conversation-turn-']",
+    turns: "[data-message-author-role],[data-turn],[data-markdown-text-style],[data-message-role],[data-author-role],article,[data-testid^='conversation-turn-'],[data-talvt-turn-state],[data-final-response],[data-accepted-prompt-id]",
     work: "[aria-busy='true'],[data-response-starting],[data-is-streaming='true'],[data-status='running'],[data-state='loading'],[role='progressbar'],.result-streaming",
     stop: "button[aria-label*='Stop'],button[data-testid*='stop']",
     status: "[role='status'],[aria-live='polite'],[aria-live='assertive']"
