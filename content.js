@@ -49,7 +49,8 @@
     leaseToken: "",
     leaseRenewTimer: null,
     leaseRenewMisses: 0,
-    pendingPersist: Promise.resolve(),
+    pendingPersist: Promise.resolve(true),
+    storageFault: false,
     scheduledSendActive: false,
     schedulePanelOpen: false,
     scheduleLongPressTimer: null,
@@ -115,63 +116,71 @@
     return String(scopeKey || "").startsWith("conversation:");
   }
 
+  // Never put queued prompts in website-owned storage. A storage failure
+  // is fail-closed for this tab until reload; keep unsaved queue in memory.
+  function storageFailure() {
+    if (state.storageFault) return;
+    state.storageFault = true;
+    state.autoRunArmed = false;
+    state.pausedReason = "error";
+    state.lastError = tr("擴充功能儲存失敗，已暫停佇列。請先複製未儲存訊息，再重新載入。", "Extension storage failed. Queue paused. Copy any unsaved messages before reloading.");
+    console.error("[CQS] extension storage unavailable");
+    showToast(state.lastError, { duration: 10000 });
+  }
+
   async function storageReadKey(key) {
     try {
       if (firefoxApi?.storage?.local) {
         const result = await firefoxApi.storage.local.get(key);
         return result?.[key] || {};
       }
-    } catch (_) {}
-
-    try {
       if (chromeApi?.storage?.local) {
-        return await new Promise((resolve) => {
-          chromeApi.storage.local.get(key, (result) => resolve(result?.[key] || {}));
+        return await new Promise((resolve, reject) => {
+          chromeApi.storage.local.get(key, (result) => {
+            if (chromeApi.runtime.lastError) reject(new Error("Storage read failed"));
+            else resolve(result?.[key] || {});
+          });
         });
       }
     } catch (_) {}
-
-    try {
-      return JSON.parse(localStorage.getItem(key) || "{}");
-    } catch (_) {
-      return {};
-    }
+    storageFailure();
+    return null;
   }
 
   async function storageWriteKey(key, value) {
     try {
       if (firefoxApi?.storage?.local) {
         await firefoxApi.storage.local.set({ [key]: value });
-        return;
+        return true;
       }
-    } catch (_) {}
-
-    try {
       if (chromeApi?.storage?.local) {
-        await new Promise((resolve) => chromeApi.storage.local.set({ [key]: value }, resolve));
-        return;
+        await new Promise((resolve, reject) => chromeApi.storage.local.set({ [key]: value }, () => {
+          if (chromeApi.runtime.lastError) reject(new Error("Storage write failed"));
+          else resolve();
+        }));
+        return true;
       }
     } catch (_) {}
-
-    try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) {}
+    storageFailure();
+    return false;
   }
 
   async function storageRemoveKey(key) {
     try {
       if (firefoxApi?.storage?.local?.remove) {
         await firefoxApi.storage.local.remove(key);
-        return;
+        return true;
       }
-    } catch (_) {}
-
-    try {
       if (chromeApi?.storage?.local?.remove) {
-        await new Promise((resolve) => chromeApi.storage.local.remove(key, resolve));
-        return;
+        await new Promise((resolve, reject) => chromeApi.storage.local.remove(key, () => {
+          if (chromeApi.runtime.lastError) reject(new Error("Storage removal failed"));
+          else resolve();
+        }));
+        return true;
       }
     } catch (_) {}
-
-    try { localStorage.removeItem(key); } catch (_) {}
+    storageFailure();
+    return false;
   }
 
   async function storageGet(scopeKey = state.scopeKey) {
@@ -354,7 +363,7 @@
     const safeValue = serializeQueueState(value, scopeKey);
     state.pendingPersist = Promise.resolve(state.pendingPersist)
       .catch(() => undefined)
-      .then(() => storageWriteKey(key, safeValue));
+      .then(() => state.storageFault ? false : storageWriteKey(key, safeValue));
     return state.pendingPersist;
   }
 
@@ -377,10 +386,11 @@
 
   async function migrateDraftScopeToConversation(oldScopeKey, newScopeKey) {
     await Promise.resolve(state.pendingPersist).catch(() => undefined);
+    if (state.storageFault) return;
+    if (!(await storageWriteKey(getScopedStorageKey(newScopeKey), serializeQueueState(state, newScopeKey)))) return;
+    if (!(await storageRemoveKey(getScopedStorageKey(oldScopeKey)))) return;
     state.scopeKey = newScopeKey;
     state.scopePath = location.pathname;
-    await storageWriteKey(getScopedStorageKey(newScopeKey), serializeQueueState(state, newScopeKey));
-    await storageRemoveKey(getScopedStorageKey(oldScopeKey));
     await transferQueueLease(oldScopeKey, newScopeKey);
     if (state.activeRunScope === oldScopeKey) state.activeRunScope = newScopeKey;
     resetResponseMonitor({ keepBusy: true, preserveCycle: true });
@@ -390,7 +400,7 @@
   }
 
   async function switchQueueScopeIfNeeded() {
-    if (!state.initialized || state.scopeSwitching) return;
+    if (!state.initialized || state.scopeSwitching || state.storageFault) return;
     const nextScopeKey = getScopeKeyForLocation();
     if (!nextScopeKey || nextScopeKey === state.scopeKey) {
       state.scopePath = location.pathname;
@@ -431,6 +441,9 @@
 
       await releaseQueueLease(previousScopeKey);
       await Promise.resolve(state.pendingPersist).catch(() => undefined);
+      if (state.storageFault) return;
+      const saved = await storageGet(nextScopeKey);
+      if (!saved) return;
 
       state.scopeKey = nextScopeKey;
       state.scopePath = location.pathname;
@@ -443,7 +456,6 @@
       state.lastUndo = null;
       state.lastError = "";
 
-      const saved = await storageGet(nextScopeKey);
       applySavedQueueState(saved);
       resetResponseMonitor({ keepBusy: true });
       markManagerDirty();
@@ -2051,10 +2063,10 @@
       clearBtn.disabled = !hasQueue;
       setTextIfChanged(clearBtn, hasScheduled ? tr("清空一般佇列", "Clear regular queue") : tr("清空", "Clear"));
     }
-    if (addCurrentBtn) addCurrentBtn.disabled = state.queue.length >= MAX_QUEUE;
+    if (addCurrentBtn) addCurrentBtn.disabled = state.storageFault || state.queue.length >= MAX_QUEUE;
     if (continueBtn) {
       continueBtn.hidden = state.running || !hasQueue || !state.pausedReason;
-      continueBtn.disabled = state.running || !hasQueue;
+      continueBtn.disabled = state.running || !hasQueue || state.storageFault;
       setTextIfChanged(continueBtn, state.pausedReason === "error" ? tr("重試", "Retry") : tr("繼續", "Continue"));
     }
     if (managerCount) {
@@ -2206,6 +2218,7 @@
     }
 
     if (action === "continue") {
+      if (state.storageFault) { showToast(state.lastError || "Extension storage unavailable"); return; }
       state.pausedReason = "";
       state.lastError = "";
       storageSet(state);
@@ -2242,7 +2255,7 @@
   }
 
   function requestAutoRun() {
-    if (!state.queue.length || state.running || state.scheduledSendActive || state.scopeSwitching) return;
+    if (state.storageFault || !state.queue.length || state.running || state.scheduledSendActive || state.scopeSwitching) return;
     state.pausedReason = "";
     state.autoRunArmed = true;
     renderUi();
@@ -2259,6 +2272,7 @@
 
   function queueScopeReadyForInput() {
     return state.initialized
+      && !state.storageFault
       && !state.scopeSwitching
       && Boolean(state.scopeKey)
       && getScopeKeyForLocation() === state.scopeKey;
@@ -2293,6 +2307,7 @@
     }
     const added = addMessages(messages, raw);
     if (added.length > 0) {
+      if (!(await state.pendingPersist)) return false;
       clearComposerText();
       const suffix = messages.length > added.length ? tr("，其餘超過上限未加入", "; remaining messages exceeded the limit") : "";
       showToast(tr("已加入 {count} 則{suffix}，會自動接續送出。", "Added {count} message(s){suffix}. They will send automatically.", { count: added.length, suffix }), {
@@ -2621,6 +2636,7 @@
   }
 
   function assertReadyForSubmission(snapshot, expectedText) {
+    if (state.storageFault) throw new Error("Extension storage unavailable; submission blocked");
     throwIfAborted();
     if (getScopeKeyForLocation() !== snapshot.scopeKey
       || getTurnIdentity(getLatestUserTurn(), "user") !== snapshot.userKeyBefore
@@ -2826,7 +2842,7 @@
     }
 
     item.status = "sending";
-    storageSet(state);
+    if (!(await storageSet(state))) throw new Error("Extension storage unavailable; message not sent");
     renderUi();
 
     const snapshot = makeSubmissionSnapshot();
@@ -2842,7 +2858,7 @@
     await waitForSubmissionConfirmed(snapshot, item.text, input);
     item.status = "awaiting-response";
     item.submission = snapshot;
-    storageSet(state);
+    if (!(await storageSet(state))) throw new Error("Submission was confirmed but could not be saved; check before retrying");
     renderUi();
 
     const completed = await waitForResponseFinished(snapshot);
@@ -2855,7 +2871,7 @@
   }
 
   async function startQueue() {
-    if (state.running || state.scheduledSendActive || state.queue.length === 0 || state.scopeSwitching) return;
+    if (state.storageFault || state.running || state.scheduledSendActive || state.queue.length === 0 || state.scopeSwitching) return;
 
     const runScope = state.scopeKey;
     if (!runScope || getScopeKeyForLocation() !== runScope) {
@@ -2880,7 +2896,9 @@
     }
 
     await Promise.resolve(state.pendingPersist).catch(() => undefined);
+    if (state.storageFault) { await releaseQueueLease(runScope); return; }
     const latestSaved = await storageGet(runScope);
+    if (!latestSaved) { await releaseQueueLease(runScope); return; }
     if (latestSaved && Array.isArray(latestSaved.queue)) applySavedQueueState(latestSaved);
     if (!state.queue.length) {
       await releaseQueueLease(runScope);
@@ -2928,7 +2946,7 @@
     let stopped = false;
 
     try {
-      while (state.queue.length > 0 && !state.abort) {
+      while (state.queue.length > 0 && !state.abort && !state.storageFault) {
         const current = state.queue[0];
         const outcome = await sendOne(current);
 
@@ -2951,13 +2969,13 @@
         await wait(450);
       }
 
-      stopped = stopped || state.abort;
+      stopped = stopped || state.abort || state.storageFault;
       if (!stopped && state.queue.length === 0) {
         state.pausedReason = "";
         state.lastError = tr("佇列已全部送出。", "All queued messages were sent.");
         showToast(state.lastError);
       } else if (stopped) {
-        state.pausedReason = state.queue.length ? "stopped" : "";
+        state.pausedReason = state.queue.length ? (state.storageFault ? "error" : "stopped") : "";
         state.lastError = tr("已停止後續佇列發送。", "Future queue sending was stopped.");
         showToast(state.lastError);
       }
@@ -3047,7 +3065,7 @@
       notificationSettingsGet(),
     ]);
     state.notificationSettings = notificationSettings;
-    applySavedQueueState(saved);
+    if (saved) applySavedQueueState(saved);
     state.initialized = true;
 
     scheduleUiRefresh();
@@ -3074,7 +3092,7 @@
       }
 
       const scopedKey = getScopedStorageKey(state.scopeKey);
-      if (changes?.[scopedKey] && !state.running && !state.scopeSwitching) {
+      if (changes?.[scopedKey] && !state.running && !state.scopeSwitching && !state.storageFault) {
         applySavedQueueState(changes[scopedKey].newValue || {});
         markManagerDirty();
         renderUi();
