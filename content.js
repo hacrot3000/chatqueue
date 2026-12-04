@@ -494,6 +494,7 @@
 
   function getComposerInput() {
     return byBottomMostVisible([
+      "div[contenteditable='true'][data-composer-markdown]",
       "#prompt-textarea",
       "textarea[data-id='root']",
       "textarea[placeholder*='Message']",
@@ -511,8 +512,10 @@
 
   function getSendButton(readyOnly = true) {
     const input = getComposerInput();
-    const root = input?.closest("form") || document;
+    const root = getComposerContainer(input) || document;
     const selectors = [
+      "button[data-composer-send='true']",
+      "button[data-composer-submit='true']",
       "button[data-testid='send-button']",
       "button[data-testid='composer-send-button']",
       "button[data-testid='composer-submit-button']",
@@ -531,7 +534,8 @@
       } catch (_) {}
     }
     const unique = [...new Set(buttons)]
-      .filter((btn) => btn.dataset.cqsQueueButton !== "1" && isVisible(btn))
+      .filter((btn) => !isCqsUi(btn) && isVisible(btn)
+        && !/(stop|dictat|record|voice|microphone)/i.test([btn.getAttribute("aria-label"), btn.getAttribute("data-testid")].join(" ")))
       .sort((a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top);
     if (!readyOnly) return unique[0] || null;
     return unique.find((btn) => !isDisabled(btn)) || null;
@@ -697,17 +701,24 @@
     const selectors = [
       "button[data-testid='copy-turn-action-button']",
       "button[data-testid^='copy-turn-action-button']",
+      "button[data-testid='copy-response-button']",
+      "button[data-testid='good-response-turn-action-button']",
+      "button[data-testid='bad-response-turn-action-button']",
       "button[aria-label*='Copy response']",
       "button[aria-label*='複製回覆']",
       "button[aria-label*='复制回复']",
     ];
-    const segments = [...turn.querySelectorAll([
+    // New layouts may put response actions beside the inner data-turn element.
+    // Expand only to its own response wrapper, never a container containing a user turn.
+    const wrapper = turn.closest("[data-testid^='conversation-turn-'], article");
+    const scope = wrapper && !wrapper.querySelector("[data-turn='user'], [data-message-author-role='user']") ? wrapper : turn;
+    const segments = [...scope.querySelectorAll([
       "[data-message-author-role='assistant']", "[data-markdown-text-style='assistant-message']",
       "[class~='group/activity-header']", "[data-local-conversation-item-target-ids]",
     ].join(","))].filter((element) => isVisible(element) && !isCqsUi(element));
     const latestSegment = segments.at(-1) || turn;
-    return [...turn.querySelectorAll(selectors.join(","))]
-      .find((button) => isVisible(button) && !isCqsUi(button) && !isInActivityDetails(button, turn)
+    return [...scope.querySelectorAll(selectors.join(","))]
+      .find((button) => isVisible(button) && !isCqsUi(button) && !isInActivityDetails(button, scope)
         && (latestSegment.contains(button) || Boolean(latestSegment.compareDocumentPosition(button) & 4))) || null;
   }
 
@@ -740,7 +751,8 @@
       && !isTerminalWorkElement(element) && !isHistoricalWorkElement(element);
     // This boolean attribute is present on the live ChatGPT activity header even
     // when aria-live="off", CSS class names are hashed, and Send is already available.
-    const starting = [...document.querySelectorAll("[data-response-starting]")].find(live);
+    const starting = [...document.querySelectorAll("[data-response-starting]")]
+      .find((element) => element.getAttribute("data-response-starting") !== "false" && live(element));
     if (starting) return starting;
 
     const turn = getLatestAssistantTurn();
@@ -783,6 +795,8 @@
   function getIdleVoiceButton() {
     const root = getComposerRoot() || document;
     return byBottomMostVisible([
+      "button[data-composer-voice-start='true']",
+      "button[data-dictation-button='idle']",
       "button[data-testid*='voice']",
       "button[data-testid*='speech']",
       "button[data-testid*='dictat']",
@@ -938,14 +952,23 @@
   }
 
   function hasStrongIdleComposerControl() {
-    return Boolean(getSendButton(false) || getIdleVoiceButton());
+    return Boolean(getSendButton(true) || getIdleVoiceButton());
+  }
+
+  function getComposerWaitReason() {
+    const input = getComposerInput();
+    if (!input || !isVisible(input) || input.disabled || input.readOnly
+      || input.closest("[aria-disabled='true'], fieldset[disabled], [inert]")) return "composer-unavailable";
+    if (getNativeStopButton()) return "native-stop-visible";
+    if (getStreamingIndicator()) return "streaming";
+    if (getActiveWorkIndicator()) return "active-work";
+    if (getActiveDictationControl() || getTranscriptionIndicator()) return "dictation-active";
+    if (!hasStrongIdleComposerControl()) return "idle-control-missing";
+    return "";
   }
 
   function isComposerReadyForQueue() {
-    const input = getComposerInput();
-    if (!input || !isVisible(input) || input.disabled || input.readOnly) return false;
-    if (hasBusyEvidence()) return false;
-    return hasStrongIdleComposerControl();
+    return !getComposerWaitReason();
   }
 
   function getLatestConversationRole() {
@@ -1219,10 +1242,17 @@
     return true;
   }
 
+  function getComposerContainer(input) {
+    return input?.closest("[data-composer-surface-variant]") || input?.closest("form")
+      || input?.closest("fieldset") || null;
+  }
+
   function getComposerRoot() {
     const input = getComposerInput();
+    const container = getComposerContainer(input);
+    if (container) return container;
     const send = getSendButton(false);
-    return input?.closest("form") || send?.closest("form") || input?.closest("[data-testid]") || send?.parentElement || null;
+    return send?.closest("form") || input?.closest("[data-testid]") || send?.parentElement || null;
   }
 
   function isAttachmentPreviewControl(button) {
@@ -2383,12 +2413,27 @@
     throw new Error(errorMessage);
   }
 
-  function isConversationReadyToSubmit() {
-    if (!isComposerReadyForQueue() || !isConversationViewCurrent()) return false;
+  function getConversationWaitReason() {
+    const composerReason = getComposerWaitReason();
+    if (composerReason) return composerReason;
+    if (!isConversationViewCurrent()) return "conversation-view-not-current";
     const latestRole = getLatestConversationRole();
-    if (latestRole === "assistant") return Boolean(getAssistantCompletionControl());
-    if (latestRole === "user") return false;
-    return !state.responseMonitor.active && !state.responseMonitor.pendingUser;
+    if (latestRole === "assistant") return getAssistantCompletionControl() ? "" : "completion-control-missing";
+    if (latestRole === "user") return "assistant-response-missing";
+    return state.responseMonitor.active || state.responseMonitor.pendingUser ? "response-monitor-active" : "";
+  }
+
+  function isConversationReadyToSubmit() {
+    return !getConversationWaitReason();
+  }
+
+  // Diagnostic output is local only: fixed reason codes, no chat text, URLs or IDs.
+  function reportQueueWait(reason, phase) {
+    const key = phase + ":" + reason;
+    if (state.lastQueueWaitKey === key && Date.now() - (state.lastQueueWaitAt || 0) < 30000) return;
+    state.lastQueueWaitKey = key;
+    state.lastQueueWaitAt = Date.now();
+    console.info("[CQS] queue readiness", { phase, reason: reason || "ready" });
   }
 
   async function waitUntilReadyBeforeSend(timeoutMs = 30 * 60 * 1000) {
@@ -2411,8 +2456,9 @@
       }
       // A tool can work silently for minutes. Text stability and an enabled Send
       // button never substitute for a completion control on the current response.
-      const conversationSettled = isConversationReadyToSubmit();
-      if (conversationSettled) {
+      const reason = getConversationWaitReason();
+      reportQueueWait(reason, "before-send");
+      if (!reason) {
         stableTicks += 1;
         if (stableTicks >= 3) return;
       } else {
@@ -2528,7 +2574,9 @@
         stableIdleTicks = 0;
       }
 
-      if (assistantProgressSeen && isConversationReadyToSubmit() && getAssistantCompletionControl()) {
+      const reason = getConversationWaitReason();
+      reportQueueWait(reason || (!assistantProgressSeen ? "assistant-progress-not-observed" : !getAssistantCompletionControl() ? "completion-control-missing" : ""), "after-send");
+      if (assistantProgressSeen && !reason && getAssistantCompletionControl()) {
         stableIdleTicks += 1;
         if (stableIdleTicks >= 3) {
           notifyResponseCompleted();
