@@ -377,11 +377,12 @@
             text: String(item.text || ""),
             kind: item.kind === "handoff" || item.kind === "saved-prompt" ? item.kind : "",
             promptId: item.kind === "saved-prompt" ? String(item.promptId || "") : "",
-            status: item.status === "awaiting-response" && item.submission ? "awaiting-response" : "pending",
+            status: item.status === "awaiting-response" && item.submission ? "awaiting-response" : ["sending", "uncertain"].includes(item.status) ? "uncertain" : "pending",
             submission: item.status === "awaiting-response" && item.submission ? item.submission : null,
           }))
           .filter((item) => item.text.trim())
       : [];
+    if (state.queue.some(item => item.status === "uncertain")) state.pausedReason = "error";
   }
 
   async function migrateDraftScopeToConversation(oldScopeKey, newScopeKey) {
@@ -559,19 +560,23 @@
     return unique.find((btn) => !isDisabled(btn)) || null;
   }
 
+  const EXTRA_TURN_SELECTORS = "[data-message-role='user'],[data-message-role='assistant'],[data-author-role='user'],[data-author-role='assistant']";
   function getConversationTurns() {
     const turns = [];
     const selectors = [
       "[data-message-author-role='user']", "[data-message-author-role='assistant']",
       "[data-turn='user']", "[data-turn='assistant']",
       "[data-markdown-text-style='user-message']", "[data-markdown-text-style='assistant-message']",
+      EXTRA_TURN_SELECTORS,
     ];
     for (const element of document.querySelectorAll(selectors.join(","))) {
       if (isCqsUi(element) || !isVisible(element)) continue;
       const role = element.getAttribute("data-message-author-role")
         || element.getAttribute("data-turn")
+        || element.getAttribute("data-message-role") || element.getAttribute("data-author-role")
         || (element.getAttribute("data-markdown-text-style") === "user-message" ? "user" : "assistant");
-      const node = element.closest("[data-testid^='conversation-turn-'], article, [data-turn='user'], [data-turn='assistant']") || element;
+      if (role !== "user" && role !== "assistant") continue;
+      const node = element.closest("[data-testid^='conversation-turn-'], article, [data-turn='user'], [data-turn='assistant']," + EXTRA_TURN_SELECTORS) || element;
       const existing = turns.find((turn) => turn.node === node && turn.role === role);
       if (existing) {
         if (element.hasAttribute("data-message-author-role")) existing.body = element;
@@ -616,7 +621,7 @@
 
   function isCurrentResponseElement(element) {
     if (!element || element.isConnected === false || isCqsUi(element)) return false;
-    const owner = element.closest?.("[data-testid^='conversation-turn-'], article, [data-turn='user'], [data-turn='assistant']");
+    const owner = element.closest?.("[data-testid^='conversation-turn-'], article, [data-turn='user'], [data-turn='assistant']," + EXTRA_TURN_SELECTORS);
     if (!owner) return true;
     const user = getLatestUserTurn();
     const monitor = state.responseMonitor;
@@ -729,9 +734,11 @@
     // New layouts may put response actions beside the inner data-turn element.
     // Expand only to its own response wrapper, never a container containing a user turn.
     const wrapper = turn.closest("[data-testid^='conversation-turn-'], article");
-    const scope = wrapper && !wrapper.querySelector("[data-turn='user'], [data-message-author-role='user']") ? wrapper : turn;
+    const userSelector = "[data-turn='user'],[data-message-author-role='user'],[data-message-role='user'],[data-author-role='user'],[data-markdown-text-style='user-message']";
+    const scope = wrapper && !wrapper.querySelector(userSelector) ? wrapper : turn;
     const segments = [...scope.querySelectorAll([
       "[data-message-author-role='assistant']", "[data-markdown-text-style='assistant-message']",
+      "[data-message-role='assistant']", "[data-author-role='assistant']",
       "[class~='group/activity-header']", "[data-local-conversation-item-target-ids]",
     ].join(","))].filter((element) => isVisible(element) && !isCqsUi(element));
     const latestSegment = segments.at(-1) || turn;
@@ -746,7 +753,7 @@
       if (!eligible(button) || button.closest("pre,code,[data-testid*='code-block']")) return false;
       for (let row = button.parentElement, depth = 0; row && row !== scope && depth < 4; row = row.parentElement, depth++) {
         if (!row.matches("[data-markdown-copy='exclude'],[role='group'],[data-message-actions]")) continue;
-        if (row.querySelector("[data-turn='user'],[data-message-author-role='user'],pre,code")) continue;
+        if (row.querySelector(userSelector + ",pre,code")) continue;
         if ([...row.querySelectorAll(feedback)].some(eligible)) return true;
       }
       return false;
@@ -1994,6 +2001,7 @@
     if (status === "waiting") return tr("等待可送出", "Waiting to send");
     if (status === "awaiting-response" || status === "generating") return tr("等待回覆完成", "Waiting for response");
     if (status === "sending") return tr("正在送出", "Sending");
+    if (status === "uncertain") return tr("送出狀態未確認", "Submission uncertain");
     return tr("正在處理", "Processing");
   }
 
@@ -2031,7 +2039,11 @@
       const statusText = getQueueStatusText(state.queue[0]?.status) + (state.queueWaitReason ? " [" + state.queueWaitReason + "]" : "");
       setTextIfChanged(preview, `${statusText} ${runCurrent}/${runTotal}：${shorten(state.queue[0]?.text || "")}`);
     } else if (hasQueue) {
-      if (state.pausedReason === "error") {
+      if (state.storageFault) {
+        setTextIfChanged(preview, "Extension storage failed — copy unsaved messages before reload");
+      } else if (state.queue.some(item => item.status === "uncertain")) {
+        setTextIfChanged(preview, "Submission uncertain — verify the conversation before retrying");
+      } else if (state.pausedReason === "error") {
         setTextIfChanged(preview, tr("發送暫停，請重試：{preview}", "Sending paused. Retry: {preview}", { preview: shorten(state.queue[0]?.text || "") }));
       } else if (state.pausedReason === "stopped") {
         setTextIfChanged(preview, tr("已停止後續發送：{preview}", "Future sending stopped: {preview}", { preview: shorten(state.queue[0]?.text || "") }));
@@ -2219,6 +2231,11 @@
 
     if (action === "continue") {
       if (state.storageFault) { showToast(state.lastError || "Extension storage unavailable"); return; }
+      const uncertain = state.queue.filter(item => item.status === "uncertain");
+      if (uncertain.length) {
+        if (!window.confirm(tr("請確認這些訊息尚未送出，再重新發送。", "Some messages may already have been sent. Confirm that you checked the conversation and want to retry them."))) return;
+        for (const item of uncertain) item.status = "pending";
+      }
       state.pausedReason = "";
       state.lastError = "";
       storageSet(state);
@@ -2255,7 +2272,7 @@
   }
 
   function requestAutoRun() {
-    if (state.storageFault || !state.queue.length || state.running || state.scheduledSendActive || state.scopeSwitching) return;
+    if (state.storageFault || state.queue.some(item => item.status === "uncertain") || !state.queue.length || state.running || state.scheduledSendActive || state.scopeSwitching) return;
     state.pausedReason = "";
     state.autoRunArmed = true;
     renderUi();
@@ -2444,6 +2461,7 @@
       state.abort = true;
       throw new QueueAbortError(tr("聊天室已切換，佇列已留在原聊天室。", "The conversation changed. The queue remains in the original conversation."));
     }
+    if (state.storageFault) throw new Error("Extension storage unavailable; queue paused");
     if (state.abort) throw new QueueAbortError();
   }
 
@@ -2853,6 +2871,8 @@
     assertReadyForSubmission(snapshot, item.text);
     const send = await waitFor(() => getSendButton(true), 15000, tr("送出按鈕沒有變成可點擊。請確認帳號沒有達到使用限制，或頁面不是正在產生回覆。", "The send button did not become available. Check account limits and make sure ChatGPT is not still generating a response."), 250);
     assertReadyForSubmission(snapshot, item.text);
+    // Persisted "sending" is a write-ahead marker. If interrupted, do not resend blindly.
+    item.status = "uncertain";
     send.click();
 
     await waitForSubmissionConfirmed(snapshot, item.text, input);
@@ -2900,6 +2920,7 @@
     const latestSaved = await storageGet(runScope);
     if (!latestSaved) { await releaseQueueLease(runScope); return; }
     if (latestSaved && Array.isArray(latestSaved.queue)) applySavedQueueState(latestSaved);
+    if (state.queue.some(item => item.status === "uncertain")) { await releaseQueueLease(runScope); renderUi(); return; }
     if (!state.queue.length) {
       await releaseQueueLease(runScope);
       markManagerDirty();
@@ -2912,7 +2933,7 @@
       .map((item) => ({
         ...item,
         text: String(item.text || "").trim(),
-        status: item.status === "awaiting-response" && item.submission ? "awaiting-response" : "pending",
+        status: item.status === "awaiting-response" && item.submission ? "awaiting-response" : ["sending", "uncertain"].includes(item.status) ? "uncertain" : "pending",
       }))
       .filter((item) => item.text);
 
@@ -2982,7 +3003,7 @@
     } catch (error) {
       if (error instanceof QueueAbortError) {
         stopped = true;
-        if (state.queue[0]) {
+        if (state.queue[0] && !["uncertain", "awaiting-response"].includes(state.queue[0].status)) {
           if (state.queue[0].status === "sending") clearComposerIfMatches(state.queue[0].text);
           state.queue[0].status = "pending";
           state.queue[0].submission = null;
@@ -2994,7 +3015,7 @@
         failed = true;
         captureQueueDiagnostic("queue-error");
         if (state.queue[0]) {
-          if (state.queue[0].status !== "awaiting-response") {
+          if (!["awaiting-response", "uncertain"].includes(state.queue[0].status)) {
             if (state.queue[0].status === "sending") clearComposerIfMatches(state.queue[0].text);
             state.queue[0].status = "pending";
             state.queue[0].submission = null;
@@ -3007,7 +3028,7 @@
       }
     } finally {
       const finalRunScope = state.activeRunScope || runScope;
-      const shouldRestartForRace = !failed && !stopped && !state.abort && state.queue.length > 0;
+      const shouldRestartForRace = !failed && !stopped && !state.abort && !state.storageFault && state.queue.length > 0;
       state.running = false;
       state.queueWaitReason = "";
       state.queueWaitPhase = "";
@@ -3015,7 +3036,7 @@
       state.abort = false;
       state.runTotal = 0;
       state.runDone = 0;
-      storageSet(state, finalRunScope);
+      await storageSet(state, finalRunScope);
       await releaseQueueLease(finalRunScope);
       if (state.activeRunScope === finalRunScope) state.activeRunScope = "";
       markManagerDirty();

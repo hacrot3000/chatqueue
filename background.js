@@ -865,6 +865,42 @@
     return options;
   }
 
+  async function startVerifiedDownload(resolved, filename, sender, signal) {
+    const options = directDownloadOptions(resolved, filename, sender);
+    const sensitive = Boolean(resolved.headers?.authorization || resolved.headers?.["chatgpt-account-id"]);
+    if (!sensitive) {
+      // Signed CDN links need no custom identity or authorization headers.
+      delete options.headers;
+      return api.downloads.download(options);
+    }
+    if (!trustedChatOrigin(resolved.url)) throw new Error("Untrusted authenticated download origin");
+    // The download manager does not expose redirect policy. Fetch authenticated
+    // content with a strict redirect boundary, then give it a local Blob URL.
+    const response = await fetch(resolved.url, {
+      method: "GET", credentials: "include", redirect: "error",
+      referrerPolicy: "no-referrer", cache: "no-store", headers: resolved.headers, signal,
+    });
+    if (!response.ok || /text\/html/i.test(response.headers.get("content-type") || "")) throw new Error("Authenticated download did not return a file");
+    const blobUrl = URL.createObjectURL(await response.blob());
+    let id;
+    const release = () => {
+      api.downloads.onChanged?.removeListener(onChanged);
+      URL.revokeObjectURL(blobUrl);
+    };
+    const onChanged = change => {
+      if (change.id === id && ["complete", "interrupted"].includes(change.state?.current)) release();
+    };
+    try {
+      delete options.headers;
+      options.url = blobUrl;
+      api.downloads.onChanged?.addListener(onChanged);
+      id = await api.downloads.download(options);
+      const downloads = await api.downloads.search({ id }).catch(() => []);
+      if (["complete", "interrupted"].includes(downloads?.[0]?.state)) release();
+      return id;
+    } catch (error) { release(); throw error; }
+  }
+
   async function startDirectDownload(message, sender) {
     if (!api.downloads?.download) {
       return { ok: false, reason: "downloads-unavailable", message: tr("Firefox 下載管理器無法使用。", "The Firefox download manager is unavailable.") };
@@ -885,10 +921,8 @@
 
     const fallbackName = String(message?.fileId || "ChatGPT-file");
     const filename = safeDirectDownloadFilename(resolved?.fileName || message?.filename, fallbackName);
-    const options = directDownloadOptions(resolved, filename, sender);
-
     try {
-      const downloadId = await api.downloads.download(options);
+      const downloadId = await startVerifiedDownload(resolved, filename, sender, controller.signal);
       return { ok: true, downloadId, filename, strategy: resolved.strategy || "" };
     } catch (firstError) {
       // A signed URL can expire between page-side resolution and Firefox accepting the
@@ -897,7 +931,7 @@
         try {
           const fresh = await resolveArchiveFileRequest({ ...message, url: "" }, controller.signal);
           const freshName = safeDirectDownloadFilename(fresh?.fileName || filename, fallbackName);
-          const downloadId = await api.downloads.download(directDownloadOptions(fresh, freshName, sender));
+          const downloadId = await startVerifiedDownload(fresh, freshName, sender, controller.signal);
           return { ok: true, downloadId, filename: freshName, strategy: fresh.strategy || "file-id-refresh" };
         } catch (retryError) {
           return {
