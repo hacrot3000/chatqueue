@@ -61,7 +61,7 @@ async function pageTask(a) {
     const ms = instant();
     return ms > nowMs && ms - nowMs < 8 * 86400e3 ? ms : 0;
   };
-  const evidence=(text,now)=>{const until=parseReset(text,now);const relative=/\b(in|after)\s+(?:(?:about|approximately|around|roughly)\s+)?(?:\d+|one|two|three|four|five|six|seven|eight)\s*(?:days?|hours?|hrs?|minutes?|mins?)\b/i.test(String(text).replace(/[۰-۹]/g,d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))||/دیگر/.test(text);const explicitZoneDay=/\b(?:UTC|GMT)(?:\s*[+-]\d{1,2}(?::?\d{2})?)?\b/i.test(text)&&(/tomorrow|today/i.test(text)||MD.test(text)||WD.test(text));const exactISO=explicitZoneDay||/T\d\d:\d\d(?::\d\d)?(?:Z|[+-]\d\d:\d\d)/.test(text);return {text:'The site reports a usage limit.',until,confidence:!until?'unknown':/about|approximately|around|roughly|حدود/i.test(text)||(!relative&&!exactISO)?'medium':'high',source:'visible_site_message',reason:until&&!relative&&!exactISO?'The site did not specify a time zone. Check the suggested local time.':!until?'No reliable reset time found. Choose a time manually.':''};};
+  const evidence=(text,now)=>{const until=parseReset(text,now);const relative=/\b(in|after)\s+(?:(?:about|approximately|around|roughly)\s+)?(?:\d+|one|two|three|four|five|six|seven|eight)\s*(?:days?|hours?|hrs?|minutes?|mins?)\b/i.test(String(text).replace(/[۰-۹]/g,d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))||/دیگر/.test(text);const explicitZoneDay=/\b(?:UTC|GMT)(?:\s*[+-]\d{1,2}(?::?\d{2})?)?\b/i.test(text)&&(/tomorrow|today/i.test(text)||MD.test(text)||WD.test(text));const exactISO=explicitZoneDay||/T\d\d:\d\d(?::\d\d)?(?:Z|[+-]\d\d:\d\d)/.test(text);return {text:String(text).slice(0,220),until,confidence:!until?'unknown':/about|approximately|around|roughly|حدود/i.test(text)||(!relative&&!exactISO)?'medium':'high',source:'visible_site_message',reason:until&&!relative&&!exactISO?'The site did not specify a time zone. Check the suggested local time.':!until?'No reliable reset time found. Choose a time manually.':''};};
   if (a.selftest) return R('selftest', JSON.stringify({ limit: LIM.test(a.selftest.text), ...evidence(a.selftest.text, a.selftest.nowMs) }));
   // Scan only visible, service-owned notices. Quoted user/assistant text is not a notice.
   const isVisible=el=>{if(!el?.isConnected)return false;const c=getComputedStyle(el),r=el.getBoundingClientRect();return c.display!=='none'&&c.visibility!=='hidden'&&r.width>4&&r.height>4;};
@@ -81,7 +81,7 @@ async function pageTask(a) {
   const limited = (lim, typedNote) => {
     const when = lim.until ? ' until ' + new Date(lim.until).toLocaleString('en-US', { hour: '2-digit', minute: '2-digit', weekday: 'short' }) : '';
     return { status: 'limited', until_ms: lim.until || 0, confidence:lim.confidence,
-      detail: 'The site reports a usage limit' + when + (typedNote || '') };
+      detail: 'The site reports a usage limit' + when + ': «' + lim.text.slice(0, 120) + '»' + (typedNote || '') };
   };
   const clearBox = b => {
     try {
@@ -136,7 +136,7 @@ async function pageTask(a) {
   };
   const anyVisible = sels => sels.some(s => [...document.querySelectorAll(s)].some(visible));
   const users = () => cfg.user ? [...document.querySelectorAll(cfg.user)] : [];
-  // Bind only to the confirmed document; never read account identifiers.
+  const accountMarker=()=>{for(const sel of ['[data-testid="account-email"]','[data-account-email]','[data-testid="accounts-profile-button"]']){const n=document.querySelector(sel);if(!n||!isVisible(n))continue;const raw=n.getAttribute('data-account-email')||n.getAttribute('aria-label')||n.textContent||'';const email=raw.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);if(email)return email[0].toLowerCase();}return '';};
   const loginOrError=()=>[...document.querySelectorAll('[data-testid="login-button"],[data-testid="signup-button"],[role="alert"]')].some(n=>isVisible(n)&&/log in|sign in|not found|does not exist|no access|unable to load|not available|وارد|دسترسی|یافت نشد/i.test(n.innerText||n.textContent||''));
   const modelOf=()=>{
     const selectors=a.service==='ChatGPT'?['[data-testid="model-switcher-dropdown-button"]','button[aria-label^="Model selector"]','[data-testid="model-selector"]']:a.service==='Claude'?['[data-testid="model-selector-dropdown"]','button[aria-label^="Model selector"]','[data-testid="model-selector"]']:['[data-testid="model-selector"]'];
@@ -155,14 +155,14 @@ async function pageTask(a) {
     if(a.bind_session){
       globalThis[documentKey]?.observer?.disconnect();
       if(globalThis[documentKey]?.stopListener)document.removeEventListener('click',globalThis[documentKey].stopListener,true);
-      const doc={token:crypto.randomUUID(),box:findBox(),invalid:false};
+      const doc={token:crypto.randomUUID(),marker:accountMarker(),box:findBox(),invalid:false};
       doc.stopListener=e=>{if(cfg.stop.some(sel=>e.target?.closest?.(sel)))doc.replyStopped=true;};
       document.addEventListener('click',doc.stopListener,true);
-      doc.observer=new MutationObserver(()=>{if(loginOrError()||!doc.box.isConnected)doc.invalid=true;});
-      doc.observer.observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['aria-label']});globalThis[documentKey]=doc;
+      doc.observer=new MutationObserver(()=>{if(loginOrError()||!doc.box.isConnected||(doc.marker&&accountMarker()!==doc.marker))doc.invalid=true;});
+      doc.observer.observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['aria-label','data-account-email']});globalThis[documentKey]=doc;
     }
     const doc=globalThis[documentKey];
-    return R('context',JSON.stringify({document_token:doc&&!doc.invalid?doc.token:'',limit:limitInfo(),model:modelOf(),composer:!!findBox(),send_control:cfg.send.some(sel=>[...document.querySelectorAll(sel)].some(visible)),session_error:loginOrError(),ready:true}));
+    return R('context',JSON.stringify({document_token:doc&&!doc.invalid?doc.token:'',account_marker:accountMarker(),limit:limitInfo(),model:modelOf(),composer:!!findBox(),send_control:cfg.send.some(sel=>[...document.querySelectorAll(sel)].some(visible)),session_error:loginOrError(),...(a.includeDraft?{draft:textOf(findBox())}:{}),ready:true}));
   }
   const guard=()=>{
     const doc=globalThis[documentKey],target=a.target;
@@ -170,7 +170,7 @@ async function pageTask(a) {
     const current=new URL(location.href);if(current.origin!==want.origin||norm(current.pathname)!==norm(want.pathname)||current.search!==want.search)return 'The destination conversation changed.';
     if(loginOrError())return 'A login or access error appeared. Nothing was sent.';
     if(target.model_lock&&(!modelOf()||modelOf()!==target.model))return 'The selected model changed or cannot be read. Check it before sending.';
-
+    const marker=accountMarker();if(target.account_marker&&marker!==target.account_marker)return 'The visible account changed or cannot be verified.';
     return '';
   };
   const initialGuard=guard();if(initialGuard)return {...R(isTest?'test_failed':'blocked',initialGuard),reason:initialGuard.includes('model')?'model_changed':'target_stale'};
@@ -226,12 +226,13 @@ async function pageTask(a) {
     }
     return new File(parts, f.name, { type: f.mime || 'application/octet-stream', lastModified: Date.now() });
   };
-  const attachmentScope = () => (findBox() || box)?.closest('form,fieldset') || findBox() || box;
+  const occurrences = t => { let n = 0, i = -1; const s = document.body?.innerText || ''; while (t && (i = s.indexOf(t, i + 1)) >= 0) n++; return n; };
   const attachSnap = f => ({
-    imgs: attachmentScope().querySelectorAll('img[src^="blob:"]').length,
-    nodes: attachmentScope().querySelectorAll('[data-testid*="attachment" i],[data-testid*="file-thumbnail" i],[data-testid*="uploaded" i]').length
+    imgs: document.querySelectorAll('img[src^="blob:"]').length,
+    nodes: document.querySelectorAll('[data-testid*="attachment" i],[data-testid*="file-thumbnail" i],[data-testid*="uploaded" i]').length,
+    name: occurrences(f.name.length > 24 ? f.name.slice(0, 12) : f.name)
   });
-  const attachChanged = (b, n) => n.imgs > b.imgs || n.nodes > b.nodes;
+  const attachChanged = (b, n) => n.imgs > b.imgs || n.nodes > b.nodes || n.name > b.name;
   const accepts = (inp, f) => {
     const acc = String(inp.accept || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
     if (!acc.length) return true;
@@ -259,7 +260,7 @@ async function pageTask(a) {
       for (const t of ['dragenter', 'dragover', 'drop']) target.dispatchEvent(new DragEvent(t, { dataTransfer: dt, bubbles: true, cancelable: true }));
     }]
   ];
-  const upScope = () => (findBox() || box)?.closest('form,fieldset') || findBox() || box;
+  const upScope = () => (findBox() || box)?.closest('form,fieldset') || document.body;
   const uploading = () => [...upScope().querySelectorAll('[role="progressbar"],[aria-busy="true"],[class*="animate-spin"],[class*="spinner" i],[class*="uploading" i],[data-state="uploading"]')].some(visible);
   const attachAll = async () => {
     for (const f of files) {
@@ -292,7 +293,7 @@ async function pageTask(a) {
   // Chat sites often render their Send control only after text is entered.
   // Check the composer here; verify the actual Send control after typing below.
   if(!findBox())return R('blocked','The composer is not ready. Nothing was typed.');
-  // ---- last gate: local extension background confirms not cancelled / paused ----
+  // ---- last gate: server confirms not cancelled / paused ----
   const gate = await ask({ type: 'cq-gate', id: a.id, token: a.token });
   if (!gate?.ok) return R('aborted', 'Sending was cancelled at the final check: ' + (gate?.error || 'ChatQueue did not respond') + ' — nothing was typed.');
 
@@ -300,6 +301,13 @@ async function pageTask(a) {
   if (squash(textOf(box))) return R('blocked', 'The composer contained text just before sending. Nothing was typed.');
   const beforeUsers = users().length;
   const want40 = squash(a.message).slice(0, 40);
+  // How many times our text appears on the page OUTSIDE the composer (independent of site-specific bubble selectors).
+  const occ = () => {
+    const count = t => { let n = 0, i = -1; while ((i = t.indexOf(want40, i + 1)) >= 0) n++; return n; };
+    const c = findBox() || box;
+    return count(squash(document.body?.innerText)) - (c ? count(squash(textOf(c))) : 0);
+  };
+  const occ0 = occ();
   const upBase = uploading();
   if (files.length) { const bad = await attachAll(); if (bad) return bad; box = findBox() || box; } 
 
@@ -362,7 +370,7 @@ async function pageTask(a) {
   btn.click();
 
   // ---- verify: several independent signals, because real sites change their markup ----
-  let sawStop = false, nUsers = beforeUsers, cleared = false;
+  let sawStop = false, nUsers = beforeUsers, nOcc = occ0, cleared = false;
   for (let i = 0; i < 40; i++) {
     await pause(500);
     const list = users();
@@ -370,19 +378,21 @@ async function pageTask(a) {
     const lastText = list.length ? squash(list[list.length - 1].innerText || list[list.length - 1].textContent) : '';
     const cur = findBox();
     cleared = !cur || !squash(textOf(cur));
+    nOcc = occ();
     if (anyVisible(cfg.stop)) sawStop = true;
     const delay = btnAt - a.sendAt;
     const late = delay > 3000 ? ` (${Math.round(delay / 1000)} seconds late)` : '';
     const ok = 'Message appeared in the conversation' + late + '. Keep the tab open until the reply finishes.';
     if (nUsers > beforeUsers && (lastText.includes(want40) || cleared)) return R('sent', ok);
+    if (nOcc > occ0 && cleared) return R('sent', ok);               // text now shows in the conversation, composer emptied
     if (cleared && sawStop) return R('sent', ok);                   // composer emptied and the model started answering
-    if (i >= 5 && nUsers === beforeUsers && !cleared) {
+    if (i >= 5 && nUsers === beforeUsers && nOcc <= occ0 && !cleared) {
       const lim = limitInfo();
       if (lim) { clearBox(cur); return limited(lim, ' Text was cleared and the message was not sent.'); }
     }
     // An empty composer alone does not prove delivery.
   }
-  const diag = ` [Diagnostics: user messages ${nUsers}/${beforeUsers}; composer ${cleared ? 'empty' : 'filled'}; stop button ${sawStop ? 'seen' : 'not seen'}]`;
+  const diag = ` [Diagnostics: user messages ${nUsers}/${beforeUsers}; page occurrences ${nOcc}/${occ0}; composer ${cleared ? 'empty' : 'filled'}; stop button ${sawStop ? 'seen' : 'not seen'}]`;
   return R('review', btn ? 'Send was clicked but delivery could not be confirmed. Check the conversation; the message will not be retried automatically.' + diag
                         : 'Send did not become available within 3 minutes (the previous reply may still be running). Check the composer.' + diag);
 }

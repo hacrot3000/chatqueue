@@ -2,7 +2,7 @@
 const API = globalThis.browser ?? globalThis.chrome;
 const VERSION = API.runtime.getManifest().version;
 const PREP_MS = 75000, MAX_JOBS = 500, MAX_HISTORY = 500;
-const ALARM_PREFIX = 'cq-job:', SCAN_ALARM = 'cq-scan'; // legacy scan alarm, cleared at startup
+const ALARM_PREFIX = 'cq-job:', SCAN_ALARM = 'cq-scan';
 const DEFAULTS = {schema:2,paused:false,projects:[{id:'inbox',name:'Inbox'}],targets:[],jobs:[],history:[],templates:[
   {id:'continue',name:'Continue',text:'Continue from where you left off.'},
   {id:'review',name:'Review and revise',text:'Review your previous answer, fix any issues, and continue.'}
@@ -18,32 +18,14 @@ const serviceFor = u => {
 };
 const safeURL = raw => { const u = new URL(raw); if (!serviceFor(u)) throw new Error('Open a ChatGPT or Claude conversation.'); return u.origin + norm(u.pathname); };
 const clone = v => JSON.parse(JSON.stringify(v));
-// Remove legacy account identifiers from targets, job snapshots and restored backups.
-function sanitizeTarget(t) {
-  if (t && typeof t === 'object' && Object.prototype.hasOwnProperty.call(t,'account_marker')) {
-    delete t.account_marker;
-    t.document_token='';
-  }
-}
-function sanitizeState(s) {
-  for (const t of s.targets || []) sanitizeTarget(t);
-  for (const j of s.jobs || []) sanitizeTarget(j.target);
-  for (const n of s.suggestions || []) if(n && typeof n==='object') n.text='The site reports a usage limit.';
-  for (const j of [...(s.jobs || []), ...(s.history || [])]) {
-    if(typeof j.detail==='string' && j.detail.startsWith('The site reports a usage limit')) {
-      j.detail=j.detail.replace(/: «[^»]*»/g,'');
-    }
-  }
-  return s;
-}
 async function getState() {
   const raw = (await API.storage.local.get('state')).state || {};
   const s = {...clone(DEFAULTS),...raw,settings:{...DEFAULTS.settings,...(raw.settings||{})}};
   if (!Array.isArray(s.projects)||!s.projects.length) s.projects=clone(DEFAULTS.projects);
   for(const k of ['targets','jobs','history','templates']) if(!Array.isArray(s[k]))s[k]=clone(DEFAULTS[k]);
-  return sanitizeState(s);
+  return s;
 }
-async function putState(s) { s.schema=2; await API.storage.local.set({state:sanitizeState(s)}); return s; }
+async function putState(s) { s.schema=2; await API.storage.local.set({state:s}); return s; }
 function mutate(fn) {
   const operation=stateWrite.then(async()=>{const s=await getState();const result=await fn(s);await putState(s);return result;});
   stateWrite=operation.then(()=>undefined,()=>undefined);
@@ -52,10 +34,10 @@ function mutate(fn) {
 async function updateJob(id, change) { return mutate(s=>{const j=s.jobs.find(x=>x.id===id);if(!j)return false;Object.assign(j,change,{updatedAt:Date.now()});return true;}); }
 async function inject(tabId,args){await API.tabs.executeScript(tabId,{file:'page-task.js'});return API.tabs.sendMessage(tabId,{type:'cq-page-task',args});}
 async function containerLabel(id){if(id==='firefox-default')return 'Default';try{return (await API.contextualIdentities.get(id)).name||id}catch{return id}}
-async function inspect(tabId,bind=false){
+async function inspect(tabId,bind=false,includeDraft=false){
   const tab=await API.tabs.get(tabId);if(tab.incognito||tab.discarded||tab.status!=='complete')throw new Error('The tab is not ready.');
   const url=safeURL(tab.url),service=serviceFor(new URL(url));
-  const r=await inject(tabId,{inspect:true,bind_session:bind,url,service});if(r?.status!=='context')throw new Error(r?.detail||'The page is not ready.');
+  const r=await inject(tabId,{inspect:true,bind_session:bind,includeDraft,url,service});if(r?.status!=='context')throw new Error(r?.detail||'The page is not ready.');
   const d=JSON.parse(r.detail);if(bind&&(!d.document_token||!d.composer))throw new Error('The signed-in account or message composer is not ready.');
   return {...d,tab_id:tabId,container_id:tab.cookieStoreId||'firefox-default',container_label:await containerLabel(tab.cookieStoreId||'firefox-default'),url,service,title:tab.title||service};
 }
@@ -63,7 +45,7 @@ function sameTab(tab,target){try{return !!tab&&!tab.incognito&&!tab.discarded&&t
 async function liveTarget(target){
   const tab=await API.tabs.get(target.tab_id).catch(()=>null);if(!sameTab(tab,target))throw new Error('The confirmed tab or Container has closed or changed.');
   const live=await inspect(tab.id);if(!live.document_token||live.document_token!==target.document_token)throw new Error('The tab was reloaded. Confirm the destination again.');
-
+  if(target.account_marker&&live.account_marker!==target.account_marker)throw new Error('The visible account changed or cannot be verified.');
   if(target.model_lock&&(!live.model||live.model!==target.model))throw new Error('The selected model changed.');return {tab,live};
 }
 function nextRepeat(rep,after){
@@ -106,11 +88,10 @@ async function doRebuild(){
   if(s.paused)return;
   for(const j of s.jobs){if(j.status!=='pending'||running.has(j.id))continue;const wake=Math.max(now+100,j.at-PREP_MS);if(wake<=now+500)void execute(j.id);else await API.alarms.create(ALARM_PREFIX+j.id,{when:wake});}
 }
-async function recover(){await mutate(s=>{for(const j of s.jobs)if(j.status==='running'){j.status='review';j.detail='Firefox closed during a send. Check manually to avoid duplicate delivery.';}});await API.alarms.clear(SCAN_ALARM);await rebuild();}
+async function recover(){await mutate(s=>{for(const j of s.jobs)if(j.status==='running'){j.status='review';j.detail='Firefox closed during a send. Check manually to avoid duplicate delivery.';}});await rebuild();await scanLimits();}
 async function scanLimits(){
-  const state=await getState(),suggestions=[];
-  const tabs=[];for(const target of state.targets){try{const {tab}=await liveTarget(target);if(!tabs.some(t=>t.id===tab.id))tabs.push(tab)}catch{}}
-  for(const t of tabs.slice(0,20)){if(t.incognito||t.discarded||t.status!=='complete')continue;try{const u=new URL(t.url),service=serviceFor(u);if(!service)continue;const r=await inject(t.id,{scan:true,service});const d=r?.detail&&JSON.parse(r.detail);if(d?.text)suggestions.push({id:crypto.randomUUID(),tab_id:t.id,url:safeURL(t.url),service,text:'The site reports a usage limit.',until:d.until||0,confidence:d.confidence,seenAt:Date.now()});}catch{}}
+  const tabs=await API.tabs.query({url:['https://chatgpt.com/*','https://claude.ai/*']}),suggestions=[];
+  for(const t of tabs.slice(0,20)){if(t.incognito||t.discarded||t.status!=='complete')continue;try{const u=new URL(t.url),service=serviceFor(u);if(!service)continue;const r=await inject(t.id,{scan:true,service});const d=r?.detail&&JSON.parse(r.detail);if(d?.text)suggestions.push({id:crypto.randomUUID(),tab_id:t.id,url:safeURL(t.url),service,text:d.text,until:d.until||0,confidence:d.confidence,seenAt:Date.now()});}catch{}}
   await mutate(s=>{s.suggestions=suggestions;});await setBadge(suggestions.length);
 }
 async function setBadge(n){try{await API.browserAction.setBadgeText({text:n?String(n):''});await API.browserAction.setBadgeBackgroundColor({color:'#d97706'})}catch{}}
@@ -128,7 +109,7 @@ API.runtime.onMessage.addListener((msg,sender)=>{
   switch(msg?.type){
     case'state':return getState();
     case'chat-tabs':return(async()=>{const tabs=await API.tabs.query({url:['https://chatgpt.com/*','https://claude.ai/*']}),out=[];for(const t of tabs){try{const url=safeURL(t.url);out.push({id:t.id,url,title:t.title||serviceFor(new URL(url)),service:serviceFor(new URL(url)),container_id:t.cookieStoreId||'firefox-default',container_label:await containerLabel(t.cookieStoreId||'firefox-default'),lastAccessed:t.lastAccessed||0})}catch{}}return out.sort((a,b)=>b.lastAccessed-a.lastAccessed)})();
-    case'bind':return(async()=>{const c=await inspect(msg.tabId,true),target={id:crypto.randomUUID(),tab_id:c.tab_id,container_id:c.container_id,container_label:c.container_label,url:c.url,service:c.service,document_token:c.document_token,model:c.model||'',model_lock:!!msg.modelLock,label:String(msg.label||c.title||c.service).slice(0,80),title:c.title};await mutate(s=>{const old=s.targets.findIndex(t=>t.url===target.url&&t.container_id===target.container_id);if(old>=0){target.id=s.targets[old].id;s.targets[old]=target}else s.targets.unshift(target);});return{target}})();
+    case'bind':return(async()=>{const c=await inspect(msg.tabId,true,true),target={id:crypto.randomUUID(),tab_id:c.tab_id,container_id:c.container_id,container_label:c.container_label,url:c.url,service:c.service,document_token:c.document_token,account_marker:c.account_marker,model:c.model||'',model_lock:!!msg.modelLock,label:String(msg.label||c.title||c.service).slice(0,80),title:c.title};await mutate(s=>{const old=s.targets.findIndex(t=>t.url===target.url&&t.container_id===target.container_id);if(old>=0){target.id=s.targets[old].id;s.targets[old]=target}else s.targets.unshift(target);});return{target,draft:c.draft||''}})();
     case'test-target':return(async()=>{const s=await getState(),t=s.targets.find(x=>x.id===msg.id);if(!t)throw new Error('Destination not found.');const {tab}=await liveTarget(t),r=await inject(tab.id,{kind:'test',url:t.url,service:t.service,target:t});return{ok:r?.status==='test_passed',detail:r?.detail||'Check failed.'}})();
     case'add-jobs':return(async()=>{const p=msg.payload||{};const jobs=await mutate(s=>{const target=s.targets.find(t=>t.id===p.targetId);if(!target)throw new Error('Select a destination.');const messages=(p.messages||[]).filter(m=>String(m.text||'').trim());if(!messages.length)throw new Error('At least one text message is required; files may accompany text.');for(const m of messages)if(String(m.text||'').length>32000)throw new Error('Message text is too long.');const ats=p.mode==='after_reply'?[Date.now()+5000]:p.mode==='repeat'?[nextRepeat(p.repeat,Date.now())]:(p.times||[]);if(!ats.length||!ats[0])throw new Error('Choose a send time.');const jobs=[];for(const at0 of ats){const at=Number(at0);if(!Number.isFinite(at)||at<Date.now()+3000||at>Date.now()+366*86400000)throw new Error('Invalid send time.');const j={id:crypto.randomUUID(),token:crypto.randomUUID(),projectId:p.projectId||'inbox',targetId:target.id,target:{...target},messages:clone(messages),cursor:0,at,status:'pending',detail:'',mode:p.mode||'time',afterReply:p.mode==='after_reply',gapSec:Number(p.gapSec)||5,maxWaitMinutes:Number(p.maxWaitMinutes)||120,deadlineMinutes:Number(p.deadlineMinutes)||30,repeat:p.repeat||null,createdAt:Date.now(),updatedAt:Date.now()};s.jobs.unshift(j);jobs.push(j);}s.jobs=s.jobs.slice(0,MAX_JOBS);return jobs;});await rebuild();return{jobs}})();
     case'job-action':return(async()=>{const allowed=['cancel','delete','retry'];if(!allowed.includes(msg.action))throw new Error('Invalid action.');await mutate(s=>{const i=s.jobs.findIndex(j=>j.id===msg.id);if(i<0)throw new Error('Message not found.');const j=s.jobs[i];if(msg.action==='delete')s.jobs.splice(i,1);if(msg.action==='cancel'){j.status='cancelled';j.detail='Cancelled by user.';}if(msg.action==='retry'){if(!['blocked','missed','limited','review'].includes(j.status))throw new Error('This message cannot be retried.');const t=s.targets.find(x=>x.id===j.targetId);if(!t)throw new Error('Confirm the destination again.');j.target={...t};j.token=crypto.randomUUID();j.at=Number(msg.at)||Date.now()+60000;j.status='pending';j.detail='';}});await rebuild();return{ok:true}})();
@@ -143,7 +124,7 @@ API.runtime.onMessage.addListener((msg,sender)=>{
     case'scan':return scanLimits().then(()=>({ok:true}));
   }
 });
-API.alarms.onAlarm.addListener(a=>{if(a.name.startsWith(ALARM_PREFIX))void rebuild();});
+API.alarms.onAlarm.addListener(a=>{if(a.name.startsWith(ALARM_PREFIX))void rebuild();if(a.name===SCAN_ALARM)void scanLimits();});
 // Open the compact composer as a normal extension window. A toolbar popup
 // unloads when Firefox's native file picker takes focus, losing the selection.
 const quickWindows=new Map(),openingQuickTabs=new Set();
@@ -162,4 +143,4 @@ API.browserAction.onClicked.addListener(tab=>(async()=>{
 API.windows.onRemoved.addListener(id=>{for(const [tabId,winId] of quickWindows)if(winId===id)quickWindows.delete(tabId)});
 API.runtime.onStartup.addListener(()=>void recover());API.runtime.onInstalled.addListener(()=>void recover());
 API.tabs.onUpdated.addListener((id,c)=>{if(c.status==='complete')void mutate(s=>{for(const t of s.targets)if(t.tab_id===id)t.document_token='';});});
-void recover();
+(async()=>{const a=await API.alarms.get(SCAN_ALARM);if(!a)await API.alarms.create(SCAN_ALARM,{periodInMinutes:1});await recover();})();
