@@ -880,7 +880,7 @@
       method: "GET", credentials: "include", redirect: "error",
       referrerPolicy: "no-referrer", cache: "no-store", headers: resolved.headers, signal,
     });
-    if (!response.ok || /text\/html/i.test(response.headers.get("content-type") || "")) throw new Error("Authenticated download did not return a file");
+    if (!response.ok || (/text\/html/i.test(response.headers.get("content-type") || "") && !/\.html?$/i.test(filename))) throw new Error("Authenticated download did not return a file");
     const blobUrl = URL.createObjectURL(await response.blob());
     let id;
     const release = () => {
