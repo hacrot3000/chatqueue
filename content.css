@@ -1,0 +1,846 @@
+#cqs-preview-bar,
+#cqs-preview-bar *,
+#cqs-manager,
+#cqs-manager *,
+#cqs-toast,
+#cqs-toast *,
+#cqs-schedule-panel,
+#cqs-schedule-panel *,
+button#cqs-floating-button {
+  box-sizing: border-box;
+}
+
+button#cqs-floating-button {
+  appearance: none;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  padding: 0;
+  margin-inline-start: 2px;
+  margin-inline-end: 2px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary, var(--text-primary, #6b7280));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: none;
+  vertical-align: middle;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+button#cqs-floating-button:hover,
+button#cqs-floating-button:focus-visible {
+  background: color-mix(in srgb, var(--text-primary, #111827) 9%, transparent);
+  color: var(--text-primary, #111827);
+  outline: none;
+}
+
+button#cqs-floating-button .cqs-btn-icon {
+  width: 20px;
+  height: 20px;
+  display: block;
+}
+
+button#cqs-floating-button .cqs-btn-icon svg {
+  width: 20px;
+  height: 20px;
+  display: block;
+  stroke: currentColor;
+}
+
+button#cqs-floating-button .cqs-btn-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+
+button#cqs-floating-button .cqs-btn-badge {
+  position: absolute;
+  top: 1px;
+  right: 0;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: rgb(16, 163, 127);
+  color: #ffffff;
+  font: 800 10px/1 ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+#cqs-preview-bar {
+  width: min(100%, 820px);
+  min-height: 30px;
+  margin: 0 auto 7px auto;
+  padding: 4px 6px 4px 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid rgba(142, 142, 160, 0.24);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--main-surface-primary, #ffffff) 92%, transparent);
+  color: var(--text-primary, #111827);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.055);
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  z-index: 35;
+}
+
+#cqs-preview-bar[hidden] {
+  display: none !important;
+}
+
+#cqs-preview-bar.cqs-running {
+  border-color: rgba(16, 163, 127, 0.48);
+  box-shadow: 0 4px 18px rgba(16, 163, 127, 0.12);
+}
+
+#cqs-preview-bar .cqs-preview-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+}
+
+#cqs-preview-bar .cqs-count {
+  flex: 0 0 auto;
+  min-width: 52px;
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: rgba(16, 163, 127, 0.12);
+  color: color-mix(in srgb, var(--text-primary, #111827) 80%, rgb(16, 163, 127));
+  font-size: 12px;
+  font-weight: 850;
+  text-align: center;
+}
+
+#cqs-preview-bar .cqs-preview-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  line-height: 1.2;
+  opacity: 0.84;
+}
+
+#cqs-preview-bar .cqs-preview-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+#cqs-preview-bar button,
+#cqs-manager button,
+#cqs-toast button {
+  appearance: none;
+  border: 1px solid rgba(142, 142, 160, 0.32);
+  border-radius: 999px;
+  background: var(--main-surface-primary, #ffffff);
+  color: var(--text-primary, #111827);
+  padding: 5px 8px;
+  font: 700 12px/1 ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+#cqs-preview-bar button:hover,
+#cqs-manager button:hover,
+#cqs-toast button:hover {
+  background: var(--main-surface-secondary, #f7f7f8);
+}
+
+#cqs-preview-bar button[data-cqs-action="stop"],
+#cqs-manager button[data-cqs-action="stop"] {
+  border-color: rgba(245, 158, 11, 0.52);
+  color: rgb(146, 64, 14);
+}
+
+#cqs-preview-bar button[data-cqs-action="clear"],
+#cqs-manager button[data-cqs-action="clear"],
+#cqs-manager button[data-cqs-action="delete-item"] {
+  border-color: rgba(220, 38, 38, 0.33);
+  color: rgb(185, 28, 28);
+}
+
+#cqs-preview-bar button:disabled,
+#cqs-manager button:disabled,
+#cqs-toast button:disabled {
+  cursor: not-allowed;
+  opacity: 0.46;
+}
+
+#cqs-manager[hidden] {
+  display: none !important;
+}
+
+#cqs-manager {
+  position: fixed;
+  right: 12px;
+  bottom: 92px;
+  left: auto;
+  width: min(380px, calc(100vw - 24px));
+  max-height: min(58vh, 520px);
+  z-index: 9999;
+  pointer-events: none;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: var(--text-primary, #111827);
+}
+
+#cqs-manager .cqs-manager-card {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  max-height: min(58vh, 520px);
+  border: 1px solid rgba(142, 142, 160, 0.32);
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--main-surface-primary, #ffffff) 97%, transparent);
+  box-shadow: 0 18px 54px rgba(0, 0, 0, 0.20);
+  overflow: hidden;
+}
+
+#cqs-manager .cqs-manager-head {
+  flex: 0 0 auto;
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  gap: 12px;
+  padding: 12px 12px 8px 12px;
+  border-bottom: 1px solid rgba(142, 142, 160, 0.16);
+}
+
+#cqs-manager .cqs-manager-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+#cqs-manager .cqs-manager-title {
+  font-size: 14px;
+  font-weight: 850;
+}
+
+#cqs-manager .cqs-manager-badge {
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: rgba(16, 163, 127, 0.12);
+  color: color-mix(in srgb, var(--text-primary, #111827) 78%, rgb(16, 163, 127));
+  font-size: 12px;
+  font-weight: 800;
+}
+
+#cqs-manager .cqs-manager-subtitle {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.35;
+  opacity: 0.62;
+}
+
+#cqs-manager .cqs-manager-close {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 999px;
+  font-size: 18px;
+  line-height: 1;
+}
+
+#cqs-manager .cqs-manager-list {
+  flex: 1 1 auto;
+  min-height: 84px;
+  overflow: auto;
+  padding: 10px 10px 4px 10px;
+}
+
+#cqs-manager .cqs-empty-note {
+  padding: 18px 12px;
+  border: 1px dashed rgba(142, 142, 160, 0.36);
+  border-radius: 14px;
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.45;
+  opacity: 0.72;
+}
+
+#cqs-manager .cqs-item-card {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr);
+  gap: 8px;
+  padding: 9px;
+  margin-bottom: 8px;
+  border: 1px solid rgba(142, 142, 160, 0.22);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--main-surface-secondary, #f7f7f8) 72%, transparent);
+}
+
+#cqs-manager .cqs-item-index {
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: rgba(142, 142, 160, 0.12);
+  font-size: 12px;
+  font-weight: 850;
+}
+
+#cqs-manager .cqs-item-body {
+  min-width: 0;
+}
+
+#cqs-manager .cqs-item-textarea {
+  width: 100%;
+  min-height: 68px;
+  max-height: 180px;
+  resize: vertical;
+  border: 1px solid rgba(142, 142, 160, 0.30);
+  border-radius: 12px;
+  padding: 8px 9px;
+  background: var(--main-surface-primary, #ffffff);
+  color: var(--text-primary, #111827);
+  outline: none;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+#cqs-manager .cqs-item-textarea:focus {
+  border-color: rgba(16, 163, 127, 0.72);
+  box-shadow: 0 0 0 2px rgba(16, 163, 127, 0.12);
+}
+
+#cqs-manager .cqs-item-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+#cqs-manager .cqs-item-actions button {
+  padding: 4px 7px;
+  font-size: 11px;
+}
+
+#cqs-manager .cqs-item-scheduled {
+  border-color: rgba(16, 163, 127, 0.28);
+  background: color-mix(in srgb, var(--main-surface-secondary, #f7f7f8) 78%, rgba(16, 163, 127, 0.05));
+}
+
+#cqs-manager .cqs-item-schedule-index {
+  background: rgba(16, 163, 127, 0.12);
+  color: color-mix(in srgb, var(--text-primary, #111827) 76%, rgb(16, 163, 127));
+  font-size: 17px;
+}
+
+#cqs-manager .cqs-item-schedule-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+#cqs-manager .cqs-item-schedule-meta strong {
+  font-size: 11px;
+  font-weight: 760;
+  color: var(--text-secondary, #6b7280);
+}
+
+#cqs-manager .cqs-item-schedule-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(16, 163, 127, 0.12);
+  color: color-mix(in srgb, var(--text-primary, #111827) 78%, rgb(16, 163, 127));
+  font-size: 10px;
+  font-weight: 800;
+}
+
+#cqs-manager .cqs-item-scheduled-text[readonly] {
+  cursor: default;
+  resize: vertical;
+  background: color-mix(in srgb, var(--main-surface-primary, #ffffff) 94%, rgba(16, 163, 127, 0.03));
+}
+
+#cqs-manager .cqs-manager-actions {
+  flex: 0 0 auto;
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 12px 12px 12px;
+  border-top: 1px solid rgba(142, 142, 160, 0.16);
+}
+
+#cqs-toast {
+  position: fixed;
+  right: 12px;
+  bottom: 24px;
+  z-index: 10000;
+  max-width: min(420px, calc(100vw - 24px));
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(142, 142, 160, 0.32);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--main-surface-primary, #ffffff) 97%, transparent);
+  color: var(--text-primary, #111827);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.16);
+  font: 700 12px/1.3 ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+#cqs-toast[hidden] {
+  display: none !important;
+}
+
+#cqs-toast .cqs-toast-message {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#cqs-toast button {
+  flex: 0 0 auto;
+  padding: 4px 8px;
+  color: rgb(16, 163, 127);
+  border-color: rgba(16, 163, 127, 0.35);
+}
+
+@media (max-width: 700px) {
+  #cqs-preview-bar {
+    border-radius: 14px;
+  }
+
+  #cqs-preview-bar .cqs-preview-actions button[data-cqs-action="open-manager"] {
+    max-width: 46px;
+    overflow: hidden;
+    text-overflow: clip;
+  }
+
+  #cqs-manager {
+    right: 8px;
+    left: 8px;
+    bottom: 86px;
+    width: auto;
+    max-height: min(64vh, 560px);
+  }
+
+  #cqs-manager .cqs-manager-card {
+    max-height: min(64vh, 560px);
+  }
+}
+
+button#cqs-floating-button .cqs-btn-badge[hidden] {
+  display: none !important;
+}
+
+#cqs-preview-bar.cqs-running .cqs-count {
+  position: relative;
+  padding-left: 19px;
+}
+
+#cqs-preview-bar.cqs-running .cqs-count::before {
+  content: "";
+  position: absolute;
+  left: 7px;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgb(16, 163, 127);
+  transform: translateY(-50%);
+  animation: cqs-queue-pulse 1.25s ease-in-out infinite;
+}
+
+@keyframes cqs-queue-pulse {
+  0%, 100% {
+    opacity: 0.38;
+    transform: translateY(-50%) scale(0.78);
+  }
+  50% {
+    opacity: 1;
+    transform: translateY(-50%) scale(1.18);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #cqs-preview-bar.cqs-running .cqs-count::before {
+    animation: none;
+    opacity: 1;
+  }
+}
+
+#cqs-manager .cqs-manager-icon {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  border-radius: 7px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
+}
+
+#cqs-schedule-panel {
+  position: fixed;
+  z-index: 10020;
+  max-height: min(68vh, 560px);
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid rgba(142, 142, 160, 0.28);
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--main-surface-primary, #ffffff) 96%, transparent);
+  color: var(--text-primary, #111827);
+  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.18);
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  backdrop-filter: blur(16px);
+}
+
+#cqs-schedule-panel[hidden] {
+  display: none !important;
+}
+
+#cqs-schedule-panel .cqs-schedule-head,
+#cqs-schedule-panel .cqs-schedule-list-head,
+#cqs-schedule-panel .cqs-schedule-actions,
+#cqs-schedule-panel .cqs-schedule-item {
+  display: flex;
+  align-items: center;
+}
+
+#cqs-schedule-panel .cqs-schedule-head {
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 7px;
+}
+
+#cqs-schedule-panel .cqs-schedule-head > div {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+#cqs-schedule-panel .cqs-schedule-head strong {
+  font-size: 14px;
+  font-weight: 760;
+}
+
+#cqs-schedule-panel .cqs-schedule-head span {
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(16, 163, 127, 0.12);
+  color: color-mix(in srgb, var(--text-primary, #111827) 82%, rgb(16, 163, 127));
+  font-size: 10px;
+  font-weight: 750;
+}
+
+#cqs-schedule-panel button {
+  appearance: none;
+  border: 1px solid rgba(142, 142, 160, 0.26);
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+}
+
+#cqs-schedule-panel button:hover:not(:disabled),
+#cqs-schedule-panel button:focus-visible {
+  background: color-mix(in srgb, var(--text-primary, #111827) 8%, transparent);
+  outline: none;
+}
+
+#cqs-schedule-panel button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+#cqs-schedule-panel .cqs-schedule-close {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  font-size: 20px;
+  line-height: 1;
+}
+
+#cqs-schedule-panel .cqs-schedule-hint {
+  margin-bottom: 10px;
+  color: var(--text-secondary, #6b7280);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+#cqs-schedule-panel .cqs-schedule-field {
+  display: grid;
+  gap: 5px;
+  margin-top: 9px;
+}
+
+#cqs-schedule-panel .cqs-schedule-field > span {
+  color: var(--text-secondary, #6b7280);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+#cqs-schedule-panel textarea,
+#cqs-schedule-panel input[type="datetime-local"] {
+  width: 100%;
+  border: 1px solid rgba(142, 142, 160, 0.28);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--main-surface-secondary, #f7f7f8) 88%, transparent);
+  color: var(--text-primary, #111827);
+  font: 12px/1.45 ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+#cqs-schedule-panel textarea {
+  min-height: 72px;
+  max-height: 150px;
+  padding: 9px 10px;
+  resize: vertical;
+}
+
+#cqs-schedule-panel input[type="datetime-local"] {
+  min-height: 38px;
+  padding: 7px 9px;
+}
+
+#cqs-schedule-panel textarea:focus,
+#cqs-schedule-panel input[type="datetime-local"]:focus {
+  border-color: rgba(16, 163, 127, 0.65);
+  outline: 2px solid rgba(16, 163, 127, 0.12);
+  outline-offset: 0;
+}
+
+#cqs-schedule-panel .cqs-schedule-zone {
+  margin-top: 5px;
+  color: var(--text-secondary, #6b7280);
+  font-size: 10px;
+}
+
+#cqs-schedule-panel .cqs-schedule-actions {
+  justify-content: flex-end;
+  gap: 7px;
+  margin-top: 11px;
+}
+
+#cqs-schedule-panel .cqs-schedule-actions button {
+  min-height: 34px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+#cqs-schedule-panel .cqs-schedule-actions .cqs-schedule-primary {
+  border-color: rgb(16, 163, 127);
+  background: rgb(16, 163, 127);
+  color: #ffffff;
+}
+
+#cqs-schedule-panel .cqs-schedule-actions .cqs-schedule-primary:hover:not(:disabled),
+#cqs-schedule-panel .cqs-schedule-actions .cqs-schedule-primary:focus-visible {
+  background: rgb(13, 145, 112);
+}
+
+#cqs-schedule-panel .cqs-schedule-manager-hint {
+  margin-top: 9px;
+  padding: 8px 9px;
+  border-radius: 10px;
+  background: color-mix(in srgb, rgb(16, 163, 127) 8%, transparent);
+  color: var(--text-secondary, #6b7280);
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+#cqs-schedule-panel .cqs-schedule-divider {
+  height: 1px;
+  margin: 12px 0 10px;
+  background: rgba(142, 142, 160, 0.2);
+}
+
+#cqs-schedule-panel .cqs-schedule-list-head {
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 7px;
+  font-size: 11px;
+}
+
+#cqs-schedule-panel .cqs-schedule-list-head > span {
+  min-width: 22px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text-primary, #111827) 8%, transparent);
+  text-align: center;
+  font-weight: 750;
+}
+
+#cqs-schedule-panel .cqs-schedule-list {
+  display: grid;
+  gap: 6px;
+}
+
+#cqs-schedule-panel .cqs-schedule-empty {
+  padding: 8px 4px;
+  color: var(--text-secondary, #6b7280);
+  font-size: 11px;
+}
+
+#cqs-schedule-panel .cqs-schedule-item {
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 8px;
+  border: 1px solid rgba(142, 142, 160, 0.18);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--main-surface-secondary, #f7f7f8) 72%, transparent);
+}
+
+#cqs-schedule-panel .cqs-schedule-item-body {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+#cqs-schedule-panel .cqs-schedule-item-body strong {
+  font-size: 11px;
+  font-weight: 720;
+}
+
+#cqs-schedule-panel .cqs-schedule-item-body span {
+  overflow: hidden;
+  color: var(--text-secondary, #6b7280);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#cqs-schedule-panel .cqs-schedule-item > button {
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding: 5px 8px;
+  font-size: 10px;
+}
+
+@media (max-width: 640px) {
+  #cqs-schedule-panel {
+    max-height: 62vh;
+    padding: 10px;
+    border-radius: 16px;
+  }
+
+  #cqs-schedule-panel .cqs-schedule-hint {
+    font-size: 10px;
+  }
+
+  #cqs-schedule-panel textarea {
+    min-height: 64px;
+  }
+}
+
+
+/* Direct download actions beside assistant file controls. */
+.cqs-direct-download-button[data-cqs-direct-download="1"] {
+  appearance: none;
+  display: inline-flex;
+  width: 24px;
+  height: 24px;
+  margin-inline-start: 2px;
+  padding: 0;
+  align-items: center;
+  justify-content: center;
+  vertical-align: -5px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: currentColor;
+  cursor: pointer;
+  opacity: 0.68;
+}
+
+.cqs-direct-download-button[data-cqs-direct-download="1"]:hover:not(:disabled),
+.cqs-direct-download-button[data-cqs-direct-download="1"]:focus-visible {
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  opacity: 1;
+  outline: none;
+}
+
+.cqs-direct-download-button[data-cqs-direct-download="1"]:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 22%, transparent);
+}
+
+.cqs-direct-download-button[data-cqs-direct-download="1"]:disabled {
+  cursor: wait;
+  opacity: 0.72;
+}
+
+.cqs-direct-download-button[data-cqs-direct-download="1"] svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+}
+
+.cqs-direct-download-button[data-cqs-direct-download="1"][data-cqs-state="loading"] svg {
+  animation: cqs-direct-download-spin 0.8s linear infinite;
+}
+
+.cqs-direct-download-button[data-cqs-direct-download="1"][data-cqs-state="success"] {
+  opacity: 1;
+}
+
+.cqs-direct-download-button[data-cqs-direct-download="1"][data-cqs-state="error"] {
+  opacity: 1;
+}
+
+@keyframes cqs-direct-download-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* Keep every injected ChatGPT control in the page's active color scheme. */
+#cqs-preview-bar[data-cqs-theme="light"],
+#cqs-manager[data-cqs-theme="light"],
+#cqs-toast[data-cqs-theme="light"],
+#cqs-schedule-panel[data-cqs-theme="light"],
+button#cqs-floating-button[data-cqs-theme="light"] {
+  --main-surface-primary: #ffffff;
+  --main-surface-secondary: #f7f7f8;
+  --text-primary: #111827;
+  --text-secondary: #6b7280;
+  color-scheme: light;
+}
+
+#cqs-preview-bar[data-cqs-theme="dark"],
+#cqs-manager[data-cqs-theme="dark"],
+#cqs-toast[data-cqs-theme="dark"],
+#cqs-schedule-panel[data-cqs-theme="dark"],
+button#cqs-floating-button[data-cqs-theme="dark"] {
+  --main-surface-primary: #212121;
+  --main-surface-secondary: #303030;
+  --text-primary: #ececec;
+  --text-secondary: #a1a1a1;
+  color-scheme: dark;
+}
+
+#cqs-preview-bar[data-cqs-theme="dark"] button[data-cqs-action="stop"],
+#cqs-manager[data-cqs-theme="dark"] button[data-cqs-action="stop"] {
+  color: #fbbf24;
+}
+
+#cqs-preview-bar[data-cqs-theme="dark"] button[data-cqs-action="clear"],
+#cqs-manager[data-cqs-theme="dark"] button[data-cqs-action="clear"],
+#cqs-manager[data-cqs-theme="dark"] button[data-cqs-action="delete-item"] {
+  color: #fca5a5;
+}
