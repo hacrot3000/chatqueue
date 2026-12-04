@@ -53,10 +53,7 @@ else
 fi
 PROFILE="${CQS_FIREFOX_PROFILE:-$DEFAULT_PROFILE}"
 mkdir -p "$PROFILE"
-if [[ -e "$PROFILE/.parentlock" || -L "$PROFILE/lock" || -e "$PROFILE/parent.lock" ]]; then
-  echo "Profile appears locked. Close Firefox using this profile first: $PROFILE" >&2
-  exit 1
-fi
+# Firefox itself checks the live profile lock; .parentlock may persist after exit.
 ARGS=(run --source-dir "$DIST/unpacked" --target firefox-desktop --firefox-profile "$PROFILE" --keep-profile-changes --no-reload --start-url "https://chatgpt.com/")
 if [[ -n "${CQS_FIREFOX_BINARY:-}" ]]; then
   ARGS+=(--firefox "$CQS_FIREFOX_BINARY")
