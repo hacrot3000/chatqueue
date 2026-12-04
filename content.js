@@ -2432,6 +2432,12 @@
 
     if (action === "continue") {
       if (state.storageFault) { showToast(state.lastError || "Extension storage unavailable"); return; }
+      if (findConversationLimitNotice()) {
+        // Retry on an exhausted chat means continuation, never resetting an
+        // uncertain submission to pending or sending another prompt there.
+        await retryConversationRollover();
+        return;
+      }
       const uncertain = state.queue.filter(item => item.status === "uncertain");
       if (uncertain.length) {
         if (!window.confirm(tr("請確認這些訊息尚未送出，再重新發送。", "Some messages may already have been sent. Confirm that you checked the conversation and want to retry them."))) return;
@@ -2478,7 +2484,7 @@
     state.autoRunArmed = true;
     renderUi();
     setTimeout(() => {
-      if (state.autoRunArmed && !state.pausedReason && !state.running && !state.runPromise && state.queue.length && !state.scopeSwitching && !state.queueStartEditing && !queueStartPending()) {
+      if (state.autoRunArmed && !state.rolloverId && !state.rolloverRecovering && !state.pausedReason && !state.running && !state.runPromise && state.queue.length && !state.scopeSwitching && !state.queueStartEditing && !queueStartPending()) {
         state.autoRunArmed = false;
         const promise = startQueue();
         state.runPromise = promise;
@@ -2714,17 +2720,16 @@
     };
   }
 
+  const rolloverInputState = new WeakMap();
   function renderRolloverSettings(manager) {
     const input = manager.querySelector("[data-cqs-rollover-message]");
     if (!input) return;
-    if (input.dataset.cqsScope !== state.scopeKey) {
-      input.dataset.cqsScope = state.scopeKey;
+    const prior = rolloverInputState.get(input);
+    if (!prior || prior.scope !== state.scopeKey || (!input.matches(":focus") && prior.saved !== state.newConversationMessage)) {
       input.value = state.newConversationMessage;
-    } else if (!input.matches(":focus") && input.dataset.cqsSaved !== state.newConversationMessage) {
-      input.value = state.newConversationMessage;
+      rolloverInputState.set(input, {scope:state.scopeKey,saved:state.newConversationMessage});
     }
-    input.dataset.cqsSaved = state.newConversationMessage;
-    input.disabled = state.storageFault || Boolean(state.rolloverId) || state.rolloverRecovering;
+    input.disabled = state.storageFault || Boolean(state.rolloverId) || state.rolloverRecovering || state.queueStartEditing || state.scopeSwitching;
     manager.querySelector("[data-cqs-action='save-rollover-message']").disabled = input.disabled;
     const cancel = manager.querySelector("[data-cqs-action='cancel-rollover']");
     cancel.hidden = !state.rolloverId;
@@ -2736,19 +2741,50 @@
 
   async function changeRolloverSettings(action, manager) {
     if (!manager || state.storageFault || state.scopeSwitching || state.rolloverRecovering || getScopeKeyForLocation() !== state.scopeKey) return;
-    if (action === "cancel-rollover") {
-      if (state.running || !state.rolloverId) return;
-      state.rolloverId = "";
-      state.rolloverJournal = null;
-      if (state.tabId >= 0) await storageRemoveKey(rolloverJournalKey());
-      // Keep the old queue paused; cancel must not trigger sending.
-      state.pausedReason = "error";
-    } else {
-      if (state.rolloverId) return;
-      state.newConversationMessage = manager.querySelector("[data-cqs-rollover-message]").value.trim().slice(0,20000);
+    const scope = state.scopeKey;
+    const message = manager.querySelector("[data-cqs-rollover-message]").value.trim().slice(0,20000);
+    if (state.queueStartEditing || state.scheduledSendActive) return;
+    if (state.running) {
+      if (action === "cancel-rollover" || state.rolloverId || !state.leaseToken || state.activeRunScope !== scope) return;
+      state.newConversationMessage = message;
+      if (await storageSet(state,scope)) showToast("Continuation settings saved.");
+      renderUi();
+      return;
     }
-    if (await storageSet(state)) showToast("Continuation settings saved.");
-    renderUi();
+    if (state.runPromise) return;
+    state.queueStartEditing=true;
+    state.autoRunArmed=false;
+    let acquired=false;
+    try {
+      await state.pendingPersist;
+      if (state.storageFault || getScopeKeyForLocation()!==scope) return;
+      const lease=await acquireQueueLease(scope);
+      if (!lease.ok) { showToast("Another tab owns this queue. Settings not changed."); return; }
+      acquired=true;
+      const saved=await storageGet(scope);
+      if (!saved || getScopeKeyForLocation()!==scope) return;
+      applySavedQueueState(saved);
+      if (action === "cancel-rollover") {
+        if (!state.rolloverId) return;
+        state.rolloverId="";
+        state.pausedReason="error";
+        state.rolloverJournal=null;
+        // Invalidate source marker before removing the tab journal.
+        if (!(await storageSet(state,scope))) return;
+        if (state.tabId>=0) await storageRemoveKey(rolloverJournalKey());
+      } else {
+        if (state.rolloverId) return;
+        state.newConversationMessage=message;
+        if (!(await storageSet(state,scope))) return;
+      }
+      showToast("Continuation settings saved.");
+    } finally {
+      if (acquired) await releaseQueueLease(scope);
+      state.queueStartEditing=false;
+      markManagerDirty();
+      renderUi();
+      requestAutoRun();
+    }
   }
 
   async function prepareConversationRollover(scope) {
@@ -2763,6 +2799,37 @@
     if (!(await storageWriteKey(rolloverJournalKey(),journal))) return false;
     state.rolloverJournal = journal;
     return true;
+  }
+
+  async function retryConversationRollover() {
+    if (state.running || state.runPromise || state.queueStartEditing || state.scheduledSendActive || state.rolloverRecovering
+      || state.storageFault || !state.queue.length || !state.newConversationMessage.trim()) {
+      showToast("Set a continuation message and stop the current run before retrying.");
+      return;
+    }
+    const scope=state.scopeKey;
+    if (!scope || getScopeKeyForLocation()!==scope) return;
+    state.queueStartEditing=true;
+    let acquired=false, prepared=false;
+    try {
+      await state.pendingPersist;
+      if (state.storageFault || getScopeKeyForLocation()!==scope) return;
+      const lease=await acquireQueueLease(scope);
+      if (!lease.ok) return;
+      acquired=true;
+      const saved=await storageGet(scope);
+      if (!saved || getScopeKeyForLocation()!==scope || !findConversationLimitNotice()) return;
+      applySavedQueueState(saved);
+      state.pausedReason="error";
+      state.lastFailureCode="conversation-length-limit";
+      prepared=await prepareConversationRollover(scope);
+      if (!prepared) showToast("Continuation blocked: confirm project route, empty composer, and handoff settings.");
+    } finally {
+      if (acquired) await releaseQueueLease(scope);
+      state.queueStartEditing=false;
+      renderUi();
+      if (prepared && !state.storageFault) navigateConversationRollover();
+    }
   }
 
   function navigateConversationRollover() {
@@ -3185,7 +3252,7 @@
     if (getScopeKeyForLocation() !== scopeKey || state.scopeKey !== scopeKey) {
       return { ok: false, message: tr("目標分頁已切換到其他聊天室，為避免誤送已取消本次發送。", "The target tab switched to another conversation, so the scheduled send was canceled to prevent a mis-send.") };
     }
-    if (state.running || state.scheduledSendActive) {
+    if (state.running || state.scheduledSendActive || state.rolloverId || state.rolloverRecovering) {
       return { ok: false, message: tr("目標聊天室目前正在執行其他佇列或定時發送。", "The target conversation is already running another queue or scheduled send.") };
     }
 
@@ -3196,7 +3263,7 @@
       await waitFor(() => getComposerInput(), 10000, tr("找不到 ChatGPT 輸入框。", "The ChatGPT composer could not be found."), 200);
       await waitUntilReadyBeforeSend(15000);
 
-      if (state.running || getScopeKeyForLocation() !== scopeKey) {
+      if (state.running || state.rolloverId || state.rolloverRecovering || getScopeKeyForLocation() !== scopeKey) {
         return { ok: false, message: tr("聊天室狀態在發送前發生變化，為避免誤送已取消。", "The conversation state changed before sending, so the scheduled send was canceled.") };
       }
 

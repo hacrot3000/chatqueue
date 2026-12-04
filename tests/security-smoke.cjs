@@ -161,6 +161,9 @@ async function runChecks(read, URLCtor = URL) {
   check("transfer token mismatch fails closed",rollover.planRollover(savedRollover,"wrong","draft-tab:12")===null);
   check("handoff failure cannot trigger recursive rollover",rollover.planRollover({...savedRollover,queue:[{kind:"rollover",text:"handoff"}]},"fixture","draft-tab:12")===null);
   check("new conversation prompt persists",(()=>{restore({newConversationMessage:"handoff",queue:[{text:"x",kind:"rollover"}]});return state.newConversationMessage==="handoff"&&state.queue[0].kind==="rollover"})());
+  check("handoff prompt not mirrored into DOM attributes",!content.includes("dataset.cqsSaved")&&content.includes("rolloverInputState = new WeakMap()"));
+  check("retry at length limit does not reset uncertain items",content.indexOf("await retryConversationRollover();")<content.indexOf('const uncertain = state.queue.filter'));
+  check("rollover settings persist under existing lease",content.includes("const lease=await acquireQueueLease(scope);")&&content.includes("await storageSet(state,scope)"));
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;
