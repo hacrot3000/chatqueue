@@ -11,6 +11,7 @@
   const STORE_PREFIX = "cqs_queue_sender_state_v5:";
   const NOTIFICATION_SETTINGS_KEY = "cqs_notification_settings_v1";
   const SCHEDULE_STORAGE_KEY = "cqs_scheduled_messages_v1";
+  const QUEUE_DIAGNOSTIC_KEY = "cqs_queue_diagnostics_v1";
   const DEFAULT_NOTIFICATION_SETTINGS = Object.freeze({
     enabled: false,
     desktop: true,
@@ -56,6 +57,11 @@
     scheduleDraftSource: "",
     scheduleItems: [],
     dictationFinalizing: false,
+    queueWaitReason: "",
+    queueWaitPhase: "",
+    queueWaitSince: 0,
+    queueWaitCaptured: false,
+    lastQueueDiagnostic: null,
     responseMonitor: {
       initialized: false,
       path: location.pathname,
@@ -717,9 +723,22 @@
       "[class~='group/activity-header']", "[data-local-conversation-item-target-ids]",
     ].join(","))].filter((element) => isVisible(element) && !isCqsUi(element));
     const latestSegment = segments.at(-1) || turn;
-    return [...scope.querySelectorAll(selectors.join(","))]
-      .find((button) => isVisible(button) && !isCqsUi(button) && !isInActivityDetails(button, scope)
-        && (latestSegment.contains(button) || Boolean(latestSegment.compareDocumentPosition(button) & 4))) || null;
+    const eligible = (button) => isVisible(button) && !isCqsUi(button) && !isInActivityDetails(button, scope)
+      && (latestSegment.contains(button) || Boolean(latestSegment.compareDocumentPosition(button) & 4));
+    const known = [...scope.querySelectorAll(selectors.join(","))].find(eligible);
+    if (known) return known;
+    // The new UI uses "Copy" / "Copy message". A generic copy button alone
+    // is not completion evidence: require a response action group with feedback.
+    const feedback = "button[aria-label='Good response'],button[aria-label='Bad response'],button[aria-label='Thumbs up'],button[aria-label='Thumbs down']";
+    return [...scope.querySelectorAll("button[aria-label='Copy'],button[aria-label='Copy message']")].find((button) => {
+      if (!eligible(button) || button.closest("pre,code,[data-testid*='code-block']")) return false;
+      for (let row = button.parentElement, depth = 0; row && row !== scope && depth < 4; row = row.parentElement, depth++) {
+        if (!row.matches("[data-markdown-copy='exclude'],[role='group'],[data-message-actions]")) continue;
+        if (row.querySelector("[data-turn='user'],[data-message-author-role='user'],pre,code")) continue;
+        if ([...row.querySelectorAll(feedback)].some(eligible)) return true;
+      }
+      return false;
+    }) || null;
   }
 
   function isHistoricalWorkElement(element) {
@@ -1809,6 +1828,7 @@
         <div class="cqs-manager-list" data-cqs-list></div>
         <div class="cqs-manager-actions">
           <button type="button" data-cqs-action="add-current">${tr("加入目前輸入並送出", "Queue current input")}</button>
+          <button type="button" data-cqs-action="export-diagnostic">${tr("匯出診斷", "Export diagnostics")}</button>
           <button type="button" data-cqs-action="continue" hidden>${tr("繼續", "Continue")}</button>
           <button type="button" data-cqs-action="stop" hidden>${tr("停止", "Stop")}</button>
           <button type="button" data-cqs-action="clear">${tr("清空", "Clear")}</button>
@@ -1993,7 +2013,7 @@
           : tr("佇列 {count}", "Queue {count}", { count: state.queue.length }));
 
     if (state.running) {
-      const statusText = getQueueStatusText(state.queue[0]?.status);
+      const statusText = getQueueStatusText(state.queue[0]?.status) + (state.queueWaitReason ? " [" + state.queueWaitReason + "]" : "");
       setTextIfChanged(preview, `${statusText} ${runCurrent}/${runTotal}：${shorten(state.queue[0]?.text || "")}`);
     } else if (hasQueue) {
       if (state.pausedReason === "error") {
@@ -2090,6 +2110,11 @@
 
     if (action === "open-manager") {
       openManager(false);
+      return;
+    }
+
+    if (action === "export-diagnostic") {
+      await exportQueueDiagnostic();
       return;
     }
 
@@ -2420,6 +2445,8 @@
     const latestRole = getLatestConversationRole();
     if (latestRole === "assistant") return getAssistantCompletionControl() ? "" : "completion-control-missing";
     if (latestRole === "user") return "assistant-response-missing";
+    // In a known conversation, missing turn markup is not evidence of completion.
+    if (getConversationId()) return "conversation-turns-not-detected";
     return state.responseMonitor.active || state.responseMonitor.pendingUser ? "response-monitor-active" : "";
   }
 
@@ -2427,12 +2454,113 @@
     return !getConversationWaitReason();
   }
 
-  // Diagnostic output is local only: fixed reason codes, no chat text, URLs or IDs.
+  // Diagnostics are structural only. Never read text, input values, cookies,
+  // URLs, identifiers, arbitrary attributes or credentials for this report.
+  const diagnosticSelectors = Object.freeze({
+    composer: "[contenteditable='true'],[data-composer-markdown]",
+    composerControls: "[data-composer-surface-variant] button,fieldset button",
+    copies: "button[aria-label*='Copy'],button[data-testid*='copy']",
+    turns: "[data-message-author-role],[data-turn],[data-markdown-text-style],[data-message-role],[data-author-role],article,[data-testid^='conversation-turn-']",
+    work: "[aria-busy='true'],[data-response-starting],[data-is-streaming='true'],[data-status='running'],[data-state='loading'],[role='progressbar'],.result-streaming",
+    stop: "button[aria-label*='Stop'],button[data-testid*='stop']",
+    status: "[role='status'],[aria-live='polite'],[aria-live='assertive']"
+  });
+  const diagnosticSafeValues = /^(?:true|false|open|closed|idle|loading|pending|running|completed|complete|done|failed|cancelled|canceled|user|assistant|system|tool|user-message|assistant-message|exclude|include|group|status|alert|button|textbox|progressbar|article|main|polite|assertive|off|on|default|single-line|multi-line|Copy|Copy message|Copy response|Copy code|Good response|Bad response|Thumbs up|Thumbs down|Start Voice|Dictate|Stop generating|Stop response|Send prompt|Send message|Ask ChatGPT|composer-submit-button|composer-send-button|send-button|stop-button|composer-stop-button|copy-turn-action-button|copy-response-button|good-response-turn-action-button|bad-response-turn-action-button)$/i;
+  function diagnosticNode(node) {
+    if (!node) return null;
+    const attrs = {};
+    for (const attr of [...(node.attributes || [])].slice(0, 80)) {
+      if (!/^(?:data-[a-z0-9_-]+|aria-[a-z0-9_-]+|role|contenteditable|hidden|inert|disabled|type)$/i.test(attr.name)) continue;
+      attrs[attr.name] = diagnosticSafeValues.test(attr.value) ? attr.value : attr.value === "" ? "" : "[redacted]";
+    }
+    // Only known structural class tokens; arbitrary class strings may contain IDs.
+    const classes = [...(node.classList || [])].filter(c => /^(?:ProseMirror|result-streaming|group\/activity-header|button-icon|markdown|sr-only|hidden|contents|flex|grid|relative|absolute|truncate|animate-[a-z-]+|shimmer[a-z-]*)$/.test(c)).slice(0, 20);
+    return { tag: node.tagName, attrs, classes, visible: isVisible(node) };
+  }
+  function diagnosticAncestry(node) {
+    const chain = [];
+    for (let n = node; n && chain.length < 12; n = n.parentElement) chain.push(diagnosticNode(n));
+    return chain;
+  }
+  function captureQueueDiagnostic(trigger, reason = state.queueWaitReason, phase = state.queueWaitPhase) {
+    try {
+      const monitor = state.responseMonitor;
+      const groups = {};
+      for (const [name, selector] of Object.entries(diagnosticSelectors)) {
+        const nodes = [...document.querySelectorAll(selector)].filter(n => !isCqsUi(n));
+        // Capture the newest candidates and their parents, including hidden controls.
+        groups[name] = { total: nodes.length, candidates: nodes.slice(-16).map(diagnosticAncestry) };
+      }
+      const input = getComposerInput();
+      const root = getComposerRoot();
+      const report = {
+        schema: "cqs.queue.diagnostics.v1", capturedAt: new Date().toISOString(),
+        version: (firefoxApi || chromeApi)?.runtime?.getManifest?.().version || "unknown",
+        trigger, reason: reason || "unknown", phase: phase || "unknown",
+        waitMs: state.queueWaitSince ? Date.now() - state.queueWaitSince : 0,
+        queue: { count: state.queue.length, running: state.running, pausedReason: state.pausedReason,
+          status: state.queue[0]?.status || "", scheduled: state.scheduledSendActive,
+          scopeMatches: state.scopeKey === getScopeKeyForLocation(), hasLease: Boolean(state.leaseToken) },
+        page: { conversation: Boolean(getConversationId()), visibility: document.visibilityState,
+          readyState: document.readyState, focused: document.hasFocus() },
+        signals: { composer: diagnosticAncestry(input), composerRoot: diagnosticAncestry(root),
+          draftPresent: Boolean(normalizeText(getComposerText())), send: diagnosticAncestry(getSendButton(true)),
+          voice: diagnosticAncestry(getIdleVoiceButton()), stop: diagnosticAncestry(getNativeStopButton()),
+          streaming: diagnosticAncestry(getStreamingIndicator()), activeWork: diagnosticAncestry(getActiveWorkIndicator()),
+          completion: diagnosticAncestry(getAssistantCompletionControl()), latestRole: getLatestConversationRole(),
+          counts: getConversationCounts(), currentView: isConversationViewCurrent(),
+          latestUser: diagnosticAncestry(getLatestUserTurn()), latestAssistant: diagnosticAncestry(getLatestAssistantTurn()) },
+        monitor: { active: monitor.active, pendingUser: monitor.pendingUser, assistantSeen: monitor.assistantSeen,
+          activitySeen: monitor.activitySeen, stableIdleTicks: monitor.stableIdleTicks },
+        groups
+      };
+      state.lastQueueDiagnostic = report;
+      // Dedicated extension storage only, no webpage localStorage fallback.
+      try {
+        const storage = (firefoxApi || chromeApi)?.storage?.local;
+        if (storage) Promise.resolve(storage.set({ [QUEUE_DIAGNOSTIC_KEY]: report })).catch(() => {});
+      } catch (_) {}
+      console.info("[CQS] diagnostic captured", { trigger, reason: report.reason, phase: report.phase });
+      return report;
+    } catch (_) {
+      console.warn("[CQS] diagnostic capture failed");
+      return null;
+    }
+  }
+  async function exportQueueDiagnostic() {
+    let previous = state.lastQueueDiagnostic;
+    try {
+      if (!previous && firefoxApi?.storage?.local) previous = (await firefoxApi.storage.local.get(QUEUE_DIAGNOSTIC_KEY))[QUEUE_DIAGNOSTIC_KEY];
+    } catch (_) {}
+    const current = captureQueueDiagnostic("manual", state.queueWaitReason || getConversationWaitReason(), state.queueWaitPhase);
+    const blob = new Blob([JSON.stringify({ previous: previous || null, current }, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "cqs-diagnostic-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json";
+    document.documentElement.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+
   function reportQueueWait(reason, phase) {
+    const now = Date.now();
+    if (state.queueWaitReason !== reason || state.queueWaitPhase !== phase) {
+      state.queueWaitReason = reason;
+      state.queueWaitPhase = phase;
+      state.queueWaitSince = now;
+      state.queueWaitCaptured = false;
+    }
+    const active = ["native-stop-visible", "streaming", "active-work", "dictation-active"].includes(reason);
+    if (reason && !state.queueWaitCaptured && now - state.queueWaitSince >= (active ? 120000 : 15000)) {
+      state.queueWaitCaptured = true;
+      captureQueueDiagnostic("prolonged-wait", reason, phase);
+    }
     const key = phase + ":" + reason;
-    if (state.lastQueueWaitKey === key && Date.now() - (state.lastQueueWaitAt || 0) < 30000) return;
+    if (state.lastQueueWaitKey === key && now - (state.lastQueueWaitAt || 0) < 30000) return;
     state.lastQueueWaitKey = key;
-    state.lastQueueWaitAt = Date.now();
+    state.lastQueueWaitAt = now;
     console.info("[CQS] queue readiness", { phase, reason: reason || "ready" });
   }
 
@@ -2655,6 +2783,7 @@
       await waitForSubmissionConfirmed(snapshot, text, input);
       return { ok: true, submittedAt: Date.now() };
     } catch (error) {
+      captureQueueDiagnostic("scheduled-error");
       if (composerInserted) clearComposerIfMatches(text);
       return {
         ok: false,
@@ -2776,6 +2905,10 @@
     }
 
     state.running = true;
+    state.queueWaitReason = "";
+    state.queueWaitPhase = "";
+    state.queueWaitSince = 0;
+    state.queueWaitCaptured = false;
     state.autoRunArmed = false;
     state.abort = false;
     state.pausedReason = "";
@@ -2843,6 +2976,7 @@
         showToast(state.lastError);
       } else {
         failed = true;
+        captureQueueDiagnostic("queue-error");
         if (state.queue[0]) {
           if (state.queue[0].status !== "awaiting-response") {
             if (state.queue[0].status === "sending") clearComposerIfMatches(state.queue[0].text);
@@ -2859,6 +2993,8 @@
       const finalRunScope = state.activeRunScope || runScope;
       const shouldRestartForRace = !failed && !stopped && !state.abort && state.queue.length > 0;
       state.running = false;
+      state.queueWaitReason = "";
+      state.queueWaitPhase = "";
       state.autoRunArmed = false;
       state.abort = false;
       state.runTotal = 0;
