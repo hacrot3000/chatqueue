@@ -19,7 +19,9 @@
   const QUEUE_MIGRATION_KEY = "cqs_queue_sender_state_v5_migration";
   const QUEUE_LEASE_TTL_MS = 14000;
   const QUEUE_LEASE_STORAGE_KEY = "cqs_queue_sender_session_leases_v1";
-  const queueLeaseStorage = api.storage?.session || api.storage?.local;
+  // One authoritative extension-private store, including across background restarts.
+  const queueLeaseStorage = api.storage?.local;
+  let leaseMigrationBlockUntil = 0;
   let leaseMutationChain = Promise.resolve();
   let legacyMigrationChain = Promise.resolve();
 
@@ -56,7 +58,7 @@
       const tabId = Number(lease?.tabId);
       const token = String(lease?.token || "");
       const expiresAt = Number(lease?.expiresAt || 0);
-      if (!scopeKey || !Number.isInteger(tabId) || tabId < 0 || !token || expiresAt <= now) {
+      if (!scopeKey || !Number.isInteger(tabId) || tabId < 0 || !token || !Number.isFinite(expiresAt) || expiresAt <= now) {
         changed = true;
         continue;
       }
@@ -67,17 +69,41 @@
   }
 
   async function readQueueLeaseState(now = Date.now()) {
-    if (!queueLeaseStorage?.get) return { leases: {}, changed: false };
+    if (!queueLeaseStorage?.get || !queueLeaseStorage?.set) throw new Error("lease-storage-unavailable");
     const result = await queueLeaseStorage.get(QUEUE_LEASE_STORAGE_KEY);
-    return normalizeStoredLeases(result?.[QUEUE_LEASE_STORAGE_KEY], now);
+    const stored = result?.[QUEUE_LEASE_STORAGE_KEY];
+    const normalized = normalizeStoredLeases(stored, now);
+    leaseMigrationBlockUntil = Number(stored?.blockedUntil) || 0;
+    if (stored?.version !== 2) {
+      // Import any still-live locks from the old session store exactly once.
+      // If it cannot be read, wait out the old lease TTL; never use two
+      // competing lock stores or discard an active owner.
+      try {
+        if (api.storage?.session?.get) {
+          const old = await api.storage.session.get(QUEUE_LEASE_STORAGE_KEY);
+          for (const [scope, lease] of Object.entries(normalizeStoredLeases(old?.[QUEUE_LEASE_STORAGE_KEY], now).leases)) {
+            const prior = normalized.leases[scope];
+            if (prior && (prior.tabId !== lease.tabId || prior.token !== lease.token)) {
+              leaseMigrationBlockUntil = Math.max(leaseMigrationBlockUntil, prior.expiresAt, lease.expiresAt);
+            }
+            if (!prior || prior.expiresAt < lease.expiresAt) normalized.leases[scope] = lease;
+          }
+        }
+      } catch (_) {
+        leaseMigrationBlockUntil = Math.max(leaseMigrationBlockUntil, Date.now() + QUEUE_LEASE_TTL_MS);
+      }
+      await writeQueueLeaseState(normalized.leases);
+    }
+    return normalized;
   }
 
   async function writeQueueLeaseState(leases) {
     if (!queueLeaseStorage?.set) throw new Error("queue-lease-storage-unavailable");
     await queueLeaseStorage.set({
       [QUEUE_LEASE_STORAGE_KEY]: {
-        version: 1,
+        version: 2,
         updatedAt: Date.now(),
+        blockedUntil: leaseMigrationBlockUntil,
         leases,
       },
     });
@@ -90,6 +116,7 @@
       if (!scopeKey || tabId < 0) return { ok: false, reason: "invalid-context", retryAfterMs: 3000 };
       const now = Date.now();
       const { leases } = await readQueueLeaseState(now);
+      if (leaseMigrationBlockUntil > now) return {ok:false,reason:"lease-migration-wait",retryAfterMs:leaseMigrationBlockUntil-now};
       const existing = leases[scopeKey];
       if (existing && existing.tabId !== tabId) {
         return {
@@ -1106,6 +1133,10 @@
     });
   }
 
+  function queueLeaseReply(task) {
+    return Promise.resolve(task).catch(() => ({ok:false,reason:"lease-storage-unavailable",retryAfterMs:3000}));
+  }
+
   api.runtime.onMessage.addListener((message, sender) => {
     if (!message || typeof message !== "object") return undefined;
     if (message.type === "CQS_GET_TAB_CONTEXT") {
@@ -1115,16 +1146,16 @@
       return claimLegacyQueue(message, sender);
     }
     if (message.type === "CQS_QUEUE_LEASE_ACQUIRE") {
-      return acquireQueueLease(message, sender);
+      return queueLeaseReply(acquireQueueLease(message, sender));
     }
     if (message.type === "CQS_QUEUE_LEASE_RENEW") {
-      return renewQueueLease(message, sender);
+      return queueLeaseReply(renewQueueLease(message, sender));
     }
     if (message.type === "CQS_QUEUE_LEASE_RELEASE") {
-      return releaseQueueLease(message, sender);
+      return queueLeaseReply(releaseQueueLease(message, sender));
     }
     if (message.type === "CQS_QUEUE_LEASE_TRANSFER") {
-      return transferQueueLease(message, sender);
+      return queueLeaseReply(transferQueueLease(message, sender));
     }
     if (message.type === "CQS_SCHEDULE_CREATE") {
       return createScheduledMessage(message, sender);

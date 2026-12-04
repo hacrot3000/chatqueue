@@ -201,6 +201,40 @@ async function runChecks(read, URLCtor = URL) {
   check("Work requires actual timeline ancestry",!workFixture({wrongTimeline:true}).get.getCurrentWorkCompletion());
   check("hidden Work accepted prompt cannot complete",!workFixture({hidden:true}).get.getCurrentWorkCompletion());
   check("Work after-send completion is tied to a new accepted prompt",content.includes('getTurnIdentity(work.user, "user") !== userKeyBefore')&&content.includes('getTurnIdentity(work.user, "user") === state.responseMonitor.lastUserKey'));
+  // Use the real lease functions with simulated Firefox storage and clock.
+  const cloneLease = x => JSON.parse(JSON.stringify(x));
+  let localLease = {}, oldLease = {}, failSession = false, failLocal = false;
+  const key = "cqs_queue_sender_session_leases_v1";
+  const apiLease = {storage:{
+    local:{get:async()=>{if(failLocal)throw Error("private fixture");return cloneLease(localLease);},set:async v=>{if(failLocal)throw Error("private fixture");localLease={...localLease,...cloneLease(v)};}},
+    session:{get:async()=>{if(failSession)throw Error("private fixture");return cloneLease(oldLease);}}
+  }};
+  const leaseCode=extract(bg,"  const QUEUE_LEASE_TTL_MS", "  function claimLegacyQueue(");
+  const makeLease=new Function("api",leaseCode+";return {acquireQueueLease,renewQueueLease,releaseQueueLease,transferQueueLease};");
+  const ls=makeLease(apiLease);
+  const tabA={tab:{id:1}}, tabB={tab:{id:2}}, scope="conversation:fixture";
+  const first=await ls.acquireQueueLease({scopeKey:scope},tabA);
+  check("durable lease acquired with real background logic",first.ok&&first.token&&localLease[key].version===2);
+  const restarted=makeLease(apiLease);
+  check("background restart cannot grant second owner",(await restarted.acquireQueueLease({scopeKey:scope},tabB)).reason==="owned-by-another-tab");
+  check("wrong token cannot renew",(await restarted.renewQueueLease({scopeKey:scope,token:"wrong"},tabA)).ok===false);
+  await restarted.releaseQueueLease({scopeKey:scope,token:first.token},tabB);
+  check("wrong tab cannot release",(await restarted.acquireQueueLease({scopeKey:scope},tabB)).ok===false);
+  await restarted.releaseQueueLease({scopeKey:scope,token:first.token},tabA);
+  check("released lease can be acquired by another tab",(await restarted.acquireQueueLease({scopeKey:scope},tabB)).ok===true);
+  localLease={};oldLease={[key]:{version:1,leases:{[scope]:{tabId:1,token:"old",expiresAt:Date.now()+12000}}}};
+  check("legacy session lease is preserved during migration",(await makeLease(apiLease).acquireQueueLease({scopeKey:scope},tabB)).reason==="owned-by-another-tab");
+  localLease={};failSession=true;
+  check("unreadable legacy store waits out old TTL",(await makeLease(apiLease).acquireQueueLease({scopeKey:scope},tabB)).reason==="lease-migration-wait");
+  check("migration wait survives background restart",(await makeLease(apiLease).acquireQueueLease({scopeKey:scope},tabB)).reason==="lease-migration-wait");
+  failLocal=true;
+  let refused=false;try{await makeLease(apiLease).acquireQueueLease({scopeKey:scope},tabA);}catch(_){refused=true;}
+  check("local storage errors never grant an in-memory lease",refused);
+  const safeReply=new Function(extract(bg,"  function queueLeaseReply(","  api.runtime.onMessage.addListener(")+";return queueLeaseReply;")();
+  check("background storage failure is a structured reply",(await safeReply(Promise.reject(Error("private fixture")))).reason==="lease-storage-unavailable");
+  check("no fabricated client lease",!content.includes("local-\${uid()}")&&!content.includes("response.token ||")&&content.includes("response.ok !== true"));
+  check("normal and scheduled sends renew before click",content.includes("await ensureQueueLeaseBeforeSend(snapshot.scopeKey);\n    assertReadyForSubmission(snapshot, item.text)")&&content.includes("await ensureQueueLeaseBeforeSend(snapshot.scopeKey);\n      assertReadyForSubmission(snapshot, text)"));
+  check("lease error diagnostics include sanitized reason",content.includes('captureQueueDiagnostic("queue-lock",reason,"acquire-lease")')&&content.includes("normalizeLeaseFailure(state.leaseFailure)"));
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;

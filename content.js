@@ -57,6 +57,12 @@
     runPromise: null,
     activeRunScope: "",
     leaseToken: "",
+    leaseScope: "",
+    leaseExpiresAt: 0,
+    leaseFailure: "",
+    leaseFailureCount: 0,
+    leaseRetryAt: 0,
+    leaseRetryTimer: null,
     leaseRenewTimer: null,
     leaseRenewMisses: 0,
     pendingPersist: Promise.resolve(true),
@@ -272,71 +278,109 @@
     state.leaseRenewTimer = null;
   }
 
+  function normalizeLeaseFailure(value) {
+    return ["background-unavailable","runtime-disconnected","lease-storage-unavailable","lease-migration-wait","owned-by-another-tab","invalid-context","lease-lost","target-owned","lease-invalid-reply","lease-timeout"].includes(value) ? value : "lease-invalid-reply";
+  }
+
+  async function sendLeaseMessage(message) {
+    let timer;
+    const failure = reason => ({ok:false,reason,retryAfterMs:3000});
+    try {
+      const request = firefoxApi?.runtime?.sendMessage
+        ? Promise.resolve(firefoxApi.runtime.sendMessage(message))
+        : chromeApi?.runtime?.sendMessage
+          ? new Promise((resolve,reject) => chromeApi.runtime.sendMessage(message,response => {
+            if (chromeApi.runtime.lastError) reject(new Error("runtime-disconnected"));
+            else resolve(response);
+          }))
+          : Promise.resolve(failure("runtime-disconnected"));
+      const response = await Promise.race([request,new Promise(resolve => {
+        timer=setTimeout(()=>resolve(failure("lease-timeout")),5000);
+      })]);
+      if (!response || typeof response.ok !== "boolean") return failure("background-unavailable");
+      return response;
+    } catch (_) {
+      return failure("runtime-disconnected");
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async function acquireQueueLease(scopeKey) {
-    const hasRuntimeMessaging = Boolean(firefoxApi?.runtime?.sendMessage || chromeApi?.runtime?.sendMessage);
-    const response = await sendExtensionMessage({
-      type: "CQS_QUEUE_LEASE_ACQUIRE",
-      scopeKey,
-    });
-    if (!hasRuntimeMessaging) {
-      state.leaseToken = `local-${uid()}`;
-      state.leaseRenewMisses = 0;
-      stopLeaseRenewal();
-      return { ok: true };
+    const response = await sendLeaseMessage({type:"CQS_QUEUE_LEASE_ACQUIRE",scopeKey});
+    if (response.ok !== true || typeof response.token !== "string" || !response.token
+      || !Number.isFinite(response.expiresAt) || response.expiresAt <= Date.now()) {
+      return {ok:false,reason:normalizeLeaseFailure(response.ok === true ? "lease-invalid-reply" : response.reason),
+        retryAfterMs:Math.max(1000,Math.min(60000,Number(response.retryAfterMs)||3000))};
     }
-    if (!response) {
-      return { ok: false, reason: "background-unavailable", retryAfterMs: 3000 };
+    stopLeaseRenewal();
+    state.leaseToken=response.token;
+    state.leaseScope=scopeKey;
+    state.leaseExpiresAt=response.expiresAt;
+    state.leaseRenewMisses=0;
+    state.leaseFailure="";
+    state.leaseFailureCount=0;
+    state.leaseRetryAt=0;
+    if (state.leaseRetryTimer) clearTimeout(state.leaseRetryTimer);
+    state.leaseRetryTimer=null;
+    let renewing=false;
+    state.leaseRenewTimer=setInterval(async ()=>{
+      if (renewing || !state.leaseToken || !state.leaseScope) return;
+      renewing=true;
+      const token=state.leaseToken, scope=state.leaseScope;
+      try {
+        const renewed=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_RENEW",scopeKey:scope,token});
+        if (state.leaseToken!==token || state.leaseScope!==scope) return;
+        if (renewed.ok === true && Number.isFinite(renewed.expiresAt) && renewed.expiresAt>Date.now()) {
+          state.leaseExpiresAt=Math.max(state.leaseExpiresAt,renewed.expiresAt);
+          state.leaseRenewMisses=0;
+        } else {
+          state.leaseRenewMisses++;
+          state.leaseFailure=normalizeLeaseFailure(renewed.reason);
+          if (renewed.reason==="lease-lost" || state.leaseRenewMisses>=2 || state.leaseExpiresAt<=Date.now()) state.abort=true;
+        }
+      } finally { renewing=false; }
+    },4000);
+    return {ok:true};
+  }
+
+  async function ensureQueueLeaseBeforeSend(scopeKey) {
+    const token=state.leaseToken;
+    if (!token || state.leaseScope!==scopeKey || state.leaseExpiresAt<=Date.now()) {
+      state.leaseFailure="lease-lost";
+      throw new Error("Queue lease lost before submission");
     }
-    if (response.ok !== false) {
-      state.leaseToken = String(response.token || `lease-${uid()}`);
-      state.leaseRenewMisses = 0;
-      stopLeaseRenewal();
-      state.leaseRenewTimer = setInterval(() => {
-        if (!state.leaseToken || !state.activeRunScope) return;
-        sendExtensionMessage({
-          type: "CQS_QUEUE_LEASE_RENEW",
-          scopeKey: state.activeRunScope,
-          token: state.leaseToken,
-        }).then((renewed) => {
-          if (!renewed || renewed.ok === false) {
-            state.leaseRenewMisses += 1;
-            if (state.leaseRenewMisses >= 2) state.abort = true;
-          } else {
-            state.leaseRenewMisses = 0;
-          }
-        });
-      }, 4000);
-      return { ok: true };
+    const renewed=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_RENEW",scopeKey,token});
+    if (renewed.ok!==true || !Number.isFinite(renewed.expiresAt) || renewed.expiresAt<=Date.now()
+      || state.leaseToken!==token || state.leaseScope!==scopeKey || getScopeKeyForLocation()!==scopeKey) {
+      state.leaseFailure=normalizeLeaseFailure(renewed.reason || "lease-lost");
+      throw new Error("Queue lease lost before submission");
     }
-    return {
-      ok: false,
-      reason: String(response.reason || "owned-by-another-tab"),
-      retryAfterMs: Math.max(1000, Number(response.retryAfterMs) || 3000),
-    };
+    state.leaseExpiresAt=Math.max(state.leaseExpiresAt,renewed.expiresAt);
   }
 
   async function releaseQueueLease(scopeKey = state.activeRunScope) {
+    if (!scopeKey || state.leaseScope!==scopeKey) return;
     stopLeaseRenewal();
-    const token = state.leaseToken;
-    state.leaseToken = "";
-    state.leaseRenewMisses = 0;
-    if (!scopeKey || !token) return;
-    await sendExtensionMessage({
-      type: "CQS_QUEUE_LEASE_RELEASE",
-      scopeKey,
-      token,
-    });
+    const token=state.leaseToken;
+    state.leaseToken="";
+    state.leaseScope="";
+    state.leaseExpiresAt=0;
+    state.leaseRenewMisses=0;
+    if (token) await sendLeaseMessage({type:"CQS_QUEUE_LEASE_RELEASE",scopeKey,token});
   }
 
-  async function transferQueueLease(fromScopeKey, toScopeKey) {
-    if (!state.leaseToken) return;
-    const response = await sendExtensionMessage({
-      type: "CQS_QUEUE_LEASE_TRANSFER",
-      fromScopeKey,
-      toScopeKey,
-      token: state.leaseToken,
-    });
-    if (!response || response.ok === false) state.abort = true;
+  async function transferQueueLease(fromScopeKey,toScopeKey) {
+    if (!state.leaseToken || state.leaseScope!==fromScopeKey) return;
+    const token=state.leaseToken;
+    const response=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_TRANSFER",fromScopeKey,toScopeKey,token});
+    if (response.ok!==true || !Number.isFinite(response.expiresAt) || response.expiresAt<=Date.now() || state.leaseToken!==token) {
+      state.leaseFailure=normalizeLeaseFailure(response.reason || "lease-lost");
+      state.abort=true;
+      return;
+    }
+    state.leaseScope=toScopeKey;
+    state.leaseExpiresAt=response.expiresAt;
   }
 
   function serializeQueueState(value, scopeKey = state.scopeKey) {
@@ -468,6 +512,11 @@
 
       state.scopeKey = nextScopeKey;
       state.scopePath = location.pathname;
+      if (state.leaseRetryTimer) clearTimeout(state.leaseRetryTimer);
+      state.leaseRetryTimer=null;
+      state.leaseRetryAt=0;
+      state.leaseFailure="";
+      state.leaseFailureCount=0;
       state.autoRunArmed = false;
       state.abort = false;
       state.running = false;
@@ -2280,6 +2329,8 @@
         setTextIfChanged(preview, tr("發送暫停，請重試：{preview}", "Sending paused. Retry: {preview}", { preview: shorten(state.queue[0]?.text || "") }) + (state.lastFailureCode ? " [" + state.lastFailureCode + "]" : ""));
       } else if (state.pausedReason === "stopped") {
         setTextIfChanged(preview, tr("已停止後續發送：{preview}", "Future sending stopped: {preview}", { preview: shorten(state.queue[0]?.text || "") }));
+      } else if (state.leaseFailure) {
+        setTextIfChanged(preview, "Waiting for queue lock [" + state.leaseFailure + "]");
       } else if (state.queueStartAt > 0) {
         setTextIfChanged(preview, tr("預定 {time} 開始：{preview}", "Queue starts at {time}: {preview}", { time: formatScheduledDisplay(state.queueStartAt), preview: shorten(state.queue[0]?.text || "") }));
       } else {
@@ -2532,6 +2583,7 @@
 
   function requestAutoRun() {
     if (state.rolloverId || state.rolloverRecovering || state.storageFault || state.pausedReason || state.autoRunArmed || state.runPromise || state.queue.some(item => item.status === "uncertain") || !state.queue.length || state.running || state.scheduledSendActive || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
+    if (state.leaseRetryAt > Date.now()) return;
     state.autoRunArmed = true;
     renderUi();
     setTimeout(() => {
@@ -2979,7 +3031,7 @@
   }
 
   function safeFailureCode(value) {
-    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete)$/.test(String(value || "")) ? String(value) : "";
+    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete|background-unavailable|runtime-disconnected|lease-storage-unavailable|lease-migration-wait|owned-by-another-tab|invalid-context|lease-lost|target-owned|lease-invalid-reply|lease-timeout)$/.test(String(value || "")) ? String(value) : "";
   }
 
   function classifyQueueError(error, reason, storageFault = false) {
@@ -2987,6 +3039,7 @@
     try { message = typeof error === "string" ? error : String(error?.message || ""); } catch (_) { return "extension-context-invalid"; }
     if (/dead object|deadobject|context invalid|extension context|disconnected port|invalidated/i.test(message)) return "extension-context-invalid";
     if (storageFault) return "storage-unavailable";
+    if (/queue lease lost/i.test(message)) return "lease-lost";
     if (/completion could not be confirmed/i.test(message)) return safeFailureCode(reason) || "completion-timeout";
     if (/unqueued text|unsent text|already.*composer/i.test(message)) return "composer-draft";
     if (/composer could not be found/i.test(message)) return "composer-timeout";
@@ -3061,7 +3114,9 @@
         queue: { count: state.queue.length, running: state.running, pausedReason: state.pausedReason,
           startScheduled: state.queueStartAt > 0, startPending: queueStartPending(),
           status: state.queue[0]?.status || "", failureCode: safeFailureCode(state.lastFailureCode), scheduled: state.scheduledSendActive,
-          scopeMatches: state.scopeKey === getScopeKeyForLocation(), hasLease: Boolean(state.leaseToken) },
+          scopeMatches: state.scopeKey === getScopeKeyForLocation(), hasLease: Boolean(state.leaseToken),
+          leaseFailure: state.leaseFailure ? normalizeLeaseFailure(state.leaseFailure) : "",
+          leaseFailureCount: state.leaseFailureCount, leaseValid: Boolean(state.leaseToken && state.leaseExpiresAt>Date.now()) },
         page: { conversation: Boolean(getConversationId()), visibility: document.visibilityState,
           readyState: document.readyState, focused: document.hasFocus() },
         signals: { composer: diagnosticAncestry(input), composerRoot: diagnosticAncestry(root),
@@ -3230,6 +3285,7 @@
     }
 
     if (normalizeText(getComposerText()) === normalizeText(expectedText)) {
+      await ensureQueueLeaseBeforeSend(snapshot.scopeKey);
       assertReadyForSubmission(snapshot, expectedText);
       dispatchEnterFallback(input);
     }
@@ -3356,6 +3412,7 @@
         tr("送出按鈕沒有變成可點擊狀態。", "The send button did not become available."),
         250,
       );
+      await ensureQueueLeaseBeforeSend(snapshot.scopeKey);
       assertReadyForSubmission(snapshot, text);
       send.click();
       await waitForSubmissionConfirmed(snapshot, text, input);
@@ -3410,6 +3467,7 @@
 
     assertReadyForSubmission(snapshot, item.text);
     const send = await waitFor(() => getSendButton(true), 15000, tr("送出按鈕沒有變成可點擊。請確認帳號沒有達到使用限制，或頁面不是正在產生回覆。", "The send button did not become available. Check account limits and make sure ChatGPT is not still generating a response."), 250);
+    await ensureQueueLeaseBeforeSend(snapshot.scopeKey);
     assertReadyForSubmission(snapshot, item.text);
     // Persisted "sending" is a write-ahead marker. If interrupted, do not resend blindly.
     item.status = "uncertain";
@@ -3441,12 +3499,22 @@
 
     const lease = await acquireQueueLease(runScope);
     if (!lease.ok) {
-      showToast(lease.reason === "background-unavailable"
-        ? tr("暫時無法取得多分頁執行鎖，為避免重複發送，佇列會稍後重試。", "The multi-tab queue lock is temporarily unavailable. The queue will retry later to avoid duplicate sending.")
-        : tr("此聊天室的佇列正在另一個分頁執行，這個分頁不會重複發送。", "This conversation queue is running in another tab. This tab will not send duplicates."), { duration: 4200 });
-      setTimeout(() => {
-        if (!state.running && state.queue.length && state.scopeKey === runScope) requestAutoRun();
-      }, lease.retryAfterMs);
+      const reason=normalizeLeaseFailure(lease.reason);
+      const changed=state.leaseFailure!==reason;
+      state.leaseFailure=reason;
+      state.leaseFailureCount=(changed?0:state.leaseFailureCount)+1;
+      const delay=Math.max(lease.retryAfterMs,Math.min(30000,1000*2**Math.min(state.leaseFailureCount,5)));
+      state.leaseRetryAt=Date.now()+delay;
+      if (changed || state.leaseFailureCount===1 || state.leaseFailureCount%5===0) {
+        captureQueueDiagnostic("queue-lock",reason,"acquire-lease");
+        showToast("Queue waiting for lock ["+reason+"]. Messages are preserved.", {duration:4200});
+      }
+      if (state.leaseRetryTimer) clearTimeout(state.leaseRetryTimer);
+      state.leaseRetryTimer=setTimeout(()=>{
+        state.leaseRetryTimer=null;
+        if (!state.running && state.queue.length && state.scopeKey===runScope) requestAutoRun();
+      },delay);
+      renderUi();
       return;
     }
 
