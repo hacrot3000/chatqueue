@@ -334,6 +334,7 @@
         if (renewed.ok === true && Number.isFinite(renewed.expiresAt) && renewed.expiresAt>Date.now()) {
           state.leaseExpiresAt=Math.max(state.leaseExpiresAt,renewed.expiresAt);
           state.leaseRenewMisses=0;
+          if (!state.abort) state.leaseFailure="";
         } else {
           state.leaseRenewMisses++;
           state.leaseFailure=normalizeLeaseFailure(renewed.reason);
@@ -1957,6 +1958,7 @@
         <span class="cqs-preview-text" data-cqs-preview-text>${tr("目前沒有佇列訊息", "The queue is empty")}</span>
       </div>
       <div class="cqs-preview-actions" aria-label="${tr("佇列操作", "Queue actions")}">
+        <button type="button" data-cqs-action="continue" hidden>${tr("繼續", "Resume")}</button>
         <button type="button" data-cqs-action="stop" aria-label="${tr("停止佇列發送", "Stop queue sending")}" hidden>${tr("停止", "Stop")}</button>
         <button type="button" data-cqs-action="open-manager">${tr("管理", "Manage")}</button>
       </div>
@@ -2003,6 +2005,7 @@
           </div>
           <button type="button" class="cqs-manager-close" data-cqs-action="close-manager" aria-label="${tr("關閉", "Close")}">×</button>
         </div>
+        <div class="cqs-manager-body">
         <div class="cqs-queue-start">
           <label class="cqs-queue-start-label">
             <span>${tr("佇列開始時間", "Queue start time")}</span>
@@ -2027,6 +2030,7 @@
           <div class="cqs-queue-start-status" data-cqs-rollover-status></div>
         </div>
         <div class="cqs-manager-list" data-cqs-list></div>
+        </div>
         <div class="cqs-manager-actions">
           <button type="button" data-cqs-action="add-current">${tr("加入目前輸入並送出", "Queue current input")}</button>
           <button type="button" data-cqs-action="export-diagnostic">${tr("匯出診斷", "Export diagnostics")}</button>
@@ -2285,6 +2289,14 @@
     }
   }
 
+  function getQueueResumeState(value) {
+    const visible = Boolean(value.queue.length && value.pausedReason && !value.running);
+    return { visible, retry: value.pausedReason === "error",
+      enabled: visible && !value.storageFault && !value.runPromise && !value.scopeSwitching
+        && !value.queueStartEditing && !value.rolloverRecovering && !value.rolloverId
+        && !value.scheduledSendActive };
+  }
+
   function renderUi() {
     const bar = ensurePreviewBar();
     const manager = ensureManager();
@@ -2295,7 +2307,7 @@
     const stopBtns = document.querySelectorAll("[data-cqs-action='stop']");
     const clearBtn = manager.querySelector("[data-cqs-action='clear']");
     const addCurrentBtn = manager.querySelector("[data-cqs-action='add-current']");
-    const continueBtn = manager.querySelector("[data-cqs-action='continue']");
+    const continueBtns = [bar, manager].map(root => root.querySelector("[data-cqs-action='continue']")).filter(Boolean);
     const managerCount = manager.querySelector("[data-cqs-manager-count]");
 
     const hasQueue = state.queue.length > 0;
@@ -2364,10 +2376,11 @@
       setTextIfChanged(clearBtn, hasScheduled ? tr("清空一般佇列", "Clear regular queue") : tr("清空", "Clear"));
     }
     if (addCurrentBtn) addCurrentBtn.disabled = state.storageFault || state.queue.length >= state.maxQueue;
-    if (continueBtn) {
-      continueBtn.hidden = state.running || !hasQueue || !state.pausedReason;
-      continueBtn.disabled = state.running || !hasQueue || state.storageFault;
-      setTextIfChanged(continueBtn, state.pausedReason === "error" ? tr("重試", "Retry") : tr("繼續", "Continue"));
+    const resume = getQueueResumeState(state);
+    for (const btn of continueBtns) {
+      btn.hidden = !resume.visible;
+      btn.disabled = !resume.enabled;
+      setTextIfChanged(btn, resume.retry ? tr("重試", "Retry") : tr("繼續", "Resume"));
     }
     if (managerCount) {
       setTextIfChanged(managerCount, state.running
@@ -2533,6 +2546,7 @@
     }
 
     if (action === "continue") {
+      if (!getQueueResumeState(state).enabled || state.scopeKey !== getScopeKeyForLocation()) return;
       if (state.storageFault) { showToast(state.lastError || "Extension storage unavailable"); return; }
       if (findConversationLimitNotice()) {
         // Retry on an exhausted chat means continuation, never resetting an
@@ -2548,7 +2562,13 @@
       state.pausedReason = "";
       state.lastError = "";
       state.lastFailureCode = "";
+      state.leaseFailure = "";
+      state.leaseFailureCount = 0;
+      state.leaseRetryAt = 0;
+      if (state.leaseRetryTimer) clearTimeout(state.leaseRetryTimer);
+      state.leaseRetryTimer = null;
       if (await storageSet(state)) requestAutoRun();
+      renderUi();
       return;
     }
 
@@ -3488,6 +3508,17 @@
     if (index >= 0) state.queue.splice(index, 1);
   }
 
+  function reportQueueStopped() {
+    const failure = state.storageFault ? "storage-unavailable" : state.leaseFailure ? normalizeLeaseFailure(state.leaseFailure) : "";
+    state.pausedReason = state.queue.length ? (failure ? "error" : "stopped") : "";
+    state.lastFailureCode = failure;
+    state.lastError = failure
+      ? "Queue paused [" + failure + "]. Messages preserved."
+      : tr("已停止後續佇列發送。", "Future queue sending was stopped.");
+    if (failure) captureQueueDiagnostic("queue-stop", failure, "run-stop");
+    showToast(state.lastError, state.queue.length ? {duration:7200,label:failure ? tr("重試","Retry") : tr("繼續","Resume"),action:"continue"} : {duration:4200});
+  }
+
   async function startQueue() {
     if (state.rolloverId || state.rolloverRecovering || state.storageFault || state.pausedReason || state.running || state.scheduledSendActive || state.queue.length === 0 || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
 
@@ -3608,9 +3639,7 @@
         state.lastError = tr("佇列已全部送出。", "All queued messages were sent.");
         showToast(state.lastError);
       } else if (stopped) {
-        state.pausedReason = state.queue.length ? (state.storageFault ? "error" : "stopped") : "";
-        state.lastError = tr("已停止後續佇列發送。", "Future queue sending was stopped.");
-        showToast(state.lastError);
+        reportQueueStopped();
       }
     } catch (error) {
       if (error instanceof ConversationLimitError) {
@@ -3633,9 +3662,7 @@
           state.queue[0].status = "pending";
           state.queue[0].submission = null;
         }
-        state.pausedReason = state.queue.length ? "stopped" : "";
-        state.lastError = tr("已停止後續佇列發送。", "Future queue sending was stopped.");
-        showToast(state.lastError);
+        reportQueueStopped();
       } else {
         failed = true;
         state.lastFailureCode = classifyQueueError(error, state.queueWaitReason, state.storageFault);

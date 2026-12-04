@@ -235,6 +235,15 @@ async function runChecks(read, URLCtor = URL) {
   check("no fabricated client lease",!content.includes("local-\${uid()}")&&!content.includes("response.token ||")&&content.includes("response.ok !== true"));
   check("normal and scheduled sends renew before click",content.includes("await ensureQueueLeaseBeforeSend(snapshot.scopeKey);\n    assertReadyForSubmission(snapshot, item.text)")&&content.includes("await ensureQueueLeaseBeforeSend(snapshot.scopeKey);\n      assertReadyForSubmission(snapshot, text)"));
   check("lease error diagnostics include sanitized reason",content.includes('captureQueueDiagnostic("queue-lock",reason,"acquire-lease")')&&content.includes("normalizeLeaseFailure(state.leaseFailure)"));
+  const resumeFn=new Function(extract(content,"  function getQueueResumeState(","  function renderUi(")+";return getQueueResumeState;")();
+  const pausedFixture={queue:[{status:"pending"}],pausedReason:"stopped"};
+  check("stopped nonempty queue has Resume",resumeFn(pausedFixture).visible&&resumeFn(pausedFixture).enabled&&!resumeFn(pausedFixture).retry);
+  check("error queue has Retry",resumeFn({...pausedFixture,pausedReason:"error"}).retry);
+  check("empty or running queue hides Resume",!resumeFn({...pausedFixture,queue:[]}).visible&&!resumeFn({...pausedFixture,running:true}).visible);
+  check("resume is blocked by unsafe scope, active run and storage failure",["storageFault","scopeSwitching","runPromise","rolloverId","rolloverRecovering","queueStartEditing","scheduledSendActive"].every(k=>!resumeFn({...pausedFixture,[k]:true}).enabled));
+  check("resume rendered in both preview and manager",content.includes('const continueBtns = [bar, manager]')&&extract(content,"  function ensurePreviewBar(","  function placePreviewBar(").includes('data-cqs-action="continue"'));
+  check("lease-induced stop is reported as error",content.includes('reportQueueStopped();')&&content.includes('captureQueueDiagnostic("queue-stop", failure, "run-stop")'));
+  check("manager has separately scrollable settings and list",content.includes('class="cqs-manager-body"')&&load("content.css").includes("#cqs-manager .cqs-manager-body"));
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;
