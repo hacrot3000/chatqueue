@@ -149,6 +149,18 @@ async function runChecks(read, URLCtor = URL) {
   check("schedule is rechecked under conversation lease",startSource.indexOf("queueStartPending()",startSource.indexOf("applySavedQueueState(latestSaved)"))>0);
   check("due schedule is consumed and persisted before first send",startSource.indexOf("state.queueStartAt = 0;")<startSource.indexOf("await sendOne(current)")&&startSource.indexOf("await storageSet(state)")<startSource.indexOf("await sendOne(current)"));
   check("cancel schedule pauses instead of sending immediately",content.includes('action === "cancel-queue-start"')&&content.includes('if (state.queue.length && !state.pausedReason) state.pausedReason = "stopped";'));
+
+  const rolloverHelpers=extract(content,"  function projectFromConversationPath(","  function renderRolloverSettings(");
+  const rollover=new Function(rolloverHelpers+";return {projectFromConversationPath,isVerifiedProjectDraft,planRollover};")();
+  check("project route is exact",rollover.projectFromConversationPath("/g/g-p-test/c/abcdefgh")==="g-p-test"&&!rollover.projectFromConversationPath("/c/abcdefgh"));
+  check("never transfer across project or into existing chat",rollover.isVerifiedProjectDraft("/g/g-p-test/project","g-p-test")&&!rollover.isVerifiedProjectDraft("/g/g-p-other/project","g-p-test")&&!rollover.isVerifiedProjectDraft("/g/g-p-test/c/abcdefgh","g-p-test"));
+  const savedRollover={rolloverId:"fixture",pausedReason:"error",newConversationMessage:"handoff",queue:[{id:"a",text:"old",status:"awaiting-response"},{id:"b",text:"next",status:"pending"},{id:"c",text:"later",status:"pending"}]};
+  const planned=rollover.planRollover(savedRollover,"fixture","draft-tab:12");
+  check("handoff precedes all unsent items",planned.target.queue.map(x=>x.text).join(",")==="handoff,next,later");
+  check("submitted head retained in original scope as uncertain",planned.source.queue.length===1&&planned.source.queue[0].id==="a"&&planned.source.queue[0].status==="uncertain");
+  check("transfer token mismatch fails closed",rollover.planRollover(savedRollover,"wrong","draft-tab:12")===null);
+  check("handoff failure cannot trigger recursive rollover",rollover.planRollover({...savedRollover,queue:[{kind:"rollover",text:"handoff"}]},"fixture","draft-tab:12")===null);
+  check("new conversation prompt persists",(()=>{restore({newConversationMessage:"handoff",queue:[{text:"x",kind:"rollover"}]});return state.newConversationMessage==="handoff"&&state.queue[0].kind==="rollover"})());
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;

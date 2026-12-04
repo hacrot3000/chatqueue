@@ -27,6 +27,10 @@
   const state = {
     queue: [],
     queueStartAt: 0,
+    newConversationMessage: "",
+    rolloverId: "",
+    rolloverJournal: null,
+    rolloverRecovering: false,
     queueStartEditing: false,
     maxQueue: QUEUE_SETTINGS.defaultLimit,
     running: false,
@@ -345,10 +349,12 @@
       pausedReason: value.pausedReason === "stopped" || value.pausedReason === "error" ? value.pausedReason : "",
       failureCode: safeFailureCode(value.lastFailureCode),
       queueStartAt: Number.isSafeInteger(value.queueStartAt) && value.queueStartAt > 0 ? value.queueStartAt : 0,
+      newConversationMessage: String(value.newConversationMessage || "").slice(0, 20000),
+      rolloverId: String(value.rolloverId || ""),
       queue: value.queue.map(({ id, text, status, submission, kind, promptId }) => ({
         id,
         text,
-        kind: kind === "handoff" || kind === "saved-prompt" ? kind : "",
+        kind: kind === "handoff" || kind === "saved-prompt" || kind === "rollover" ? kind : "",
         promptId: kind === "saved-prompt" ? String(promptId || "") : "",
         status: status || "pending",
         submission: submission && typeof submission === "object"
@@ -380,13 +386,15 @@
     state.pausedReason = saved.pausedReason === "stopped" || saved.pausedReason === "error" ? saved.pausedReason : "";
     state.lastFailureCode = safeFailureCode(saved.failureCode);
     state.queueStartAt = Number.isSafeInteger(saved.queueStartAt) && saved.queueStartAt > 0 ? saved.queueStartAt : 0;
+    state.newConversationMessage = String(saved.newConversationMessage || "").slice(0, 20000);
+    state.rolloverId = String(saved.rolloverId || "");
     state.queue = Array.isArray(saved.queue)
       ? saved.queue
           // The cap applies to new entries, never to existing saved messages.
           .map((item) => ({
             id: item.id || uid(),
             text: String(item.text || ""),
-            kind: item.kind === "handoff" || item.kind === "saved-prompt" ? item.kind : "",
+            kind: item.kind === "handoff" || item.kind === "saved-prompt" || item.kind === "rollover" ? item.kind : "",
             promptId: item.kind === "saved-prompt" ? String(item.promptId || "") : "",
             status: item.status === "awaiting-response" && item.submission ? "awaiting-response" : ["sending", "uncertain"].includes(item.status) ? "uncertain" : "pending",
             submission: item.status === "awaiting-response" && item.submission ? item.submission : null,
@@ -412,7 +420,7 @@
   }
 
   async function switchQueueScopeIfNeeded() {
-    if (!state.initialized || state.scopeSwitching || state.storageFault || state.queueStartEditing) return;
+    if (!state.initialized || state.scopeSwitching || state.storageFault || state.queueStartEditing || state.rolloverRecovering) return;
     const nextScopeKey = getScopeKeyForLocation();
     if (!nextScopeKey || nextScopeKey === state.scopeKey) {
       state.scopePath = location.pathname;
@@ -454,6 +462,7 @@
       await releaseQueueLease(previousScopeKey);
       await Promise.resolve(state.pendingPersist).catch(() => undefined);
       if (state.storageFault) return;
+      await recoverConversationRollover(nextScopeKey);
       const saved = await storageGet(nextScopeKey);
       if (!saved) return;
 
@@ -1299,7 +1308,7 @@
   }
 
   function autoRetryOnError() {
-    if (state.autoRetryDisabled) return false;
+    if (state.autoRetryDisabled || state.rolloverId || findConversationLimitNotice()) return false;
     const now = Date.now();
     if (now - autoRetry.lastAt < AUTO_RETRY_MIN_GAP_MS) return false;
     if (hasBusyEvidence()) return false;
@@ -1906,6 +1915,17 @@
           </div>
           <div class="cqs-queue-start-status" data-cqs-queue-start-status role="status"></div>
         </div>
+        <div class="cqs-queue-start cqs-rollover-settings">
+          <label class="cqs-queue-start-label">
+            <span>${tr("新聊天室開始訊息", "Start new conversation messages")}</span>
+            <textarea rows="2" maxlength="20000" data-cqs-rollover-message placeholder="${tr("留空停用自動轉移", "Leave empty to disable automatic continuation")}"></textarea>
+          </label>
+          <div class="cqs-queue-start-buttons">
+            <button type="button" data-cqs-action="save-rollover-message">${tr("儲存", "Save")}</button>
+            <button type="button" data-cqs-action="cancel-rollover" hidden>${tr("取消轉移", "Cancel transfer")}</button>
+          </div>
+          <div class="cqs-queue-start-status" data-cqs-rollover-status></div>
+        </div>
         <div class="cqs-manager-list" data-cqs-list></div>
         <div class="cqs-manager-actions">
           <button type="button" data-cqs-action="add-current">${tr("加入目前輸入並送出", "Queue current input")}</button>
@@ -2201,6 +2221,8 @@
     } else if (hasQueue) {
       if (state.storageFault) {
         setTextIfChanged(preview, "Extension storage failed — copy unsaved messages before reload");
+      } else if (state.rolloverId) {
+        setTextIfChanged(preview, "Conversation limit: waiting for verified new project chat");
       } else if (state.queue.some(item => item.status === "uncertain")) {
         setTextIfChanged(preview, "Submission uncertain — verify the conversation before retrying");
       } else if (state.pausedReason === "error") {
@@ -2258,6 +2280,7 @@
     }
 
     renderQueueStart(manager);
+    renderRolloverSettings(manager);
     manager.hidden = !state.managerOpen;
     if (state.managerOpen && state.managerDirty) {
       renderManagerList();
@@ -2273,7 +2296,7 @@
   }
 
   function onManagerInput(event) {
-    if (!event.isTrusted || state.queueStartEditing) return;
+    if (!event.isTrusted || state.queueStartEditing || state.rolloverId || state.rolloverRecovering) return;
     const textarea = event.target.closest("[data-cqs-item-text]");
     if (!textarea) return;
     const id = textarea.closest("[data-cqs-item-id]")?.dataset.cqsItemId;
@@ -2303,6 +2326,11 @@
     if (!actionEl) return;
     const action = actionEl.dataset.cqsAction;
 
+    if (action === "save-rollover-message" || action === "cancel-rollover") {
+      await changeRolloverSettings(action, actionEl.closest("#cqs-manager"));
+      return;
+    }
+    if ((state.rolloverId || state.rolloverRecovering) && !["open-manager", "close-manager", "export-diagnostic", "copy-item"].includes(action)) return;
     if (["set-queue-start", "start-queue-now", "cancel-queue-start"].includes(action)) {
       const input = actionEl.closest("#cqs-manager")?.querySelector("[data-cqs-queue-start-input]");
       if (input) await changeQueueStart(action, input);
@@ -2446,7 +2474,7 @@
   }
 
   function requestAutoRun() {
-    if (state.storageFault || state.pausedReason || state.autoRunArmed || state.runPromise || state.queue.some(item => item.status === "uncertain") || !state.queue.length || state.running || state.scheduledSendActive || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
+    if (state.rolloverId || state.rolloverRecovering || state.storageFault || state.pausedReason || state.autoRunArmed || state.runPromise || state.queue.some(item => item.status === "uncertain") || !state.queue.length || state.running || state.scheduledSendActive || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
     state.autoRunArmed = true;
     renderUi();
     setTimeout(() => {
@@ -2472,6 +2500,7 @@
 
   function queueScopeReadyForInput() {
     return state.initialized
+      && !state.rolloverId && !state.rolloverRecovering
       && !state.storageFault
       && !state.scopeSwitching
       && !state.queueStartEditing
@@ -2634,6 +2663,176 @@
     if (normalizeText(getComposerText()) === normalizeText(text)) clearComposerText();
   }
 
+  // Exact native length-limit notice, not a rate limit, generated Markdown,
+  // user prompt, arbitrary error, or a generic "new chat" control.
+  const LENGTH_NOTICE = "You've reached the maximum length for this conversation, but you can keep talking by starting a new chat.";
+  class ConversationLimitError extends Error {
+    constructor() { super("Conversation length limit reached"); this.name = "ConversationLimitError"; }
+  }
+
+  function findConversationLimitNotice() {
+    const roots = document.querySelectorAll("[data-rail-chat-transcript],main,[role='main'],[role='alert']");
+    for (const root of roots) {
+      for (const node of root.querySelectorAll("div,span,p")) {
+        if (node.children.length || node.textContent.trim() !== LENGTH_NOTICE) continue;
+        if (!isVisible(node) || isCqsUi(node) || node.closest("pre,code,textarea,[contenteditable='true'],[data-accepted-prompt-id],[data-markdown-text-style],[data-chatgpt-assistant-response],[data-message-author-role]")) continue;
+        let button = null;
+        for (let row = node.parentElement, depth = 0; row && depth < 5 && row !== root; row = row.parentElement, depth++) {
+          const matches = [...row.querySelectorAll("button")].filter(b => b.textContent.trim() === "Start new chat" && isVisible(b) && !isCqsUi(b) && !b.disabled && b.getAttribute("aria-disabled") !== "true");
+          if (matches.length === 1) { button = matches[0]; break; }
+        }
+        return { node, button };
+      }
+    }
+    return null;
+  }
+  function throwIfConversationLimit() {
+    if (findConversationLimitNotice()) throw new ConversationLimitError();
+  }
+
+  function projectFromConversationPath(path) {
+    const m = /^\/g\/(g-p-[A-Za-z0-9_-]+)(?:\/[^/]+)?\/c\/([A-Za-z0-9_-]{8,})\/?$/.exec(String(path || ""));
+    return m ? m[1] : "";
+  }
+
+  function isVerifiedProjectDraft(path, project) {
+    return Boolean(project && ["/g/" + project, "/g/" + project + "/", "/g/" + project + "/project", "/g/" + project + "/project/"].includes(path));
+  }
+
+  function rolloverJournalKey() { return "cqs_rollover_tab_v1:" + state.tabId; }
+
+  function planRollover(saved, id, newScope) {
+    const text = String(saved.newConversationMessage || "").trim();
+    if (!text || saved.rolloverId !== id || saved.pausedReason !== "error" || !Array.isArray(saved.queue)
+      || saved.queue.some(item => item.kind === "rollover")) return null;
+    const retained = saved.queue.filter(item => ["sending","uncertain","awaiting-response"].includes(item.status)).map(item => ({...item,status:"uncertain",submission:null}));
+    const pending = saved.queue.filter(item => !["sending","uncertain","awaiting-response"].includes(item.status)).map(item => ({...item,status:"pending",submission:null}));
+    return {
+      source: {...saved, rolloverId:"", queue:retained, pausedReason:"error", failureCode:"conversation-length-limit", queueStartAt:0},
+      target: {...saved, scopeKey:newScope, conversationId:"", savedPath:"", rolloverId:"", pausedReason:"", failureCode:"", queueStartAt:0,
+        queue:[{id:"rollover-"+id,text,kind:"rollover",status:"pending",submission:null},...pending]},
+    };
+  }
+
+  function renderRolloverSettings(manager) {
+    const input = manager.querySelector("[data-cqs-rollover-message]");
+    if (!input) return;
+    if (input.dataset.cqsScope !== state.scopeKey) {
+      input.dataset.cqsScope = state.scopeKey;
+      input.value = state.newConversationMessage;
+    } else if (!input.matches(":focus") && input.dataset.cqsSaved !== state.newConversationMessage) {
+      input.value = state.newConversationMessage;
+    }
+    input.dataset.cqsSaved = state.newConversationMessage;
+    input.disabled = state.storageFault || Boolean(state.rolloverId) || state.rolloverRecovering;
+    manager.querySelector("[data-cqs-action='save-rollover-message']").disabled = input.disabled;
+    const cancel = manager.querySelector("[data-cqs-action='cancel-rollover']");
+    cancel.hidden = !state.rolloverId;
+    cancel.disabled = state.running || state.rolloverRecovering || state.storageFault;
+    setTextIfChanged(manager.querySelector("[data-cqs-rollover-status]"), state.rolloverId
+      ? "Transfer pending: open a fresh chat in the same verified project, or cancel."
+      : state.newConversationMessage ? "Enabled for this queue; only conversation length errors trigger continuation." : "Disabled. Save a handoff message to enable.");
+  }
+
+  async function changeRolloverSettings(action, manager) {
+    if (!manager || state.storageFault || state.scopeSwitching || state.rolloverRecovering || getScopeKeyForLocation() !== state.scopeKey) return;
+    if (action === "cancel-rollover") {
+      if (state.running || !state.rolloverId) return;
+      state.rolloverId = "";
+      state.rolloverJournal = null;
+      if (state.tabId >= 0) await storageRemoveKey(rolloverJournalKey());
+      // Keep the old queue paused; cancel must not trigger sending.
+      state.pausedReason = "error";
+    } else {
+      if (state.rolloverId) return;
+      state.newConversationMessage = manager.querySelector("[data-cqs-rollover-message]").value.trim().slice(0,20000);
+    }
+    if (await storageSet(state)) showToast("Continuation settings saved.");
+    renderUi();
+  }
+
+  async function prepareConversationRollover(scope) {
+    const project = projectFromConversationPath(location.pathname);
+    if (!project || state.tabId < 0 || !state.newConversationMessage.trim() || state.abort || state.storageFault
+      || state.rolloverId || state.queue.some(item => item.kind === "rollover")
+      || getScopeKeyForLocation() !== scope || hasBusyEvidence() || normalizeText(getComposerText())) return false;
+    const id = uid();
+    const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now()};
+    state.rolloverId = id;
+    if (!(await storageSet(state,scope))) return false;
+    if (!(await storageWriteKey(rolloverJournalKey(),journal))) return false;
+    state.rolloverJournal = journal;
+    return true;
+  }
+
+  function navigateConversationRollover() {
+    const journal = state.rolloverJournal;
+    if (!journal?.id || journal.id !== state.rolloverId || location.pathname !== journal.sourcePath || normalizeText(getComposerText()) || hasBusyEvidence()) return;
+    const notice = findConversationLimitNotice();
+    if (!notice) return;
+    if (notice.button) { notice.button.click(); return; }
+    // Only use a same-origin project link actually present on the page.
+    const links = [...document.querySelectorAll("a[href]")].filter(a => {
+      try { const u=new URL(a.href); return u.origin===location.origin && isVerifiedProjectDraft(u.pathname,journal.project) && isVisible(a) && !isCqsUi(a); } catch (_) { return false; }
+    });
+    if (links.length) { links[0].click(); return; }
+    showToast("Open a new chat in the same project. The original queue is safely paused.", {duration:8000});
+  }
+
+  async function recoverConversationRollover(targetScope) {
+    const journal = state.rolloverJournal;
+    if (!journal?.id || state.rolloverRecovering || state.storageFault || !firefoxApi?.storage?.local
+      || Date.now()-journal.createdAt > 10*60*1000 || !isDraftScope(targetScope)
+      || targetScope !== getScopeKeyForLocation() || !isVerifiedProjectDraft(location.pathname,journal.project)
+      || projectFromConversationPath(journal.sourcePath)!==journal.project
+      || journal.scope!=="conversation:"+getConversationId(journal.sourcePath)
+      || !getComposerInput() || normalizeText(getComposerText()) || hasBusyEvidence()
+      || getConversationTurns().length) return false;
+    state.rolloverRecovering = true;
+    const locks = [];
+    try {
+      for (const scope of [journal.scope,targetScope]) {
+        const lease = await sendExtensionMessage({type:"CQS_QUEUE_LEASE_ACQUIRE",scopeKey:scope});
+        if (!lease?.ok || !lease.token) return false;
+        locks.push({scopeKey:scope,token:lease.token});
+      }
+      const saved = await storageGet(journal.scope), target = await storageGet(targetScope);
+      if (!saved || !target || target.queue?.length || target.queueStartAt || target.rolloverId || target.newConversationMessage
+        || targetScope!==getScopeKeyForLocation() || !isVerifiedProjectDraft(location.pathname,journal.project)
+        || normalizeText(getComposerText()) || getConversationTurns().length || hasBusyEvidence()) return false;
+      const plan = planRollover(saved,journal.id,targetScope);
+      if (!plan) return false;
+      plan.target.savedPath=location.pathname;
+      // One extension-storage write: transfer plus source update plus journal
+      // completion. No website storage, network or duplicate active queue.
+      await firefoxApi.storage.local.set({
+        [getScopedStorageKey(journal.scope)]:plan.source,
+        [getScopedStorageKey(targetScope)]:plan.target,
+        [rolloverJournalKey()]:null,
+      });
+      state.rolloverJournal=null;
+      if (state.scopeKey===targetScope) {
+        applySavedQueueState(plan.target);
+        resetResponseMonitor({keepBusy:true});
+        markManagerDirty();
+        renderUi();
+      }
+      return true;
+    } catch (_) {
+      storageFailure();
+      return false;
+    } finally {
+      for (const lock of locks) await sendExtensionMessage({type:"CQS_QUEUE_LEASE_RELEASE",...lock});
+      state.rolloverRecovering=false;
+    }
+  }
+
+  async function checkRolloverRecovery() {
+    if (!state.initialized || state.scopeSwitching || state.running || state.runPromise || !state.rolloverJournal?.id) return;
+    if (state.scopeKey !== getScopeKeyForLocation()) return;
+    if (await recoverConversationRollover(state.scopeKey)) requestAutoRun();
+  }
+
   class QueueAbortError extends Error {
     constructor(message = tr("已停止佇列發送。", "Queue sending was stopped.")) {
       super(message);
@@ -2662,7 +2861,7 @@
   }
 
   function safeFailureCode(value) {
-    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed)$/.test(String(value || "")) ? String(value) : "";
+    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked)$/.test(String(value || "")) ? String(value) : "";
   }
 
   function classifyQueueError(error, reason, storageFault = false) {
@@ -2680,6 +2879,7 @@
   }
 
   function getConversationWaitReason() {
+    if (findConversationLimitNotice()) return "conversation-length-limit";
     const composerReason = getComposerWaitReason();
     if (composerReason) return composerReason;
     if (!isConversationViewCurrent()) return "conversation-view-not-current";
@@ -2817,6 +3017,7 @@
     let lastUserKey = "";
     while (Date.now() - start < timeoutMs) {
       throwIfAborted();
+      throwIfConversationLimit();
       if (normalizeText(getComposerText())) {
         throw new Error(tr("偵測到 ChatGPT 輸入框已有未加入的文字。為避免覆蓋，佇列已暫停；請先將該文字加入佇列或清空輸入框後重試。", "Unqueued text is already in the ChatGPT composer. The queue was paused to avoid overwriting it. Queue or clear that text, then retry."));
       }
@@ -2862,6 +3063,7 @@
   }
 
   function assertReadyForSubmission(snapshot, expectedText) {
+    throwIfConversationLimit();
     if (state.storageFault) throw new Error("Extension storage unavailable; submission blocked");
     throwIfAborted();
     if (getScopeKeyForLocation() !== snapshot.scopeKey
@@ -2902,6 +3104,7 @@
   async function waitForSubmissionConfirmed(snapshot, expectedText, input) {
     const firstTryStart = Date.now();
     while (Date.now() - firstTryStart < 5000) {
+      throwIfConversationLimit();
       if (isSubmissionConfirmed(snapshot)) return;
       await wait(250);
     }
@@ -2913,6 +3116,7 @@
 
     const fallbackStart = Date.now();
     while (Date.now() - fallbackStart < 7000) {
+      throwIfConversationLimit();
       if (isSubmissionConfirmed(snapshot)) return;
       await wait(250);
     }
@@ -2929,6 +3133,7 @@
     while (Date.now() - start < timeoutMs) {
       if (state.activeRunScope && getScopeKeyForLocation() !== state.activeRunScope) state.abort = true;
       if (state.abort) return false;
+      throwIfConversationLimit();
 
       responseMonitorTick();
       const counts = getConversationCounts();
@@ -3099,7 +3304,7 @@
   }
 
   async function startQueue() {
-    if (state.storageFault || state.pausedReason || state.running || state.scheduledSendActive || state.queue.length === 0 || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
+    if (state.rolloverId || state.rolloverRecovering || state.storageFault || state.pausedReason || state.running || state.scheduledSendActive || state.queue.length === 0 || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
 
     const runScope = state.scopeKey;
     if (!runScope || getScopeKeyForLocation() !== runScope) {
@@ -3128,7 +3333,7 @@
     const latestSaved = await storageGet(runScope);
     if (!latestSaved) { await releaseQueueLease(runScope); return; }
     if (latestSaved && Array.isArray(latestSaved.queue)) applySavedQueueState(latestSaved);
-    if (state.pausedReason || state.queue.some(item => item.status === "uncertain") || queueStartPending()) { await releaseQueueLease(runScope); renderUi(); return; }
+    if (state.rolloverId || state.pausedReason || state.queue.some(item => item.status === "uncertain") || queueStartPending()) { await releaseQueueLease(runScope); renderUi(); return; }
     if (!state.queue.length) {
       await releaseQueueLease(runScope);
       markManagerDirty();
@@ -3172,6 +3377,7 @@
 
     let failed = false;
     let stopped = false;
+    let rolloverPrepared = false;
 
     try {
       // A due start is consumed exactly once, under the normal run lease.
@@ -3212,7 +3418,20 @@
         showToast(state.lastError);
       }
     } catch (error) {
-      if (error instanceof QueueAbortError) {
+      if (error instanceof ConversationLimitError) {
+        failed = true;
+        state.pausedReason = "error";
+        state.lastFailureCode = "conversation-length-limit";
+        state.lastError = "Conversation length limit reached";
+        captureQueueDiagnostic("conversation-length-limit", state.lastFailureCode);
+        // Do not replay a submitted head without evidence that it was not accepted.
+        if (state.queue[0] && ["sending", "uncertain", "awaiting-response"].includes(state.queue[0].status)) {
+          state.queue[0].status = "uncertain";
+          state.queue[0].submission = null;
+        }
+        rolloverPrepared = await prepareConversationRollover(runScope);
+        if (!rolloverPrepared) showToast("Conversation length limit reached. Queue preserved; set a continuation message and retry or open the correct project manually.", {duration: 8000});
+      } else if (error instanceof QueueAbortError) {
         stopped = true;
         if (state.queue[0] && !["uncertain", "awaiting-response"].includes(state.queue[0].status)) {
           if (state.queue[0].status === "sending") clearComposerIfMatches(state.queue[0].text);
@@ -3253,6 +3472,7 @@
       if (state.activeRunScope === finalRunScope) state.activeRunScope = "";
       markManagerDirty();
       renderUi();
+      if (rolloverPrepared && !state.storageFault) navigateConversationRollover();
       if (shouldRestartForRace && state.scopeKey === finalRunScope) setTimeout(requestAutoRun, 180);
     }
   }
@@ -3292,6 +3512,10 @@
     state.scopeKey = getScopeKeyForLocation();
     state.scopePath = location.pathname;
     await claimLegacyQueueForCurrentScope();
+    if (state.tabId >= 0) {
+      state.rolloverJournal = await storageReadKey(rolloverJournalKey());
+      await recoverConversationRollover(state.scopeKey);
+    }
 
     const [saved, notificationSettings, savedLimit] = await Promise.all([
       storageGet(state.scopeKey),
@@ -3333,7 +3557,7 @@
       }
 
       const scopedKey = getScopedStorageKey(state.scopeKey);
-      if (changes?.[scopedKey] && !state.running && !state.scopeSwitching && !state.storageFault && !state.queueStartEditing) {
+      if (changes?.[scopedKey] && !state.running && !state.scopeSwitching && !state.storageFault && !state.queueStartEditing && !state.rolloverRecovering) {
         applySavedQueueState(changes[scopedKey].newValue || {});
         markManagerDirty();
         renderUi();
@@ -3365,6 +3589,7 @@
       if (state.queueStartAt > 0 && !queueStartPending()) requestAutoRun();
     };
     setInterval(checkQueueStart, 1000);
+    setInterval(checkRolloverRecovery, 1500);
     document.addEventListener("visibilitychange", checkQueueStart);
     window.addEventListener("focus", checkQueueStart);
     setInterval(() => { void switchQueueScopeIfNeeded(); }, 400);
