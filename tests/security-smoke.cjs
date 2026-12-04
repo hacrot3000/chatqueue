@@ -128,6 +128,27 @@ async function runChecks(read, URLCtor = URL) {
   const modernTurns=new Function("document","isCqsUi","isVisible",turnSource+";return getConversationTurns;")(modernDoc,()=>false,n=>n.visible)();
   check("accepted prompt and final assistant are separate roles",modernTurns.length===2&&modernTurns[0].role==="user"&&modernTurns[1].role==="assistant");
   check("draft and busy guards remain intact",content.includes("if (normalizeText(getComposerText()))")&&content.includes('if (getNativeStopButton()) return "native-stop-visible";')&&content.includes('if (getStreamingIndicator()) return "streaming";')&&content.includes('if (getActiveWorkIndicator()) return "active-work";'));
+
+  const startGate=new Function("state",extract(content,"  function queueStartPending(","  function queueStartEditable(")+";return queueStartPending;")({});
+  check("no delay for regular queue",!startGate({},1000)&&!startGate({queueStartAt:0},1000));
+  check("scheduled start blocks before time",startGate({queueStartAt:2000},1999));
+  check("scheduled start permits at or after time",!startGate({queueStartAt:2000},2000)&&!startGate({queueStartAt:2000},2001));
+  check("invalid schedule does not become an arbitrary time",!startGate({queueStartAt:"2000"},1000)&&!startGate({queueStartAt:NaN},1000));
+  restore({queueStartAt:2000,queue:[{text:"fixture",status:"pending"}]});
+  check("scheduled queue survives storage restore",state.queueStartAt===2000&&state.queue.length===1);
+  restore({queue:[{text:"fixture",status:"pending"}]});
+  check("old queue state has no scheduled delay",state.queueStartAt===0);
+  const armingState={queueStartAt:Date.now()+60000,queue:[{text:"fixture"}]};
+  let armed=0;
+  const scheduleArm=new Function("state","renderUi","setTimeout","queueStartPending",extract(content,"  function requestAutoRun(","  function queueScopeReadyForInput(")+";return requestAutoRun;")(armingState,()=>{},()=>armed++,()=>startGate(armingState));
+  scheduleArm();
+  check("future queue never arms automatic send",armed===0&&!armingState.autoRunArmed);
+  armingState.queueStartAt=Date.now()-1;scheduleArm();
+  check("due queue arms normal run",armed===1&&armingState.autoRunArmed);
+  const startSource=extract(content,"  async function startQueue(","  let scheduled = false;");
+  check("schedule is rechecked under conversation lease",startSource.indexOf("queueStartPending()",startSource.indexOf("applySavedQueueState(latestSaved)"))>0);
+  check("due schedule is consumed and persisted before first send",startSource.indexOf("state.queueStartAt = 0;")<startSource.indexOf("await sendOne(current)")&&startSource.indexOf("await storageSet(state)")<startSource.indexOf("await sendOne(current)"));
+  check("cancel schedule pauses instead of sending immediately",content.includes('action === "cancel-queue-start"')&&content.includes('if (state.queue.length && !state.pausedReason) state.pausedReason = "stopped";'));
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;

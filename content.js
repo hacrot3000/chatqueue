@@ -26,6 +26,8 @@
 
   const state = {
     queue: [],
+    queueStartAt: 0,
+    queueStartEditing: false,
     maxQueue: QUEUE_SETTINGS.defaultLimit,
     running: false,
     abort: false,
@@ -342,6 +344,7 @@
       savedPath: String(location.pathname || ""),
       pausedReason: value.pausedReason === "stopped" || value.pausedReason === "error" ? value.pausedReason : "",
       failureCode: safeFailureCode(value.lastFailureCode),
+      queueStartAt: Number.isSafeInteger(value.queueStartAt) && value.queueStartAt > 0 ? value.queueStartAt : 0,
       queue: value.queue.map(({ id, text, status, submission, kind, promptId }) => ({
         id,
         text,
@@ -376,6 +379,7 @@
   function applySavedQueueState(saved = {}) {
     state.pausedReason = saved.pausedReason === "stopped" || saved.pausedReason === "error" ? saved.pausedReason : "";
     state.lastFailureCode = safeFailureCode(saved.failureCode);
+    state.queueStartAt = Number.isSafeInteger(saved.queueStartAt) && saved.queueStartAt > 0 ? saved.queueStartAt : 0;
     state.queue = Array.isArray(saved.queue)
       ? saved.queue
           // The cap applies to new entries, never to existing saved messages.
@@ -408,7 +412,7 @@
   }
 
   async function switchQueueScopeIfNeeded() {
-    if (!state.initialized || state.scopeSwitching || state.storageFault) return;
+    if (!state.initialized || state.scopeSwitching || state.storageFault || state.queueStartEditing) return;
     const nextScopeKey = getScopeKeyForLocation();
     if (!nextScopeKey || nextScopeKey === state.scopeKey) {
       state.scopePath = location.pathname;
@@ -1740,6 +1744,10 @@
       event.stopPropagation();
       return;
     }
+    if (!normalizeText(getComposerText()) && !getActiveDictationControl() && !state.dictationFinalizing) {
+      openManager(false);
+      return;
+    }
     void addCurrentComposerToQueue();
   }
 
@@ -1753,7 +1761,7 @@
     ownedUi.add(btn);
       btn.type = "button";
       btn.dataset.cqsQueueButton = "1";
-      btn.title = tr("短按加入佇列；長按開啟單次定時發送。多則佇列訊息可用單獨一行 --- 分隔。", "Click to add to queue; long-press for a one-time scheduled send. Separate queued messages with --- on its own line.");
+      btn.title = tr("短按加入佇列；長按開啟單次定時發送。多則佇列訊息可用單獨一行 --- 分隔。", "Click to add to queue (empty composer: manage); right-click to manage and schedule the queue start; long-press for a one-time scheduled send. Separate queued messages with --- on its own line.");
       btn.innerHTML = `
         <span class="cqs-btn-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1776,7 +1784,11 @@
       btn.addEventListener("pointerleave", onQueueButtonPointerEnd);
       btn.addEventListener("click", onQueueButtonClick);
       btn.addEventListener("contextmenu", (event) => {
+        if (!event.isTrusted) return;
         event.preventDefault();
+        clearScheduleLongPressTimer();
+        state.scheduleLongPressTriggered = false;
+        openManager(false);
       });
     }
 
@@ -1882,6 +1894,18 @@
           </div>
           <button type="button" class="cqs-manager-close" data-cqs-action="close-manager" aria-label="${tr("關閉", "Close")}">×</button>
         </div>
+        <div class="cqs-queue-start">
+          <label class="cqs-queue-start-label">
+            <span>${tr("佇列開始時間", "Queue start time")}</span>
+            <input type="datetime-local" step="60" data-cqs-queue-start-input>
+          </label>
+          <div class="cqs-queue-start-buttons">
+            <button type="button" data-cqs-action="set-queue-start">${tr("設定開始時間", "Schedule start")}</button>
+            <button type="button" data-cqs-action="start-queue-now" hidden>${tr("立即開始", "Start now")}</button>
+            <button type="button" data-cqs-action="cancel-queue-start" hidden>${tr("取消並暫停", "Cancel & pause")}</button>
+          </div>
+          <div class="cqs-queue-start-status" data-cqs-queue-start-status role="status"></div>
+        </div>
         <div class="cqs-manager-list" data-cqs-list></div>
         <div class="cqs-manager-actions">
           <button type="button" data-cqs-action="add-current">${tr("加入目前輸入並送出", "Queue current input")}</button>
@@ -1904,6 +1928,9 @@
 
     manager.addEventListener("click", onCqsClick);
     manager.addEventListener("input", onManagerInput);
+    manager.querySelector("[data-cqs-queue-start-input]").addEventListener("input", event => {
+      if (event.isTrusted) event.target.dataset.cqsEdited = "1";
+    });
     document.documentElement.appendChild(manager);
     return manager;
   }
@@ -2040,6 +2067,104 @@
     return tr("正在處理", "Processing");
   }
 
+  function queueStartPending(value = state, now = Date.now()) {
+    return Number.isSafeInteger(value.queueStartAt) && value.queueStartAt > now;
+  }
+
+  function queueStartEditable() {
+    return queueScopeReadyForInput() && !state.running && !state.runPromise
+      && !state.scheduledSendActive && !state.queueStartEditing
+      && !state.queue.some(item => ["sending", "uncertain", "awaiting-response"].includes(item.status));
+  }
+
+  function renderQueueStart(manager) {
+    const input = manager.querySelector("[data-cqs-queue-start-input]");
+    if (!input) return;
+    const scheduled = state.queueStartAt > 0;
+    const editable = queueStartEditable();
+    const stamp = state.scopeKey + ":" + state.queueStartAt;
+    if (input.dataset.cqsStamp !== stamp) {
+      input.dataset.cqsStamp = stamp;
+      delete input.dataset.cqsEdited;
+      input.value = formatLocalDateTimeInput(state.queueStartAt || defaultScheduledEpoch());
+    } else if (!input.dataset.cqsEdited && !scheduled && !input.matches(":focus")) {
+      input.value = formatLocalDateTimeInput(defaultScheduledEpoch());
+    }
+    input.disabled = !editable;
+    manager.querySelector("[data-cqs-action='set-queue-start']").disabled = !editable;
+    for (const action of ["start-queue-now", "cancel-queue-start"]) {
+      const button = manager.querySelector("[data-cqs-action='" + action + "']");
+      button.hidden = !scheduled;
+      button.disabled = !editable;
+    }
+    const message = scheduled
+      ? tr("開始時間：{time}。僅延後第一則；後續依序送出。", "Starts at {time}. Only the first message is delayed; the rest follow in order.", { time: formatScheduledDisplay(state.queueStartAt) })
+      : tr("未設定：依照一般佇列自動送出。", "Not scheduled: regular automatic sending.");
+    setTextIfChanged(manager.querySelector("[data-cqs-queue-start-status]"), message + " · " + getScheduleTimeZoneLabel());
+  }
+
+  // Use the existing conversation lease when changing a start time. Reload
+  // persisted queue state under the lease, so editing cannot race a send
+  // already owned by another tab. The start time is part of the same scope.
+  async function changeQueueStart(action, input) {
+    if (!queueStartEditable()) {
+      showToast(tr("佇列正在執行或有未確認的訊息。", "Queue is running or has an unconfirmed submission. Stop or resolve it before scheduling."));
+      return;
+    }
+    let at = 0;
+    if (action === "set-queue-start") {
+      at = new Date(input.value).getTime();
+      const now = Date.now();
+      if (!Number.isSafeInteger(at) || at < now + SCHEDULE_MIN_LEAD_MS || at > now + 366 * 86400000) {
+        showToast(tr("請選擇未來一年內的有效時間。", "Choose a valid future time within one year."));
+        return;
+      }
+    }
+    const scope = state.scopeKey;
+    state.queueStartEditing = true;
+    state.autoRunArmed = false;
+    renderUi();
+    let acquired = false;
+    try {
+      await state.pendingPersist;
+      if (state.storageFault || getScopeKeyForLocation() !== scope || state.scopeKey !== scope) return;
+      const lease = await acquireQueueLease(scope);
+      if (!lease.ok) {
+        showToast(tr("另一分頁正在執行佇列，無法變更時間。", "Another tab owns the queue. Could not change the start time."));
+        return;
+      }
+      acquired = true;
+      const saved = await storageGet(scope);
+      if (!saved || state.storageFault || state.scopeKey !== scope || getScopeKeyForLocation() !== scope) return;
+      applySavedQueueState(saved);
+      if (state.queue.some(item => ["sending", "uncertain", "awaiting-response"].includes(item.status))) {
+        showToast(tr("有未確認或正在等待回覆的訊息。", "Resolve the existing submission before scheduling."));
+        return;
+      }
+      state.queueStartAt = at;
+      if (action === "cancel-queue-start") {
+        // Cancel never means send now.
+        if (state.queue.length && !state.pausedReason) state.pausedReason = "stopped";
+      } else if (state.pausedReason === "stopped") {
+        state.pausedReason = "";
+      }
+      // A prior error remains paused until the user explicitly retries.
+      if (!(await storageSet(state, scope))) return;
+      delete input.dataset.cqsEdited;
+      showToast(action === "set-queue-start"
+        ? tr("已設定佇列開始時間。", "Queue start time saved.")
+        : action === "cancel-queue-start"
+          ? tr("已取消開始時間並暫停佇列。", "Start time canceled; queue paused.")
+          : tr("已取消等待，佇列將依序送出。", "Start delay removed. Queue will continue in order."));
+    } finally {
+      if (acquired) await releaseQueueLease(scope);
+      state.queueStartEditing = false;
+      markManagerDirty();
+      renderUi();
+      if (state.scopeKey === getScopeKeyForLocation()) requestAutoRun();
+    }
+  }
+
   function renderUi() {
     const bar = ensurePreviewBar();
     const manager = ensureManager();
@@ -2055,7 +2180,7 @@
 
     const hasQueue = state.queue.length > 0;
     const hasScheduled = state.scheduleItems.length > 0;
-    const hasPending = hasQueue || hasScheduled;
+    const hasPending = hasQueue || hasScheduled || state.queueStartAt > 0;
     bar.classList.toggle("cqs-empty", !hasPending);
     bar.classList.toggle("cqs-running", state.running);
     bar.hidden = !hasPending;
@@ -2082,11 +2207,15 @@
         setTextIfChanged(preview, tr("發送暫停，請重試：{preview}", "Sending paused. Retry: {preview}", { preview: shorten(state.queue[0]?.text || "") }) + (state.lastFailureCode ? " [" + state.lastFailureCode + "]" : ""));
       } else if (state.pausedReason === "stopped") {
         setTextIfChanged(preview, tr("已停止後續發送：{preview}", "Future sending stopped: {preview}", { preview: shorten(state.queue[0]?.text || "") }));
+      } else if (state.queueStartAt > 0) {
+        setTextIfChanged(preview, tr("預定 {time} 開始：{preview}", "Queue starts at {time}: {preview}", { time: formatScheduledDisplay(state.queueStartAt), preview: shorten(state.queue[0]?.text || "") }));
       } else {
         setTextIfChanged(preview, state.autoRunArmed
           ? tr("等待自動接續：{preview}", "Waiting to continue automatically: {preview}", { preview: shorten(state.queue[0]?.text || "") })
           : tr("已加入，會自動接續：{preview}", "Queued and will continue automatically: {preview}", { preview: shorten(state.queue[0]?.text || "") }));
       }
+    } else if (state.queueStartAt > 0) {
+      setTextIfChanged(preview, tr("預定 {time} 開始，等待加入訊息", "Queue starts at {time}; add messages", { time: formatScheduledDisplay(state.queueStartAt) }));
     } else if (hasScheduled) {
       const nextScheduled = state.scheduleItems[0];
       setTextIfChanged(preview, tr(
@@ -2107,7 +2236,7 @@
     });
 
     if (clearBtn) {
-      clearBtn.disabled = !hasQueue;
+      clearBtn.disabled = !hasQueue && !state.queueStartAt;
       setTextIfChanged(clearBtn, hasScheduled ? tr("清空一般佇列", "Clear regular queue") : tr("清空", "Clear"));
     }
     if (addCurrentBtn) addCurrentBtn.disabled = state.storageFault || state.queue.length >= state.maxQueue;
@@ -2128,6 +2257,7 @@
           : `${state.queue.length}/${state.maxQueue}`);
     }
 
+    renderQueueStart(manager);
     manager.hidden = !state.managerOpen;
     if (state.managerOpen && state.managerDirty) {
       renderManagerList();
@@ -2143,7 +2273,7 @@
   }
 
   function onManagerInput(event) {
-    if (!event.isTrusted) return;
+    if (!event.isTrusted || state.queueStartEditing) return;
     const textarea = event.target.closest("[data-cqs-item-text]");
     if (!textarea) return;
     const id = textarea.closest("[data-cqs-item-id]")?.dataset.cqsItemId;
@@ -2161,6 +2291,7 @@
     if (state.running) {
       setTextIfChanged(preview, `${getQueueStatusText(state.queue[0]?.status)} ${getRunCurrentIndex()}/${getRunTotal()}：${shorten(state.queue[0]?.text || "")}`);
     } else if (state.queue.length) {
+      if (state.queueStartAt > 0) { renderUi(); return; }
       const prefix = state.pausedReason === "error" ? tr("發送暫停，請重試", "Sending paused. Retry") : state.pausedReason === "stopped" ? tr("已停止後續發送", "Future sending stopped") : tr("下一則", "Next");
       setTextIfChanged(preview, `${prefix}：${shorten(state.queue[0]?.text || "")}`);
     }
@@ -2171,6 +2302,13 @@
     const actionEl = event.target.closest("[data-cqs-action]");
     if (!actionEl) return;
     const action = actionEl.dataset.cqsAction;
+
+    if (["set-queue-start", "start-queue-now", "cancel-queue-start"].includes(action)) {
+      const input = actionEl.closest("#cqs-manager")?.querySelector("[data-cqs-queue-start-input]");
+      if (input) await changeQueueStart(action, input);
+      return;
+    }
+    if (state.queueStartEditing && !["open-manager", "close-manager", "export-diagnostic"].includes(action)) return;
 
     if (action === "open-manager") {
       openManager(false);
@@ -2293,6 +2431,7 @@
     if (action === "clear") {
       if (state.running && !confirm(tr("正在發送中，確定要清空佇列並停止後續發送嗎？", "The queue is running. Clear it and stop future messages?"))) return;
       state.queue = [];
+      state.queueStartAt = 0;
       syncRunTotal();
       state.abort = state.running;
       state.lastError = tr("已清空佇列。", "The queue was cleared.");
@@ -2307,11 +2446,11 @@
   }
 
   function requestAutoRun() {
-    if (state.storageFault || state.pausedReason || state.autoRunArmed || state.runPromise || state.queue.some(item => item.status === "uncertain") || !state.queue.length || state.running || state.scheduledSendActive || state.scopeSwitching) return;
+    if (state.storageFault || state.pausedReason || state.autoRunArmed || state.runPromise || state.queue.some(item => item.status === "uncertain") || !state.queue.length || state.running || state.scheduledSendActive || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
     state.autoRunArmed = true;
     renderUi();
     setTimeout(() => {
-      if (state.autoRunArmed && !state.pausedReason && !state.running && !state.runPromise && state.queue.length && !state.scopeSwitching) {
+      if (state.autoRunArmed && !state.pausedReason && !state.running && !state.runPromise && state.queue.length && !state.scopeSwitching && !state.queueStartEditing && !queueStartPending()) {
         state.autoRunArmed = false;
         const promise = startQueue();
         state.runPromise = promise;
@@ -2323,6 +2462,7 @@
           renderUi();
         }).finally(() => {
           if (state.runPromise === promise) state.runPromise = null;
+          renderUi();
         });
       } else {
         state.autoRunArmed = false;
@@ -2334,6 +2474,7 @@
     return state.initialized
       && !state.storageFault
       && !state.scopeSwitching
+      && !state.queueStartEditing
       && Boolean(state.scopeKey)
       && getScopeKeyForLocation() === state.scopeKey;
   }
@@ -2599,6 +2740,7 @@
         trigger, reason: reason || "unknown", phase: phase || "unknown",
         waitMs: state.queueWaitSince ? Date.now() - state.queueWaitSince : 0,
         queue: { count: state.queue.length, running: state.running, pausedReason: state.pausedReason,
+          startScheduled: state.queueStartAt > 0, startPending: queueStartPending(),
           status: state.queue[0]?.status || "", failureCode: safeFailureCode(state.lastFailureCode), scheduled: state.scheduledSendActive,
           scopeMatches: state.scopeKey === getScopeKeyForLocation(), hasLease: Boolean(state.leaseToken) },
         page: { conversation: Boolean(getConversationId()), visibility: document.visibilityState,
@@ -2957,7 +3099,7 @@
   }
 
   async function startQueue() {
-    if (state.storageFault || state.pausedReason || state.running || state.scheduledSendActive || state.queue.length === 0 || state.scopeSwitching) return;
+    if (state.storageFault || state.pausedReason || state.running || state.scheduledSendActive || state.queue.length === 0 || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
 
     const runScope = state.scopeKey;
     if (!runScope || getScopeKeyForLocation() !== runScope) {
@@ -2986,7 +3128,7 @@
     const latestSaved = await storageGet(runScope);
     if (!latestSaved) { await releaseQueueLease(runScope); return; }
     if (latestSaved && Array.isArray(latestSaved.queue)) applySavedQueueState(latestSaved);
-    if (state.pausedReason || state.queue.some(item => item.status === "uncertain")) { await releaseQueueLease(runScope); renderUi(); return; }
+    if (state.pausedReason || state.queue.some(item => item.status === "uncertain") || queueStartPending()) { await releaseQueueLease(runScope); renderUi(); return; }
     if (!state.queue.length) {
       await releaseQueueLease(runScope);
       markManagerDirty();
@@ -3026,13 +3168,16 @@
     state.runDone = 0;
     state.runTotal = state.queue.length;
     closeManager();
-    storageSet(state);
     renderUi();
 
     let failed = false;
     let stopped = false;
 
     try {
+      // A due start is consumed exactly once, under the normal run lease.
+      // Persist before any send; retries/reload do not delay later messages.
+      state.queueStartAt = 0;
+      if (!(await storageSet(state))) throw new Error("Extension storage unavailable; queue start blocked");
       while (state.queue.length > 0 && !state.abort && !state.storageFault) {
         const current = state.queue[0];
         const outcome = await sendOne(current);
@@ -3188,7 +3333,7 @@
       }
 
       const scopedKey = getScopedStorageKey(state.scopeKey);
-      if (changes?.[scopedKey] && !state.running && !state.scopeSwitching && !state.storageFault) {
+      if (changes?.[scopedKey] && !state.running && !state.scopeSwitching && !state.storageFault && !state.queueStartEditing) {
         applySavedQueueState(changes[scopedKey].newValue || {});
         markManagerDirty();
         renderUi();
@@ -3214,6 +3359,14 @@
     setInterval(scheduleUiRefresh, 1800);
     setInterval(responseMonitorTick, 650);
     setInterval(autoRetryOnError, 1500);
+    // Local wall-clock gate. Timers may be throttled or suspended; a due
+    // queue is rechecked on tab wake, reload and the next tick.
+    const checkQueueStart = () => {
+      if (state.queueStartAt > 0 && !queueStartPending()) requestAutoRun();
+    };
+    setInterval(checkQueueStart, 1000);
+    document.addEventListener("visibilitychange", checkQueueStart);
+    window.addEventListener("focus", checkQueueStart);
     setInterval(() => { void switchQueueScopeIfNeeded(); }, 400);
   }
 
@@ -3257,6 +3410,7 @@
         queueLength: state.queue.length,
         maxQueue: state.maxQueue,
         pausedReason: state.pausedReason,
+        queueStartAt: state.queueStartAt,
         scopeKey: state.scopeKey,
         conversationId: getConversationId(),
       };
