@@ -146,9 +146,8 @@ In the final section, provide one complete prompt that can be copied directly in
     });
   }
 
-  document.addEventListener("cqs:open-handoff", openHandoffDialog);
-  document.addEventListener("cqs:queue-item-completed", (event) => {
-    if (event.detail?.kind !== "handoff") return;
+  function onQueueItemCompleted(kind) {
+    if (kind !== "handoff") return;
     const ui = window.__CQS_CONVERSATION_EXPORT__;
     let attempts = 0;
     const attach = () => {
@@ -160,7 +159,7 @@ In the final section, provide one complete prompt that can be copied directly in
       if (attempts < 12) setTimeout(attach, 500);
     };
     setTimeout(attach, 250);
-  });
+  }
 
-  window.__CQS_HANDOFF_PROMPT__ = Object.freeze({ prompt: HANDOFF_PROMPT, open: openHandoffDialog });
+  window.__CQS_HANDOFF_PROMPT__ = Object.freeze({ prompt: HANDOFF_PROMPT, open: openHandoffDialog, onQueueItemCompleted });
 })();

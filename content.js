@@ -1528,6 +1528,7 @@
     document.body.appendChild(panel);
 
     panel.addEventListener("click", async (event) => {
+    if (!event.isTrusted) return;
       const button = event.target?.closest?.("[data-cqs-schedule-action]");
       if (!button) return;
       const action = button.dataset.cqsScheduleAction;
@@ -1661,6 +1662,7 @@
   }
 
   function onQueueButtonPointerDown(event) {
+    if (!event.isTrusted) return;
     if (event.pointerType === "mouse" && event.button !== 0) return;
     clearScheduleLongPressTimer();
     state.scheduleLongPressTriggered = false;
@@ -1680,6 +1682,7 @@
   }
 
   function onQueueButtonClick(event) {
+    if (!event.isTrusted) return;
     if (state.scheduleLongPressTriggered) {
       state.scheduleLongPressTriggered = false;
       event.preventDefault();
@@ -2081,6 +2084,7 @@
   }
 
   function onManagerInput(event) {
+    if (!event.isTrusted) return;
     const textarea = event.target.closest("[data-cqs-item-text]");
     if (!textarea) return;
     const id = textarea.closest("[data-cqs-item-id]")?.dataset.cqsItemId;
@@ -2104,6 +2108,7 @@
   }
 
   async function onCqsClick(event) {
+    if (!event.isTrusted) return;
     const actionEl = event.target.closest("[data-cqs-action]");
     if (!actionEl) return;
     const action = actionEl.dataset.cqsAction;
@@ -2929,14 +2934,7 @@
 
         if (outcome.submitted) {
           if (outcome.completed) {
-            document.dispatchEvent(new CustomEvent("cqs:queue-item-completed", {
-              detail: {
-                id: current.id,
-                kind: current.kind || "",
-                promptId: current.promptId || "",
-                text: current.text,
-              },
-            }));
+            window.__CQS_HANDOFF_PROMPT__?.onQueueItemCompleted(current.kind || "");
           }
           removeQueueItemById(current.id);
           state.runDone += 1;

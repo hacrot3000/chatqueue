@@ -1105,7 +1105,7 @@
     }
   }
 
-  document.addEventListener("cqs:open-archive-export", beginArchiveExport);
+  // Invoked directly from the isolated export UI, not from a page DOM event.
 
   window.__CQS_ARCHIVE_EXPORT__ = Object.freeze({
     beginArchiveExport,

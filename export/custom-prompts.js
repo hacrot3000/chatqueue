@@ -442,6 +442,7 @@
           await copyPrompt(prompt);
         });
         sendButton.addEventListener("click", async (event) => {
+          if (!event.isTrusted) return;
           event.preventDefault();
           event.stopPropagation();
           sendButton.disabled = true;

@@ -373,53 +373,9 @@
   }
 
   async function resolveEntry(button) {
-    if (!button) return null;
-    if (state.resolved.has(button)) return state.resolved.get(button);
-    if (state.resolving.has(button)) return state.resolving.get(button);
-
-    const task = (async () => {
-      const immediate = immediateEntry(button);
-      if (!immediate) return null;
-      if (immediate.nativeDownload || immediate.metadata?.hasIdentity) {
-        state.resolved.set(button, immediate);
-        return immediate;
-      }
-
-      const directApi = window.__CQS_DIRECT_DOWNLOAD__;
-      const conversationApi = window.__CQS_CONVERSATION_API__;
-      if (!directApi?.buildDownloadReference || !conversationApi?.getDownloadContext) {
-        state.resolved.set(button, immediate);
-        return immediate;
-      }
-
-      try {
-        const context = await conversationApi.getDownloadContext();
-        const built = await directApi.buildDownloadReference(button, context);
-        const resolvedName = cleanFilename(
-          built?.ref?.resolvedFileName
-          || built?.ref?.name
-          || built?.metadata?.name
-          || immediate.name,
-        );
-        const value = {
-          ...immediate,
-          name: resolvedName || immediate.name,
-          extension: fileExtension(resolvedName) || immediate.extension,
-          resolvable: Boolean(built?.ref),
-          downloadRef: built?.ref ? { ...built.ref } : null,
-          structured: built?.structured || null,
-        };
-        state.resolved.set(button, value);
-        return value;
-      } catch (_) {
-        state.resolved.set(button, immediate);
-        return immediate;
-      }
-    })().finally(() => {
-      state.resolving.delete(button);
-    });
-    state.resolving.set(button, task);
-    return task;
+    // DOM-only metadata until a user explicitly requests a download.
+    const entry = immediateEntry(button);
+    return entry ? { ...entry, resolvable: entry.resolvable || Boolean(window.__CQS_DIRECT_DOWNLOAD__?.buildDownloadReference) } : null;
   }
 
   function collectLatestButtons() {
@@ -591,6 +547,7 @@
       chip.append(extNode, nameNode);
       applyChipDownloadState(chip, entry);
       chip.addEventListener("click", async (event) => {
+        if (!event.isTrusted) return;
         event.preventDefault();
         event.stopPropagation();
         if (downloadStateFor(entry).state === "loading") return;
@@ -647,7 +604,7 @@
 
     const imageEntries = images.map(imageEntry).filter(Boolean);
     const immediate = dedupeEntries([
-      ...buttons.map(immediateEntry).filter((entry) => entry && (entry.nativeDownload || entry.resolvable)),
+      ...buttons.map(immediateEntry).filter(Boolean),
       ...imageEntries,
     ]);
     const hasImmediate = immediate.length > 0;

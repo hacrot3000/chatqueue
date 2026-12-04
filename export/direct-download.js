@@ -421,6 +421,7 @@
     button.dataset.cqsState = "idle";
     setButtonState(button, "idle", filename);
     button.addEventListener("click", (event) => {
+      if (!event.isTrusted) return;
       event.preventDefault();
       event.stopPropagation();
       requestDirectDownload(nativeButton, button);

@@ -642,7 +642,7 @@
   function isAllowedArchiveUrl(value) {
     try {
       const url = new URL(String(value || ""));
-      if (url.protocol !== "https:") return false;
+      if (url.protocol !== "https:" || url.username || url.password || url.port) return false;
       const host = url.hostname.toLowerCase();
       return host === "chatgpt.com"
         || host.endsWith(".chatgpt.com")
@@ -653,6 +653,22 @@
     } catch (_) {
       return false;
     }
+  }
+
+  function trustedChatOrigin(value) {
+    try {
+      const url = new URL(value);
+      return ["https://chatgpt.com", "https://chat.openai.com"].includes(url.origin)
+        && !url.username && !url.password ? url.origin : "";
+    } catch (_) { return ""; }
+  }
+
+  function boundArchiveMessage(message, sender) {
+    const origin = trustedChatOrigin(sender?.url || sender?.tab?.url || "");
+    const tabOrigin = trustedChatOrigin(sender?.tab?.url || "");
+    if (!origin || origin !== tabOrigin || (sender?.frameId != null && sender.frameId !== 0)) throw new Error("Invalid archive sender");
+    if (message?.origin && message.origin !== origin) throw new Error("Archive origin mismatch");
+    return { ...message, origin };
   }
 
   function archiveAuthHeaders(accessToken, accountId = "", accept = "*/*") {
@@ -668,7 +684,7 @@
 
   function resolvedDownloadHeaders(downloadUrl, origin, accessToken, accountId) {
     try {
-      if (new URL(downloadUrl).origin === new URL(origin).origin) {
+      if (trustedChatOrigin(origin) && new URL(downloadUrl).origin === origin) {
         return archiveAuthHeaders(accessToken, accountId);
       }
     } catch (_) {}
@@ -727,11 +743,13 @@
   }
 
   async function tryMetadataCandidate(candidate, context, signal) {
+    if (!trustedChatOrigin(context.origin) || new URL(candidate.url).origin !== context.origin) throw new Error("Untrusted metadata origin");
     const response = await fetch(candidate.url, {
       method: candidate.options?.method || "GET",
       body: candidate.options?.body,
       credentials: "include",
-      redirect: "follow",
+      redirect: "error",
+      referrerPolicy: "no-referrer",
       cache: "no-store",
       headers: {
         ...archiveAuthHeaders(context.accessToken, context.accountId, "application/json"),
@@ -766,7 +784,8 @@
       .filter((value, index, array) => value && array.indexOf(value) === index);
     const accessToken = String(message?.accessToken || "").trim();
     const accountId = String(message?.accountId || "").trim();
-    const origin = String(message?.origin || "https://chatgpt.com").replace(/\/$/, "");
+    const origin = trustedChatOrigin(message?.origin);
+    if (!origin || message.origin !== origin) throw new Error("Untrusted archive origin");
     const context = {
       origin,
       accessToken,
@@ -858,6 +877,7 @@
     const controller = new AbortController();
     let resolved;
     try {
+      message = boundArchiveMessage(message, sender);
       resolved = await resolveArchiveFileRequest(message, controller.signal);
     } catch (error) {
       return { ok: false, reason: "resolve-failed", message: error?.message || tr("無法解析檔案下載網址。", "Could not resolve the file download URL.") };
@@ -899,6 +919,7 @@
     if (!api.runtime.onConnect?.addListener) return;
     api.runtime.onConnect.addListener((port) => {
       if (port?.name !== "cqs-archive-download") return;
+      try { boundArchiveMessage({}, port.sender); } catch (_) { port.disconnect(); return; }
 
       let controller = null;
       let continueResolver = null;
@@ -933,8 +954,9 @@
       async function fetchResolvedFile(resolved, signal) {
         return fetch(resolved.url, {
           method: "GET",
-          credentials: "include",
-          redirect: "follow",
+          credentials: trustedChatOrigin(resolved.url) ? "include" : "omit",
+          redirect: "error",
+          referrerPolicy: "no-referrer",
           cache: "no-store",
           headers: resolved.headers,
           signal,
@@ -1035,7 +1057,8 @@
         if (!message || typeof message !== "object") return;
         if (message.type === "start" && !started) {
           started = true;
-          void streamDownload(message);
+          try { void streamDownload(boundArchiveMessage(message, port.sender)); }
+          catch (_) { post({ type: "error", message: "Invalid archive sender or origin" }); }
           return;
         }
         if (message.type === "continue") finishWait(true);

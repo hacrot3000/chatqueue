@@ -369,7 +369,7 @@
         if (action.primary) button.classList.add("cqs-primary");
         if (action.danger) button.classList.add("cqs-danger");
         if (action.disabled) button.disabled = true;
-        button.addEventListener("click", action.onClick);
+        button.addEventListener("click", (event) => { if (event.isTrusted) action.onClick(event); });
         footer.append(button);
       }
       card.append(footer);
@@ -405,6 +405,7 @@
   }
 
   function handleControlClick(event) {
+    if (!event.isTrusted) return;
     const actionElement = event.target.closest("[data-cqs-export-action]");
     if (!actionElement) return;
     const action = actionElement.dataset.cqsExportAction;
@@ -414,8 +415,8 @@
     }
     setMenuOpen(false);
     if (action === "download-markdown") beginMarkdownExport();
-    if (action === "download-archive") document.dispatchEvent(new CustomEvent("cqs:open-archive-export"));
-    if (action === "open-handoff") document.dispatchEvent(new CustomEvent("cqs:open-handoff"));
+    if (action === "download-archive") window.__CQS_ARCHIVE_EXPORT__?.beginArchiveExport();
+    if (action === "open-handoff") window.__CQS_HANDOFF_PROMPT__?.open();
   }
 
   function getTurnCandidates() {

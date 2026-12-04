@@ -382,10 +382,14 @@
   }
 
   async function fetchJson(url, options = {}) {
-    const response = await fetch(url, {
+    const target = new URL(url, location.origin);
+    if (target.origin !== location.origin || !["https://chatgpt.com", "https://chat.openai.com"].includes(target.origin) || target.username || target.password) throw new Error("Untrusted ChatGPT API origin");
+    const response = await fetch(target.href, {
       credentials: "include",
       cache: "no-store",
       ...options,
+      redirect: "error",
+      referrerPolicy: "no-referrer",
       headers: {
         accept: "application/json",
         ...(options.headers || {}),
@@ -395,40 +399,9 @@
     return response.json();
   }
 
-  async function fetchJsonFromPage(url, options = {}) {
-    const pageWindow = window.wrappedJSObject;
-    if (!pageWindow || typeof pageWindow.fetch !== "function" || typeof cloneInto !== "function") {
-      throw new Error(tr("頁面原生請求通道不可用", "The page-native request channel is unavailable"));
-    }
-    const plainOptions = {
-      method: options.method || "GET",
-      credentials: "include",
-      cache: "no-store",
-      redirect: "follow",
-      headers: {
-        accept: "application/json",
-        ...(options.headers || {}),
-      },
-    };
-    if (options.body != null) plainOptions.body = options.body;
-    const pageOptions = cloneInto(plainOptions, pageWindow);
-    const response = await pageWindow.fetch.call(pageWindow, String(url), pageOptions);
-    const text = await response.text();
-    if (!response.ok) throw makeHttpError(response.status);
-    try {
-      return JSON.parse(text);
-    } catch (_) {
-      throw new Error(tr("檔案下載資訊格式不正確", "The file download metadata format is invalid"));
-    }
-  }
-
   async function fetchJsonWithPageFallback(url, options = {}) {
-    try {
-      return await fetchJson(url, options);
-    } catch (error) {
-      if (![401, 403].includes(Number(error?.status))) throw error;
-      return fetchJsonFromPage(url, options);
-    }
+    // Never clone credentials into page-owned JavaScript.
+    return fetchJson(url, options);
   }
 
   async function getSession() {
@@ -528,6 +501,8 @@
     try { downloadUrl = rawUrl ? new URL(rawUrl, location.origin).href : ""; } catch (_) {}
     const fileName = safeFilename(json?.file_name || json?.filename || json?.name || "");
     if (!downloadUrl) return null;
+    const target = new URL(downloadUrl);
+    if (target.protocol !== "https:" || target.username || target.password || target.port || !/^(?:[a-z0-9-]+\.)*(?:chatgpt\.com|openai\.com|oaiusercontent\.com)$/i.test(target.hostname)) return null;
     return {
       ...ref,
       name: fileName || ref.name || `${ref.fileId}.bin`,
