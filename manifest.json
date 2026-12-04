@@ -48,5 +48,6 @@
     "page": "dashboard.html",
     "open_in_tab": true
   },
-  "incognito": "not_allowed"
+  "incognito": "not_allowed",
+  "content_security_policy": "script-src 'self'; object-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'"
 }
