@@ -4,7 +4,7 @@
 
   const tr = globalThis.CQS_I18N?.t || ((zhTW, _en, values = {}) => String(zhTW ?? "").replace(/\{([A-Za-z0-9_]+)\}/g, (match, key) => values?.[key] ?? match));
 
-  const MAX_QUEUE = 10;
+  const QUEUE_SETTINGS = globalThis.CQS_QUEUE_SETTINGS;
   const SCHEDULE_LONG_PRESS_MS = 700;
   const SCHEDULE_MIN_LEAD_MS = 5000;
   const LEGACY_STORE_KEY = "cqs_queue_sender_state_v4";
@@ -24,6 +24,7 @@
 
   const state = {
     queue: [],
+    maxQueue: QUEUE_SETTINGS.defaultLimit,
     running: false,
     abort: false,
     lastError: "",
@@ -371,7 +372,7 @@
     state.pausedReason = saved.pausedReason === "stopped" || saved.pausedReason === "error" ? saved.pausedReason : "";
     state.queue = Array.isArray(saved.queue)
       ? saved.queue
-          .slice(0, MAX_QUEUE)
+          // The cap applies to new entries, never to existing saved messages.
           .map((item) => ({
             id: item.id || uid(),
             text: String(item.text || ""),
@@ -1841,7 +1842,7 @@
           <div>
             <div class="cqs-manager-title-row">
               <div class="cqs-manager-title">${tr("佇列內容", "Queue contents")}</div>
-              <div class="cqs-manager-badge" data-cqs-manager-count>0/10</div>
+              <div class="cqs-manager-badge" data-cqs-manager-count>0/${state.maxQueue}</div>
             </div>
             <div class="cqs-manager-subtitle">${tr("一般佇列與單次定時發送都在這裡管理；定時項目會等到指定時間才送出。", "Manage regular queued messages and one-time scheduled sends here. Scheduled items wait until their specified time.")}</div>
           </div>
@@ -2075,7 +2076,7 @@
       clearBtn.disabled = !hasQueue;
       setTextIfChanged(clearBtn, hasScheduled ? tr("清空一般佇列", "Clear regular queue") : tr("清空", "Clear"));
     }
-    if (addCurrentBtn) addCurrentBtn.disabled = state.storageFault || state.queue.length >= MAX_QUEUE;
+    if (addCurrentBtn) addCurrentBtn.disabled = state.storageFault || state.queue.length >= state.maxQueue;
     if (continueBtn) {
       continueBtn.hidden = state.running || !hasQueue || !state.pausedReason;
       continueBtn.disabled = state.running || !hasQueue || state.storageFault;
@@ -2086,11 +2087,11 @@
         ? tr(
           "{current}/{total} · 佇列 {count}/{max} · 定時 {scheduled}",
           "{current}/{total} · Queue {count}/{max} · Scheduled {scheduled}",
-          { current: getRunCurrentIndex(), total: getRunTotal(), count: state.queue.length, max: MAX_QUEUE, scheduled: state.scheduleItems.length },
+          { current: getRunCurrentIndex(), total: getRunTotal(), count: state.queue.length, max: state.maxQueue, scheduled: state.scheduleItems.length },
         )
         : state.scheduleItems.length
-          ? tr("佇列 {count}/{max} · 定時 {scheduled}", "Queue {count}/{max} · Scheduled {scheduled}", { count: state.queue.length, max: MAX_QUEUE, scheduled: state.scheduleItems.length })
-          : `${state.queue.length}/${MAX_QUEUE}`);
+          ? tr("佇列 {count}/{max} · 定時 {scheduled}", "Queue {count}/{max} · Scheduled {scheduled}", { count: state.queue.length, max: state.maxQueue, scheduled: state.scheduleItems.length })
+          : `${state.queue.length}/${state.maxQueue}`);
     }
 
     manager.hidden = !state.managerOpen;
@@ -2348,9 +2349,9 @@
       return [];
     }
 
-    const room = MAX_QUEUE - state.queue.length;
+    const room = state.maxQueue - state.queue.length;
     if (room <= 0) {
-      state.lastError = tr("佇列已滿，最多 {max} 則。", "The queue is full. Maximum: {max} messages.", { max: MAX_QUEUE });
+      state.lastError = tr("佇列已滿，最多 {max} 則。", "The queue is full. Maximum: {max} messages.", { max: state.maxQueue });
       showToast(state.lastError);
       renderUi();
       return [];
@@ -2372,7 +2373,7 @@
       rawText: rawTextForUndo || accepted.map((item) => item.text).join("\n---\n"),
       createdAt: Date.now(),
     };
-    if (clean.length > room) state.lastError = tr("只加入前 {room} 則，最多 {max} 則。", "Only the first {room} messages were added. Maximum: {max}.", { room, max: MAX_QUEUE });
+    if (clean.length > room) state.lastError = tr("只加入前 {room} 則，最多 {max} 則。", "Only the first {room} messages were added. Maximum: {max}.", { room, max: state.maxQueue });
     storageSet(state);
     markManagerDirty();
     renderUi();
@@ -3081,11 +3082,13 @@
     state.scopePath = location.pathname;
     await claimLegacyQueueForCurrentScope();
 
-    const [saved, notificationSettings] = await Promise.all([
+    const [saved, notificationSettings, savedLimit] = await Promise.all([
       storageGet(state.scopeKey),
       notificationSettingsGet(),
+      storageReadKey(QUEUE_SETTINGS.key),
     ]);
     state.notificationSettings = notificationSettings;
+    state.maxQueue = QUEUE_SETTINGS.normalizeLimit(savedLimit);
     if (saved) applySavedQueueState(saved);
     state.initialized = true;
 
@@ -3099,6 +3102,12 @@
 
     const handleStorageChange = (changes, areaName) => {
       if (areaName !== "local") return;
+
+      if (changes?.[QUEUE_SETTINGS.key]) {
+        state.maxQueue = QUEUE_SETTINGS.normalizeLimit(changes[QUEUE_SETTINGS.key].newValue);
+        markManagerDirty();
+        renderUi();
+      }
 
       if (changes?.[SCHEDULE_STORAGE_KEY]) {
         void refreshScheduledItems();
@@ -3155,7 +3164,7 @@
     if (!added.length) {
       return {
         ok: false,
-        message: state.lastError || tr("佇列已滿，最多 {max} 則。", "The queue is full. Maximum: {max} messages.", { max: MAX_QUEUE }),
+        message: state.lastError || tr("佇列已滿，最多 {max} 則。", "The queue is full. Maximum: {max} messages.", { max: state.maxQueue }),
         queuedAhead,
       };
     }
@@ -3180,7 +3189,7 @@
       return {
         running: state.running,
         queueLength: state.queue.length,
-        maxQueue: MAX_QUEUE,
+        maxQueue: state.maxQueue,
         pausedReason: state.pausedReason,
         scopeKey: state.scopeKey,
         conversationId: getConversationId(),

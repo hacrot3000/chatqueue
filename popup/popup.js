@@ -4,6 +4,8 @@
   globalThis.CQS_I18N?.localizeDocument?.(document);
   try { document.title = api?.i18n?.getMessage?.("extensionName") || "ChatGPT Queue Sender"; } catch (_) {}
   const SETTINGS_KEY = "cqs_notification_settings_v1";
+  const QUEUE_SETTINGS = globalThis.CQS_QUEUE_SETTINGS;
+  document.getElementById("version").textContent = "v" + api.runtime.getManifest().version;
   const DEFAULT_SETTINGS = Object.freeze({
     enabled: false,
     desktop: true,
@@ -19,10 +21,15 @@
     subsettings: document.getElementById("subsettings"),
     testButton: document.getElementById("testButton"),
     status: document.getElementById("status"),
+    maxQueue: document.getElementById("maxQueue"),
+    queueLimitForm: document.getElementById("queueLimitForm"),
+    saveQueueLimit: document.getElementById("saveQueueLimit"),
   };
 
   let settings = { ...DEFAULT_SETTINGS };
   let audioContext = null;
+  let savedQueueLimit = QUEUE_SETTINGS.defaultLimit;
+  let savingQueueLimit = false;
 
   function setStatus(message, kind = "") {
     elements.status.textContent = message;
@@ -53,6 +60,46 @@
     }
     render();
   }
+
+  async function loadQueueLimit() {
+    const input = elements.maxQueue;
+    input.min = String(QUEUE_SETTINGS.minLimit);
+    input.max = String(QUEUE_SETTINGS.maxLimit);
+    try {
+      const result = await api.storage.local.get(QUEUE_SETTINGS.key);
+      savedQueueLimit = QUEUE_SETTINGS.normalizeLimit(result?.[QUEUE_SETTINGS.key]);
+      input.value = String(savedQueueLimit);
+      input.disabled = false;
+      elements.saveQueueLimit.disabled = false;
+    } catch (_) {
+      setStatus(tr("無法讀取佇列上限。", "Could not load the queue limit."), "error");
+    }
+  }
+
+  elements.queueLimitForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (savingQueueLimit) return;
+    const limit = elements.maxQueue.valueAsNumber;
+    if (!QUEUE_SETTINGS.isValidLimit(limit)) {
+      elements.maxQueue.reportValidity();
+      return;
+    }
+    savingQueueLimit = true;
+    elements.maxQueue.disabled = true;
+    elements.saveQueueLimit.disabled = true;
+    try {
+      await api.storage.local.set({ [QUEUE_SETTINGS.key]: limit });
+      savedQueueLimit = limit;
+      setStatus(tr("每個聊天室的佇列上限已設為 {max}。", "Queue limit saved: {max} messages per conversation.", { max: limit }), "ok");
+    } catch (_) {
+      elements.maxQueue.value = String(savedQueueLimit);
+      setStatus(tr("無法儲存佇列上限。", "Could not save the queue limit."), "error");
+    } finally {
+      savingQueueLimit = false;
+      elements.maxQueue.disabled = false;
+      elements.saveQueueLimit.disabled = false;
+    }
+  });
 
   async function saveSettings() {
     await api.storage.local.set({ [SETTINGS_KEY]: settings });
@@ -160,4 +207,5 @@
   });
 
   loadSettings();
+  loadQueueLimit();
 })();

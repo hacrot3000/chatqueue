@@ -3,7 +3,7 @@ async function runChecks(read, URLCtor = URL) {
   const results = [];
   const check = (name, value) => { if (!value) throw new Error(name); results.push(name); };
   const load = p => read(p).replace(/\r\n/g, "\n");
-  const js = ["background.js","content.js","export/conversation-api.js","export/recent-files.js","export/direct-download.js","export/archive-export.js","export/conversation-export.js","export/handoff-prompt.js","export/custom-prompts.js","export/markdown-converter.js","export/zip-writer.js","i18n.js","popup/popup.js"];
+  const js = ["background.js","content.js","export/conversation-api.js","export/recent-files.js","export/direct-download.js","export/archive-export.js","export/conversation-export.js","export/handoff-prompt.js","export/custom-prompts.js","export/markdown-converter.js","export/zip-writer.js","i18n.js","queue-settings.js","popup/popup.js"];
   for (const path of js) { new Function(load(path)); check("syntax " + path, true); }
   const bg = load("background.js"), content = load("content.js"), capi = load("export/conversation-api.js");
   function extract(source, first, next) {
@@ -41,11 +41,27 @@ async function runChecks(read, URLCtor = URL) {
   const isolated = new Function("firefoxApi","chromeApi","storageFailure",storage+";return {storageReadKey,storageWriteKey,storageRemoveKey};")({storage:{local:{get:async()=>{throw Error("fixture");},set:async()=>{throw Error("fixture");},remove:async()=>{throw Error("fixture");}}}},null,()=>failures++);
   check("storage failures stop without fallback", await isolated.storageReadKey("queue") === null && await isolated.storageWriteKey("queue",{}) === false && await isolated.storageRemoveKey("queue") === false && failures === 3);
   const state = {};
-  const restore = new Function("state","MAX_QUEUE","uid",extract(content,"  function applySavedQueueState(","  async function migrateDraftScopeToConversation(")+";return applySavedQueueState;")(state,10,()=>"fixture");
+  const restore = new Function("state","uid",extract(content,"  function applySavedQueueState(","  async function migrateDraftScopeToConversation(")+";return applySavedQueueState;")(state,()=>"fixture");
   restore({queue:[{text:"fixture",status:"sending"}]});
   check("interrupted submission is uncertain and paused",state.queue[0].status==="uncertain"&&state.pausedReason==="error");
   restore({queue:[{text:"fixture",status:"awaiting-response",submission:{userCountBefore:1}}]});
   check("confirmed awaiting-response stays recoverable",state.queue[0].status==="awaiting-response"&&state.queue[0].submission.userCountBefore===1);
+  const settingsGlobal = {};
+  new Function("globalThis", load("queue-settings.js"))(settingsGlobal);
+  const limits = settingsGlobal.CQS_QUEUE_SETTINGS;
+  check("queue limit defaults to 10 and rejects invalid values", limits.defaultLimit === 10 && [0,-1,501,1.5,"20",NaN,null,undefined].every(v=>!limits.isValidLimit(v)&&limits.normalizeLimit(v)===10));
+  check("queue limit accepts 1 through 500", [1,10,50,100,500].every(v=>limits.isValidLimit(v)&&limits.normalizeLimit(v)===v));
+  state.maxQueue = 5;
+  restore({queue:Array.from({length:35},(_,i)=>({id:String(i),text:"message "+i,status:"pending"}))});
+  check("lowering limit never truncates restored queue",state.queue.length===35&&state.queue[34].text==="message 34");
+  let counter=0;
+  const add = new Function("state","tr","uid","showToast","renderUi","syncRunTotal","storageSet","markManagerDirty",extract(content,"  function addMessages(","  function undoLastAdd(")+";return addMessages;")(state,(_zh,en,values={})=>en.replace("{max}",String(values.max)).replace("{room}",String(values.room)),()=>String(++counter),()=>{},()=>{},()=>{},()=>{},()=>{});
+  check("over-limit existing queue rejects new entry without deleting old",add(["extra"]).length===0&&state.queue.length===35);
+  state.maxQueue=36;
+  check("increasing limit allows new messages immediately",add(["extra"]).length===1&&state.queue.length===36);
+  check("configured limit reflected in error and enforced",add(["full"]).length===0&&state.lastError.includes("36"));
+  check("queue setting stored separately and live changes observed",content.includes("changes?.[QUEUE_SETTINGS.key]")&&content.includes("maxQueue: state.maxQueue")&&load("popup/popup.js").includes("api.storage.local.set({ [QUEUE_SETTINGS.key]: limit })"));
+  check("queue input independent of notification settings",load("popup/popup.html").indexOf('id="queueLimitForm"') > load("popup/popup.html").indexOf('id="onlyWhenHidden"')&&load("popup/popup.js").includes("elements.queueLimitForm.addEventListener"));
   const turnSource=extract(content,"  const EXTRA_TURN_SELECTORS", "  function getLatestUserTurn(");
   const element=(attrs)=>({getAttribute:n=>attrs[n]||null,hasAttribute:n=>Object.hasOwn(attrs,n),closest:()=>null});
   const doc={querySelectorAll:()=>[element({"data-message-role":"user"}),element({"data-author-role":"assistant"}),element({"data-message-role":"system"})]};

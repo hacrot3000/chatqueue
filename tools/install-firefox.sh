@@ -14,7 +14,7 @@ python3 - "$ROOT" "$DIST" <<'PY'
 import json, pathlib, shutil, sys, tempfile, zipfile
 root, dist = map(pathlib.Path, sys.argv[1:])
 manifest = json.loads((root / 'manifest.json').read_text(encoding='utf-8'))
-files = ['manifest.json', 'background.js', 'content.js', 'content.css', 'i18n.js']
+files = ['manifest.json', 'background.js', 'content.js', 'content.css', 'i18n.js', 'queue-settings.js']
 dirs = ['_locales', 'icons', 'export', 'popup']
 stage = pathlib.Path(tempfile.mkdtemp(prefix='cqs-stage-', dir=dist))
 try:

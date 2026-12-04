@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "__MSG_extensionName__",
-  "version": "0.9.12",
+  "version": "0.9.13",
   "description": "__MSG_extensionDescription__",
   "permissions": [
     "storage",
@@ -51,6 +51,7 @@
       ],
       "js": [
         "i18n.js",
+        "queue-settings.js",
         "export/markdown-converter.js",
         "export/zip-writer.js",
         "export/conversation-export.js",

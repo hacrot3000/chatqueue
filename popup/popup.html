@@ -14,7 +14,7 @@
         <h1>ChatGPT Queue Sender</h1>
         <p data-cqs-zh="回覆完成提醒 · 定時發送通知" data-cqs-en="Completion alerts · scheduled-send notifications">回覆完成提醒 · 定時發送通知</p>
       </div>
-      <span class="version">v0.9.5</span>
+      <span class="version" id="version"></span>
     </header>
 
     <section class="panel">
@@ -63,6 +63,16 @@
           </span>
         </label>
       </div>
+      <form class="setting-row queue-limit-row" id="queueLimitForm">
+        <label class="setting-copy" for="maxQueue">
+          <strong data-cqs-zh="佇列訊息上限" data-cqs-en="Maximum queue messages">佇列訊息上限</strong>
+          <small data-cqs-zh="每個聊天室的上限；降低上限不會刪除已加入的訊息。" data-cqs-en="Per conversation. Lowering the limit keeps existing messages.">每個聊天室的上限；降低上限不會刪除已加入的訊息。</small>
+        </label>
+        <div class="queue-limit-controls">
+          <input id="maxQueue" type="number" inputmode="numeric" min="1" max="500" step="1" value="10" required disabled>
+          <button type="submit" id="saveQueueLimit" data-cqs-zh="儲存" data-cqs-en="Save" disabled>儲存</button>
+        </div>
+      </form>
     </section>
 
     <button type="button" class="test-button" id="testButton" data-cqs-zh="測試提醒" data-cqs-en="Test alerts">測試提醒</button>
@@ -70,6 +80,7 @@
     <p class="privacy-note" data-cqs-zh="所有設定、佇列與定時訊息只儲存在 Firefox 本機。" data-cqs-en="All settings, queued messages, and scheduled messages are stored only in local Firefox storage.">所有設定、佇列與定時訊息只儲存在 Firefox 本機。</p>
   </main>
   <script src="../i18n.js"></script>
+  <script src="../queue-settings.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>
