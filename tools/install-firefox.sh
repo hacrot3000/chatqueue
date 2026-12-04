@@ -30,17 +30,42 @@ try:
         if not (stage / name).is_file():
             raise RuntimeError('Missing background resource: ' + name)
     package = dist / ('chatgpt-queue-sender-' + manifest['version'] + '-local.xpi')
-    temporary = package.with_suffix('.tmp')
-    with zipfile.ZipFile(temporary, 'w', zipfile.ZIP_DEFLATED) as archive:
-        for path in sorted(stage.rglob('*')):
-            if path.is_file():
-                archive.write(path, path.relative_to(stage))
-    temporary.replace(package)
+    # Upstream 4f5f9255: validate the raw ZIP names, CRC and manifest before
+    # replacing the last known good XPI. Use an exclusive temporary file.
+    with tempfile.NamedTemporaryFile(prefix='cqs-xpi-', suffix='.tmp', dir=dist, delete=False) as tmp:
+        temporary = pathlib.Path(tmp.name)
+    try:
+        expected = set()
+        with zipfile.ZipFile(temporary, 'w', zipfile.ZIP_DEFLATED) as archive:
+            for path in sorted(stage.rglob('*')):
+                if path.is_file():
+                    name = path.relative_to(stage).as_posix()
+                    if not name or name.startswith('/') or '\\' in name or any(
+                        part in ('', '.', '..') for part in name.split('/')
+                    ):
+                        raise RuntimeError('Unsafe ZIP entry name: ' + repr(name))
+                    expected.add(name)
+                    archive.write(path, arcname=name)
+        with zipfile.ZipFile(temporary, 'r') as archive:
+            names = [entry.orig_filename for entry in archive.infolist()]
+            if len(names) != len(expected) or set(names) != expected or any(
+                name.startswith('/') or '\\' in name or any(
+                    part in ('', '.', '..') for part in name.split('/')
+                ) for name in names
+            ):
+                raise RuntimeError('Invalid raw ZIP entry names')
+            if archive.testzip() is not None:
+                raise RuntimeError('Generated XPI failed its CRC check')
+            if json.loads(archive.read('manifest.json')) != manifest:
+                raise RuntimeError('Archived manifest does not match the source')
+        temporary.replace(package)
+    finally:
+        temporary.unlink(missing_ok=True)
     unpacked = dist / 'unpacked'
     if unpacked.exists():
         shutil.rmtree(unpacked)
     stage.rename(unpacked)
-    print('Built unsigned XPI:', package)
+    print('Built unsigned XPI (POSIX paths, CRC and manifest verified):', package)
 finally:
     if stage.exists():
         shutil.rmtree(stage)
