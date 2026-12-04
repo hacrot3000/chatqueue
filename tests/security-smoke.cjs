@@ -179,6 +179,28 @@ async function runChecks(read, URLCtor = URL) {
   check("rate limit or generic error does not trigger rollover",detectLimit({text:"You've reached your usage limit"})===null);
   check("quoted conversation warning in user or assistant content ignored",detectLimit({excluded:true})===null);
   check("hidden length notice ignored",detectLimit({visible:false})===null);
+  // Work report: native accepted-prompt turn is complete; no assistant body.
+  const workSource=extract(content,"  function isWorkComposer(","  function getAssistantCompletionControl(");
+  function workFixture({label="Work with ChatGPT",status="complete",newer=false,approval=false,wrongTimeline=false,hidden=false}={}) {
+    const input=el({"contenteditable":"true","data-composer-markdown":"","aria-label":label});
+    const user=el({"data-accepted-prompt-id":"fixture"},[],!hidden);
+    const turn=el({"data-talvt-turn-state":status},[user]);
+    const key=el({"data-turn-key":"fixture-turn"},[turn]);
+    const transcript=el({"data-rail-chat-transcript":"true"},newer?[key,el({"data-talvt-turn-state":"running"})]:[key]);
+    const timeline=el(wrongTimeline?{}:{"data-app-action-timeline-scroll":""},[transcript]);
+    const pending=el({"role":"dialog"});
+    const doc={querySelectorAll:()=>approval?[pending]:[]};
+    const get=new Function("document","isVisible","isCqsUi","isTerminalWorkElement","normalizeText","getLatestConversationRole","isConversationViewCurrent","getLatestUserTurn","getComposerInput",workSource+";return {getWorkTurnEvidence,getCurrentWorkCompletion};")(doc,n=>n.visible,()=>false,()=>false,v=>String(v||"").trim(),()=>"user",()=>true,()=>user,()=>input);
+    return {input,user,turn,get};
+  }
+  check("Work terminal accepted prompt can complete without assistant Markdown",Boolean(workFixture().get.getCurrentWorkCompletion()));
+  check("ordinary Chat cannot use Work completion exception",!workFixture({label:"Ask ChatGPT"}).get.getCurrentWorkCompletion());
+  for(const status of ["running","pending","loading","unknown",""])check("Work nonterminal turn blocks "+(status||"empty"),!workFixture({status}).get.getCurrentWorkCompletion());
+  check("Work historical turn cannot authorize send",!workFixture({newer:true}).get.getCurrentWorkCompletion());
+  check("Work approval dialog blocks continuation",!workFixture({approval:true}).get.getCurrentWorkCompletion());
+  check("Work requires actual timeline ancestry",!workFixture({wrongTimeline:true}).get.getCurrentWorkCompletion());
+  check("hidden Work accepted prompt cannot complete",!workFixture({hidden:true}).get.getCurrentWorkCompletion());
+  check("Work after-send completion is tied to a new accepted prompt",content.includes('getTurnIdentity(work.user, "user") !== userKeyBefore')&&content.includes('getTurnIdentity(work.user, "user") === state.responseMonitor.lastUserKey'));
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;

@@ -758,9 +758,54 @@
     return { current, complete: Boolean(complete), node: complete ? final : null };
   }
 
+  function isWorkComposer(input) {
+    return Boolean(input?.matches?.("[contenteditable='true'][data-composer-markdown]")
+      && input.getAttribute("aria-label") === "Work with ChatGPT");
+  }
+
+  // Work can have a completed native task turn with an accepted user prompt
+  // and no assistant Markdown body. Never apply this exception to Chat.
+  function getWorkTurnEvidence(user, input) {
+    if (!isWorkComposer(input) || !user?.hasAttribute?.("data-accepted-prompt-id")) return null;
+    const turn = user.closest("[data-talvt-turn-state]");
+    const transcript = turn?.closest("[data-rail-chat-transcript]");
+    if (!turn || !transcript || !transcript.closest("[data-app-action-timeline-scroll]")) return null;
+    const mounted = [...transcript.querySelectorAll("[data-talvt-turn-state]")].filter(n => isVisible(n) && !isCqsUi(n));
+    if (mounted.at(-1) !== turn || !isVisible(user) || !isVisible(turn) || isCqsUi(user)) return null;
+    const prompts = [...turn.querySelectorAll("[data-accepted-prompt-id]")].filter(n => isVisible(n) && !isCqsUi(n));
+    if (prompts.at(-1) !== user || !user.closest("[data-turn-key]")) return null;
+    const complete = turn.getAttribute("data-talvt-turn-state") === "complete";
+    return {turn, user, transcript, complete};
+  }
+
+  function getWorkInteractionBlocker(evidence) {
+    if (!evidence) return null;
+    // Do not interact with approvals, consent or user-input requests. The
+    // request-input activity root wraps the transcript even when idle, so
+    // its mere existence is not evidence of a pending request.
+    const root = evidence.transcript.closest("[data-request-input-activity-root]") || evidence.transcript;
+    const explicit = "[aria-busy='true'],[data-response-starting]:not([data-response-starting='false']),[data-is-streaming='true'],[data-status='running'],[data-status='pending'],[data-state='loading'],[data-state='pending'],[role='progressbar']:not([aria-valuenow='100'])";
+    const live = n => isVisible(n) && !isCqsUi(n) && !isTerminalWorkElement(n)
+      && !n.closest("[data-markdown-text-style],pre,code,[data-accepted-prompt-id]")
+      && (!n.closest("[data-talvt-turn-state]") || n.closest("[data-talvt-turn-state]") === evidence.turn);
+    const active = [...root.querySelectorAll(explicit)].find(live);
+    if (active) return active;
+    const approval = /^(?:approve(?: once| always| request)?|allow(?: once| always| access)?|deny|reject|confirm(?: action| request)?|submit(?: answer| response)|answer questions?|continue with (?:this|the) action|grant access|accept changes)$/i;
+    const controls = [...root.querySelectorAll("button,[role='button'],[role='dialog'],[role='alertdialog']"),...document.querySelectorAll("[role='dialog'],[role='alertdialog']")];
+    return controls.find(n => live(n) && (n.matches("[role='dialog'],[role='alertdialog']")
+      || approval.test(normalizeText(n.getAttribute("aria-label") || n.innerText || n.textContent || "")))) || null;
+  }
+
+  function getCurrentWorkCompletion() {
+    if (getLatestConversationRole() !== "user" || !isConversationViewCurrent()) return null;
+    const evidence = getWorkTurnEvidence(getLatestUserTurn(), getComposerInput());
+    return evidence?.complete && !getWorkInteractionBlocker(evidence) ? evidence : null;
+  }
+
   function getAssistantCompletionControl() {
     const turn = getLatestAssistantTurn();
-    if (!turn || !isConversationViewCurrent()) return null;
+    if (!isConversationViewCurrent()) return null;
+    if (!turn) return getCurrentWorkCompletion()?.turn || null;
     const modern = getModernTurnEvidence(turn);
     if (modern) return modern.node;
     const selectors = [
@@ -1044,6 +1089,9 @@
     if (getActiveWorkIndicator()) return "active-work";
     const modern = getModernTurnEvidence(getLatestAssistantTurn());
     if (modern && !modern.complete) return "completion-control-missing";
+    const work = getWorkTurnEvidence(getLatestUserTurn(), input);
+    if (work && getWorkInteractionBlocker(work)) return "work-input-or-activity";
+    if (work && !work.complete) return "work-turn-incomplete";
     if (getActiveDictationControl() || getTranscriptionIndicator()) return "dictation-active";
     if (!hasStrongIdleComposerControl()) return "idle-control-missing";
     return "";
@@ -1077,7 +1125,10 @@
 
   function getLastAssistantSignature() {
     const turn = getLatestAssistantTurn();
-    if (!turn) return "";
+    if (!turn) {
+      const work = getCurrentWorkCompletion();
+      return work ? "work-complete:" + getTurnIdentity(work.user, "user") : "";
+    }
     return getTurnIdentity(turn, "assistant") + ":" + contentFingerprint(turn.innerText || turn.textContent || "");
   }
 
@@ -2928,7 +2979,7 @@
   }
 
   function safeFailureCode(value) {
-    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked)$/.test(String(value || "")) ? String(value) : "";
+    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete)$/.test(String(value || "")) ? String(value) : "";
   }
 
   function classifyQueueError(error, reason, storageFault = false) {
@@ -2952,7 +3003,7 @@
     if (!isConversationViewCurrent()) return "conversation-view-not-current";
     const latestRole = getLatestConversationRole();
     if (latestRole === "assistant") return getAssistantCompletionControl() ? "" : "completion-control-missing";
-    if (latestRole === "user") return "assistant-response-missing";
+    if (latestRole === "user") return getCurrentWorkCompletion() ? "" : "assistant-response-missing";
     // In a known conversation, missing turn markup is not evidence of completion.
     if (getConversationId()) return "conversation-turns-not-detected";
     return state.responseMonitor.active || state.responseMonitor.pendingUser ? "response-monitor-active" : "";
@@ -2971,9 +3022,10 @@
     turns: "[data-message-author-role],[data-turn],[data-markdown-text-style],[data-message-role],[data-author-role],article,[data-testid^='conversation-turn-'],[data-talvt-turn-state],[data-final-response],[data-accepted-prompt-id]",
     work: "[aria-busy='true'],[data-response-starting],[data-is-streaming='true'],[data-status='running'],[data-state='loading'],[role='progressbar'],.result-streaming",
     stop: "button[aria-label*='Stop'],button[data-testid*='stop']",
-    status: "[role='status'],[aria-live='polite'],[aria-live='assertive']"
+    status: "[role='status'],[aria-live='polite'],[aria-live='assertive']",
+    workControls: "[data-request-input-activity-root] [role='dialog'],[data-request-input-activity-root] [role='alertdialog'],[data-request-input-activity-root] [aria-busy='true'],[data-request-input-activity-root] [data-status='running']"
   });
-  const diagnosticSafeValues = /^(?:true|false|open|closed|idle|loading|pending|running|completed|complete|done|failed|cancelled|canceled|user|assistant|system|tool|user-message|assistant-message|exclude|include|group|status|alert|button|textbox|progressbar|article|main|polite|assertive|off|on|default|single-line|multi-line|Copy|Copy message|Copy response|Copy code|Good response|Bad response|Thumbs up|Thumbs down|Start Voice|Dictate|Stop generating|Stop response|Send prompt|Send message|Ask ChatGPT|composer-submit-button|composer-send-button|send-button|stop-button|composer-stop-button|copy-turn-action-button|copy-response-button|good-response-turn-action-button|bad-response-turn-action-button)$/i;
+  const diagnosticSafeValues = /^(?:true|false|open|closed|idle|loading|pending|running|completed|complete|done|failed|cancelled|canceled|user|assistant|system|tool|user-message|assistant-message|exclude|include|group|status|alert|button|textbox|progressbar|article|main|polite|assertive|off|on|default|single-line|multi-line|Copy|Copy message|Copy response|Copy code|Good response|Bad response|Thumbs up|Thumbs down|Start Voice|Dictate|Stop generating|Stop response|Send prompt|Send message|Ask ChatGPT|Work with ChatGPT|multiline|composer-submit-button|composer-send-button|send-button|stop-button|composer-stop-button|copy-turn-action-button|copy-response-button|good-response-turn-action-button|bad-response-turn-action-button)$/i;
   function diagnosticNode(node) {
     if (!node) return null;
     const attrs = {};
@@ -3013,6 +3065,7 @@
         page: { conversation: Boolean(getConversationId()), visibility: document.visibilityState,
           readyState: document.readyState, focused: document.hasFocus() },
         signals: { composer: diagnosticAncestry(input), composerRoot: diagnosticAncestry(root),
+          workMode: isWorkComposer(input), workTerminal: Boolean(getCurrentWorkCompletion()),
           draftPresent: Boolean(normalizeText(getComposerText())), send: diagnosticAncestry(getSendButton(true)),
           voice: diagnosticAncestry(getIdleVoiceButton()), stop: diagnosticAncestry(getNativeStopButton()),
           streaming: diagnosticAncestry(getStreamingIndicator()), activeWork: diagnosticAncestry(getActiveWorkIndicator()),
@@ -3215,7 +3268,13 @@
       const newUserObserved = hasUserIdentity
         ? Boolean(state.responseMonitor.lastUserKey && state.responseMonitor.lastUserKey !== userKeyBefore)
         : counts.user > (submission?.userCountBefore || 0);
-      if (newUserObserved && (assistantAdded || differsFromBefore || signatureChanged)) assistantProgressSeen = true;
+      // Work completion must belong to a newly accepted prompt, not a
+      // previously completed task that happened to remain in the viewport.
+      const work = getCurrentWorkCompletion();
+      const newWorkCompleted = Boolean(work && hasUserIdentity
+        && getTurnIdentity(work.user, "user") !== userKeyBefore
+        && getTurnIdentity(work.user, "user") === state.responseMonitor.lastUserKey);
+      if (newUserObserved && (assistantAdded || differsFromBefore || signatureChanged || newWorkCompleted)) assistantProgressSeen = true;
       if (signature !== lastSignature) {
         lastSignature = signature;
         stableIdleTicks = 0;
