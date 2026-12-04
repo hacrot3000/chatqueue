@@ -2681,7 +2681,7 @@
     for (const root of roots) {
       for (const node of root.querySelectorAll("div,span,p")) {
         if (node.children.length || node.textContent.trim() !== LENGTH_NOTICE) continue;
-        if (!isVisible(node) || isCqsUi(node) || node.closest("pre,code,textarea,[contenteditable='true'],[data-accepted-prompt-id],[data-markdown-text-style],[data-chatgpt-assistant-response],[data-message-author-role]")) continue;
+        if (!isVisible(node) || isCqsUi(node) || node.closest("pre,code,textarea,nav,aside,[contenteditable='true'],[data-accepted-prompt-id],[data-markdown-text-style],[data-chatgpt-assistant-response],[data-message-author-role],[data-message-role],[data-author-role]")) continue;
         let button = null;
         for (let row = node.parentElement, depth = 0; row && depth < 5 && row !== root; row = row.parentElement, depth++) {
           const matches = [...row.querySelectorAll("button")].filter(b => b.textContent.trim() === "Start new chat" && isVisible(b) && !isCqsUi(b) && !b.disabled && b.getAttribute("aria-disabled") !== "true");
@@ -3317,6 +3317,7 @@
   }
 
   async function sendOne(item) {
+    throwIfConversationLimit();
     if (item.status === "awaiting-response" && item.submission) {
       item.status = "awaiting-response";
       storageSet(state);
@@ -3496,7 +3497,7 @@
           state.queue[0].status = "uncertain";
           state.queue[0].submission = null;
         }
-        rolloverPrepared = await prepareConversationRollover(runScope);
+        rolloverPrepared = await prepareConversationRollover(state.activeRunScope || runScope);
         if (!rolloverPrepared) showToast("Conversation length limit reached. Queue preserved; set a continuation message and retry or open the correct project manually.", {duration: 8000});
       } else if (error instanceof QueueAbortError) {
         stopped = true;

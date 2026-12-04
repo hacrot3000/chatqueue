@@ -164,6 +164,21 @@ async function runChecks(read, URLCtor = URL) {
   check("handoff prompt not mirrored into DOM attributes",!content.includes("dataset.cqsSaved")&&content.includes("rolloverInputState = new WeakMap()"));
   check("retry at length limit does not reset uncertain items",content.indexOf("await retryConversationRollover();")<content.indexOf('const uncertain = state.queue.filter'));
   check("rollover settings persist under existing lease",content.includes("const lease=await acquireQueueLease(scope);")&&content.includes("await storageSet(state,scope)"));
+  check("rollover uses migrated conversation scope after draft creation",content.includes("prepareConversationRollover(state.activeRunScope || runScope)"));
+  const limitSource=extract(content,"  const LENGTH_NOTICE", "  function projectFromConversationPath(");
+  const noticeText="You've reached the maximum length for this conversation, but you can keep talking by starting a new chat.";
+  function detectLimit({text=noticeText,visible=true,excluded=false,button=true}={}) {
+    const btn={textContent:"Start new chat",disabled:false,getAttribute:()=>null};
+    const root={querySelectorAll:()=>[leaf]};
+    const row={parentElement:root,querySelectorAll:()=>button?[btn]:[]};
+    const leaf={textContent:text,children:[],parentElement:row,closest:()=>excluded?{}:null};
+    return new Function("document","isVisible","isCqsUi",limitSource+";return findConversationLimitNotice;")({querySelectorAll:()=>[root]},n=>n===leaf?visible:true,()=>false)();
+  }
+  check("exact length notice plus native button recognized",Boolean(detectLimit()?.button));
+  check("exact text-only length notice recognized",detectLimit({button:false})?.button===null);
+  check("rate limit or generic error does not trigger rollover",detectLimit({text:"You've reached your usage limit"})===null);
+  check("quoted conversation warning in user or assistant content ignored",detectLimit({excluded:true})===null);
+  check("hidden length notice ignored",detectLimit({visible:false})===null);
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;
