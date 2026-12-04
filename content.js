@@ -5,6 +5,8 @@
   const tr = globalThis.CQS_I18N?.t || ((zhTW, _en, values = {}) => String(zhTW ?? "").replace(/\{([A-Za-z0-9_]+)\}/g, (match, key) => values?.[key] ?? match));
 
   const QUEUE_SETTINGS = globalThis.CQS_QUEUE_SETTINGS;
+  const ownedUi = new WeakSet();
+  const getOwnedUi = id => QUEUE_SETTINGS.getOwnedElement(document, id, ownedUi);
   const SCHEDULE_LONG_PRESS_MS = 700;
   const SCHEDULE_MIN_LEAD_MS = 5000;
   const LEGACY_STORE_KEY = "cqs_queue_sender_state_v4";
@@ -28,6 +30,7 @@
     running: false,
     abort: false,
     lastError: "",
+    lastFailureCode: "",
     managerOpen: false,
     managerDirty: true,
     toastTimer: null,
@@ -124,6 +127,7 @@
     state.storageFault = true;
     state.autoRunArmed = false;
     state.pausedReason = "error";
+    state.lastFailureCode = "storage-unavailable";
     state.lastError = tr("擴充功能儲存失敗，已暫停佇列。請先複製未儲存訊息，再重新載入。", "Extension storage failed. Queue paused. Copy any unsaved messages before reloading.");
     console.error("[CQS] extension storage unavailable");
     showToast(state.lastError, { duration: 10000 });
@@ -337,6 +341,7 @@
       conversationId: normalizedScopeKey.startsWith("conversation:") ? normalizedScopeKey.slice("conversation:".length) : "",
       savedPath: String(location.pathname || ""),
       pausedReason: value.pausedReason === "stopped" || value.pausedReason === "error" ? value.pausedReason : "",
+      failureCode: safeFailureCode(value.lastFailureCode),
       queue: value.queue.map(({ id, text, status, submission, kind, promptId }) => ({
         id,
         text,
@@ -370,6 +375,7 @@
 
   function applySavedQueueState(saved = {}) {
     state.pausedReason = saved.pausedReason === "stopped" || saved.pausedReason === "error" ? saved.pausedReason : "";
+    state.lastFailureCode = safeFailureCode(saved.failureCode);
     state.queue = Array.isArray(saved.queue)
       ? saved.queue
           // The cap applies to new entries, never to existing saved messages.
@@ -1512,11 +1518,12 @@
   }
 
   function ensureSchedulePanel() {
-    let panel = document.getElementById("cqs-schedule-panel");
+    let panel = getOwnedUi("cqs-schedule-panel");
     if (panel) return panel;
 
     panel = document.createElement("section");
     panel.id = "cqs-schedule-panel";
+    ownedUi.add(panel);
     panel.hidden = true;
     panel.setAttribute("role", "dialog");
     panel.setAttribute("aria-modal", "false");
@@ -1715,10 +1722,11 @@
   function ensureQueueButton() {
     const anchor = getQueueAnchorButton();
     const send = getSendButton(false);
-    let btn = document.getElementById("cqs-floating-button");
+    let btn = getOwnedUi("cqs-floating-button");
     if (!btn) {
       btn = document.createElement("button");
       btn.id = "cqs-floating-button";
+    ownedUi.add(btn);
       btn.type = "button";
       btn.dataset.cqsQueueButton = "1";
       btn.title = tr("短按加入佇列；長按開啟單次定時發送。多則佇列訊息可用單獨一行 --- 分隔。", "Click to add to queue; long-press for a one-time scheduled send. Separate queued messages with --- on its own line.");
@@ -1792,11 +1800,12 @@
   }
 
   function ensurePreviewBar() {
-    let bar = document.getElementById("cqs-preview-bar");
+    let bar = getOwnedUi("cqs-preview-bar");
     if (bar) return bar;
 
     bar = document.createElement("section");
     bar.id = "cqs-preview-bar";
+    ownedUi.add(bar);
     bar.innerHTML = `
       <div class="cqs-preview-main" data-cqs-action="open-manager" title="${tr("點擊管理完整佇列", "Click to manage the full queue")}">
         <span class="cqs-count" data-cqs-count>${tr("佇列 0", "Queue 0")}</span>
@@ -1831,11 +1840,12 @@
   }
 
   function ensureManager() {
-    let manager = document.getElementById("cqs-manager");
+    let manager = getOwnedUi("cqs-manager");
     if (manager) return manager;
 
     manager = document.createElement("div");
     manager.id = "cqs-manager";
+    ownedUi.add(manager);
     manager.innerHTML = `
       <div class="cqs-manager-card" role="dialog" aria-modal="false" aria-label="${tr("佇列內容管理", "Queue manager")}">
         <div class="cqs-manager-head">
@@ -2045,7 +2055,7 @@
       } else if (state.queue.some(item => item.status === "uncertain")) {
         setTextIfChanged(preview, "Submission uncertain — verify the conversation before retrying");
       } else if (state.pausedReason === "error") {
-        setTextIfChanged(preview, tr("發送暫停，請重試：{preview}", "Sending paused. Retry: {preview}", { preview: shorten(state.queue[0]?.text || "") }));
+        setTextIfChanged(preview, tr("發送暫停，請重試：{preview}", "Sending paused. Retry: {preview}", { preview: shorten(state.queue[0]?.text || "") }) + (state.lastFailureCode ? " [" + state.lastFailureCode + "]" : ""));
       } else if (state.pausedReason === "stopped") {
         setTextIfChanged(preview, tr("已停止後續發送：{preview}", "Future sending stopped: {preview}", { preview: shorten(state.queue[0]?.text || "") }));
       } else {
@@ -2239,8 +2249,8 @@
       }
       state.pausedReason = "";
       state.lastError = "";
-      storageSet(state);
-      requestAutoRun();
+      state.lastFailureCode = "";
+      if (await storageSet(state)) requestAutoRun();
       return;
     }
 
@@ -2273,17 +2283,25 @@
   }
 
   function requestAutoRun() {
-    if (state.storageFault || state.queue.some(item => item.status === "uncertain") || !state.queue.length || state.running || state.scheduledSendActive || state.scopeSwitching) return;
-    state.pausedReason = "";
+    if (state.storageFault || state.pausedReason || state.autoRunArmed || state.runPromise || state.queue.some(item => item.status === "uncertain") || !state.queue.length || state.running || state.scheduledSendActive || state.scopeSwitching) return;
     state.autoRunArmed = true;
     renderUi();
     setTimeout(() => {
-      if (state.autoRunArmed && !state.running && state.queue.length && !state.scopeSwitching) {
+      if (state.autoRunArmed && !state.pausedReason && !state.running && !state.runPromise && state.queue.length && !state.scopeSwitching) {
+        state.autoRunArmed = false;
         const promise = startQueue();
         state.runPromise = promise;
-        Promise.resolve(promise).finally(() => {
+        Promise.resolve(promise).catch(error => {
+          state.pausedReason = "error";
+          state.lastFailureCode = classifyQueueError(error, state.queueWaitReason, state.storageFault);
+          captureQueueDiagnostic("queue-start-error", state.lastFailureCode);
+          console.error("[CQS] queue start failed: " + state.lastFailureCode);
+          renderUi();
+        }).finally(() => {
           if (state.runPromise === promise) state.runPromise = null;
         });
+      } else {
+        state.autoRunArmed = false;
       }
     }, 120);
   }
@@ -2366,7 +2384,7 @@
       status: "pending",
     }));
     state.queue.push(...accepted);
-    if (!state.running) state.pausedReason = "";
+    // Adding more work must not silently retry an existing paused submission.
     if (state.running && accepted.length > 0) syncRunTotal();
     state.lastUndo = {
       ids: accepted.map((item) => item.id),
@@ -2417,10 +2435,11 @@
   }
 
   function showToast(message, options = {}) {
-    let toast = document.getElementById("cqs-toast");
+    let toast = getOwnedUi("cqs-toast");
     if (!toast) {
       toast = document.createElement("div");
       toast.id = "cqs-toast";
+    ownedUi.add(toast);
       toast.addEventListener("click", onCqsClick);
       document.documentElement.appendChild(toast);
     }
@@ -2475,6 +2494,24 @@
       await wait(stepMs);
     }
     throw new Error(errorMessage);
+  }
+
+  function safeFailureCode(value) {
+    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed)$/.test(String(value || "")) ? String(value) : "";
+  }
+
+  function classifyQueueError(error, reason, storageFault = false) {
+    let message = "";
+    try { message = typeof error === "string" ? error : String(error?.message || ""); } catch (_) { return "extension-context-invalid"; }
+    if (/dead object|deadobject|context invalid|extension context|disconnected port|invalidated/i.test(message)) return "extension-context-invalid";
+    if (storageFault) return "storage-unavailable";
+    if (/completion could not be confirmed/i.test(message)) return safeFailureCode(reason) || "completion-timeout";
+    if (/unqueued text|unsent text|already.*composer/i.test(message)) return "composer-draft";
+    if (/composer could not be found/i.test(message)) return "composer-timeout";
+    if (/send button did not become available/i.test(message)) return "send-control-timeout";
+    if (/message was not sent|submission was confirmed/i.test(message)) return "submission-uncertain";
+    if (/state changed|composer changed/i.test(message)) return "state-changed";
+    return safeFailureCode(reason) || "queue-error";
   }
 
   function getConversationWaitReason() {
@@ -2538,7 +2575,7 @@
         trigger, reason: reason || "unknown", phase: phase || "unknown",
         waitMs: state.queueWaitSince ? Date.now() - state.queueWaitSince : 0,
         queue: { count: state.queue.length, running: state.running, pausedReason: state.pausedReason,
-          status: state.queue[0]?.status || "", scheduled: state.scheduledSendActive,
+          status: state.queue[0]?.status || "", failureCode: safeFailureCode(state.lastFailureCode), scheduled: state.scheduledSendActive,
           scopeMatches: state.scopeKey === getScopeKeyForLocation(), hasLease: Boolean(state.leaseToken) },
         page: { conversation: Boolean(getConversationId()), visibility: document.visibilityState,
           readyState: document.readyState, focused: document.hasFocus() },
@@ -2559,11 +2596,15 @@
         const storage = (firefoxApi || chromeApi)?.storage?.local;
         if (storage) Promise.resolve(storage.set({ [QUEUE_DIAGNOSTIC_KEY]: report })).catch(() => {});
       } catch (_) {}
-      console.info("[CQS] diagnostic captured", { trigger, reason: report.reason, phase: report.phase });
+      console.info("[CQS] diagnostic captured: " + trigger + " / " + report.reason + " / " + report.phase);
       return report;
     } catch (_) {
-      console.warn("[CQS] diagnostic capture failed");
-      return null;
+      // A DOM probe or invalidated context must not erase the reason for failure.
+      const report = { schema: "cqs.queue.diagnostics.v1", capturedAt: new Date().toISOString(), trigger, reason: safeFailureCode(reason) || "queue-error", phase: phase || "unknown", partial: true };
+      state.lastQueueDiagnostic = report;
+      try { Promise.resolve((firefoxApi || chromeApi).storage.local.set({ [QUEUE_DIAGNOSTIC_KEY]: report })).catch(() => {}); } catch (_) {}
+      console.warn("[CQS] diagnostic partial: " + report.reason);
+      return report;
     }
   }
   async function exportQueueDiagnostic() {
@@ -2600,7 +2641,7 @@
     if (state.lastQueueWaitKey === key && now - (state.lastQueueWaitAt || 0) < 30000) return;
     state.lastQueueWaitKey = key;
     state.lastQueueWaitAt = now;
-    console.info("[CQS] queue readiness", { phase, reason: reason || "ready" });
+    console.info("[CQS] queue readiness: " + phase + " / " + (reason || "ready"));
   }
 
   async function waitUntilReadyBeforeSend(timeoutMs = 30 * 60 * 1000) {
@@ -2892,7 +2933,7 @@
   }
 
   async function startQueue() {
-    if (state.storageFault || state.running || state.scheduledSendActive || state.queue.length === 0 || state.scopeSwitching) return;
+    if (state.storageFault || state.pausedReason || state.running || state.scheduledSendActive || state.queue.length === 0 || state.scopeSwitching) return;
 
     const runScope = state.scopeKey;
     if (!runScope || getScopeKeyForLocation() !== runScope) {
@@ -2921,7 +2962,7 @@
     const latestSaved = await storageGet(runScope);
     if (!latestSaved) { await releaseQueueLease(runScope); return; }
     if (latestSaved && Array.isArray(latestSaved.queue)) applySavedQueueState(latestSaved);
-    if (state.queue.some(item => item.status === "uncertain")) { await releaseQueueLease(runScope); renderUi(); return; }
+    if (state.pausedReason || state.queue.some(item => item.status === "uncertain")) { await releaseQueueLease(runScope); renderUi(); return; }
     if (!state.queue.length) {
       await releaseQueueLease(runScope);
       markManagerDirty();
@@ -3014,7 +3055,8 @@
         showToast(state.lastError);
       } else {
         failed = true;
-        captureQueueDiagnostic("queue-error");
+        state.lastFailureCode = classifyQueueError(error, state.queueWaitReason, state.storageFault);
+        captureQueueDiagnostic("queue-error", state.lastFailureCode);
         if (state.queue[0]) {
           if (!["awaiting-response", "uncertain"].includes(state.queue[0].status)) {
             if (state.queue[0].status === "sending") clearComposerIfMatches(state.queue[0].text);
@@ -3023,14 +3065,13 @@
           }
         }
         state.pausedReason = state.queue.length ? "error" : "";
-        state.lastError = error?.message || tr("佇列發送失敗。", "Queue sending failed.");
+        state.lastError = tr("佇列發送失敗。", "Queue sending failed.") + " [" + state.lastFailureCode + "]";
         showToast(state.lastError, state.queue.length ? { duration: 7200, label: tr("重試", "Retry"), action: "continue" } : { duration: 5200 });
-        console.error("[CQS] queue failed", error);
+        console.error("[CQS] queue failed: " + state.lastFailureCode);
       }
     } finally {
       const finalRunScope = state.activeRunScope || runScope;
       const shouldRestartForRace = !failed && !stopped && !state.abort && !state.storageFault && state.queue.length > 0;
-      state.running = false;
       state.queueWaitReason = "";
       state.queueWaitPhase = "";
       state.autoRunArmed = false;
@@ -3039,6 +3080,7 @@
       state.runDone = 0;
       await storageSet(state, finalRunScope);
       await releaseQueueLease(finalRunScope);
+      state.running = false;
       if (state.activeRunScope === finalRunScope) state.activeRunScope = "";
       markManagerDirty();
       renderUi();

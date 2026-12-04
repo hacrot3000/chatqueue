@@ -182,6 +182,23 @@
     setStatus(settings.onlyWhenHidden ? tr("只會在離開 ChatGPT 分頁時提醒。", "Alerts will appear only when the ChatGPT tab is inactive.") : tr("即使正在觀看分頁也會提醒。", "Alerts will also appear while you are viewing the tab."), "ok");
   });
 
+  document.getElementById("diagnosticsButton").addEventListener("click", async () => {
+    try {
+      const key = "cqs_queue_diagnostics_v1";
+      const result = await api.storage.local.get(key);
+      if (!result?.[key]) { setStatus(tr("沒有診斷報告。", "No saved diagnostic report. Reload ChatGPT and reproduce the issue."), "error"); return; }
+      const url = URL.createObjectURL(new Blob([JSON.stringify(result[key], null, 2)], {type:"application/json"}));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "cqs-diagnostic-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      setStatus(tr("診斷報告已匯出。", "Diagnostic report exported."), "ok");
+    } catch (_) { setStatus(tr("無法匯出診斷。", "Could not export diagnostics."), "error"); }
+  });
+
   elements.testButton.addEventListener("click", async () => {
     elements.testButton.disabled = true;
     let soundOk = false;

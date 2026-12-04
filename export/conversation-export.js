@@ -1,5 +1,7 @@
 (() => {
   if (window.__CQS_CONVERSATION_EXPORT__) return;
+  const ownedUi = new WeakSet();
+  const getOwnedUi = id => globalThis.CQS_QUEUE_SETTINGS.getOwnedElement(document, id, ownedUi);
 
   const tr = globalThis.CQS_I18N?.t || ((zhTW, _en, values = {}) => String(zhTW ?? "").replace(/\{([A-Za-z0-9_]+)\}/g, (match, key) => values?.[key] ?? match));
   const locale = globalThis.CQS_I18N?.locale || "zh-TW";
@@ -76,10 +78,11 @@
   }
 
   function ensureControl() {
-    let control = document.getElementById("cqs-export-control");
+    let control = getOwnedUi("cqs-export-control");
     if (control) return control;
 
     control = createElement("div", { id: "cqs-export-control" });
+    ownedUi.add(control);
     const button = createElement("button", {
       className: "cqs-export-trigger",
       type: "button",
@@ -325,9 +328,10 @@
   }
 
   function ensureModal() {
-    let modal = document.getElementById("cqs-export-modal");
+    let modal = getOwnedUi("cqs-export-modal");
     if (modal) return modal;
     modal = createElement("div", { id: "cqs-export-modal" });
+    ownedUi.add(modal);
     modal.hidden = true;
     modal.addEventListener("click", (event) => {
       if (event.target === modal || event.target.closest("[data-cqs-export-close]")) closeModal();
@@ -390,9 +394,10 @@
   }
 
   function showExportToast(message) {
-    let toast = document.getElementById("cqs-export-toast");
+    let toast = getOwnedUi("cqs-export-toast");
     if (!toast) {
       toast = createElement("div", { id: "cqs-export-toast", attrs: { role: "status", "aria-live": "polite" } });
+    ownedUi.add(toast);
       document.documentElement.appendChild(toast);
     }
     syncControlTheme();
