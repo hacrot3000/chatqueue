@@ -1047,6 +1047,8 @@
       if (structuredApi?.collectAttachments) {
         try {
           structuredContext = await structuredApi.collectAttachments({
+            snapshot:result.snapshot,
+            isCancelled:()=>state.cancelRequested || location.pathname!==result.path,
             onProgress(message, detail = {}) {
               progress.setStatus(message);
               progress.setCount(tr("已找到 {count} 則訊息", "{count} messages found", { count: result.turns.length }));
@@ -1057,11 +1059,13 @@
           structuredContext = { ok: false, attachments: [], warning: error?.message || tr("結構化附件掃描失敗", "Structured attachment scan failed") };
         }
       }
+      if (state.cancelRequested) throw new Error(archiveCancelled());
+      if (location.pathname!==result.path) throw new Error("Conversation changed during export. Please retry.");
       state.structuredContext = structuredContext;
       state.attachmentScanWarning = structuredContext.warning || "";
-      const structuredCount = Number(structuredContext.messageCount || 0);
-      const structuredVerified = structuredContext.ok && structuredCount > 0 && result.turns.length >= structuredCount;
-      const complete = Boolean(result.complete || structuredVerified);
+      // Counts alone cannot prove that a virtualized DOM scan covered the
+      // active branch; use the shared transcript completeness assessment.
+      const complete = Boolean(result.complete);
       if (!complete) {
         progress.setProgress(88);
         progress.setStatus(tr("無法完全確認最早訊息是否已載入。", "Could not fully confirm that the earliest messages were loaded."));
@@ -1069,7 +1073,7 @@
         if (!proceed) throw new Error(archiveCancelled());
       }
       state.complete = complete;
-      state.markdown = api().buildMarkdown(result.turns, complete);
+      state.markdown = api().buildMarkdown(result.turns, complete,result.source);
       progress.setProgress(90);
       progress.setStatus(tr("正在整理附件版本與預設選取項目……", "Organizing attachment versions and default selections…"));
       state.plannedItems = flattenCandidates(result.turns, structuredContext.attachments || []);

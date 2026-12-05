@@ -322,3 +322,6 @@ These technical notes record individual development stages; some branch instruct
 ## Credits
 
 Based on [hacrot3000/chatgpt-queue-sender](https://github.com/hacrot3000/chatgpt-queue-sender), with the original runtime baseline and subsequent local improvements documented in [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md). Upstream authorship and applicable rights remain with the respective rights holders; this README does not grant a new software license.
+
+### Conversation export compatibility (0.9.30)
+Both Markdown and ZIP now prefer the authenticated same-origin ChatGPT conversation endpoint and traverse only the active message branch. Hidden analysis, tool messages and alternate branches are excluded from the transcript. ZIP reuses the same snapshot for attachment discovery. If the internal endpoint is unavailable, incomplete, or contains unsupported visible content, export uses the updated DOM scanner and asks before saving an unverified partial transcript. File download availability still depends on ChatGPT authorization and file lifetime. No new permissions, external services or page-world credential bridges. Live Firefox verification remains necessary.

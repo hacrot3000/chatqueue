@@ -196,30 +196,60 @@
     return output;
   }
 
+  // A missing parent or current leaf can mean a paginated/truncated response.
+  // Never flatten alternate branches or call an incomplete tree complete.
+  function readActiveBranch(conversationData) {
+    const mapping=conversationData?.mapping;
+    let id=conversationData?.current_node;
+    if (!mapping || typeof mapping!=="object" || !id) return {entries:[],complete:false};
+    const entries=[],seen=new Set();
+    while (id) {
+      if (seen.has(id) || !Object.prototype.hasOwnProperty.call(mapping,id) || !mapping[id] || typeof mapping[id]!=="object") return {entries:[],complete:false};
+      seen.add(id);
+      const node=mapping[id];
+      if (node.message) entries.push({id,node,message:node.message});
+      if (!Object.prototype.hasOwnProperty.call(node,"parent")) return {entries:[],complete:false};
+      id=node.parent;
+    }
+    return {entries:entries.reverse(),complete:true};
+  }
+
   function activeMessageEntries(conversationData) {
-    const mapping = conversationData?.mapping || {};
-    let nodeId = conversationData?.current_node || "";
-    const ids = [];
-    const seen = new Set();
-    while (nodeId && mapping[nodeId] && !seen.has(nodeId)) {
-      seen.add(nodeId);
-      ids.push(nodeId);
-      nodeId = mapping[nodeId]?.parent || "";
-    }
-    ids.reverse();
-    if (!ids.length) {
-      return Object.entries(mapping)
-        .map(([id, node]) => ({ id, node, message: node?.message }))
-        .filter((entry) => entry.message)
-        .sort((a, b) => Number(a.message?.create_time || 0) - Number(b.message?.create_time || 0));
-    }
-    return ids
-      .map((id) => ({ id, node: mapping[id], message: mapping[id]?.message }))
-      .filter((entry) => entry.message);
+    return readActiveBranch(conversationData).entries;
   }
 
   function activeMessages(conversationData) {
     return activeMessageEntries(conversationData).map((entry) => entry.message);
+  }
+
+  // Only user prompts and user-facing final replies belong in the transcript.
+  // Do not serialize arbitrary objects, analysis, tool calls or hidden messages.
+  function visibleTranscript(conversationData,conversationId) {
+    const branch=readActiveBranch(conversationData);
+    const turns=[];
+    let complete=branch.complete;
+    for (const {id,message} of branch.entries) {
+      const role=message.author?.role;
+      if (role!=="user" && role!=="assistant") continue;
+      if (message.metadata?.is_visually_hidden_from_conversation || message.metadata?.is_hidden || message.metadata?.is_user_system_message) continue;
+      if (role==="assistant" && ((message.channel && message.channel!=="final") || (message.recipient && message.recipient!=="all"))) continue;
+      const content=message.content || {};
+      if (["thoughts","reasoning_recap","code","execution_output"].includes(content.content_type) && role==="assistant") continue;
+      const attachments=scanMessageForFileRefs(message,conversationId).map(ref=>({...ref,name:ref.name || ref.fileId || "Attachment"}));
+      const parts=Array.isArray(content.parts)?content.parts:typeof content.text==="string"?[content.text]:[];
+      let unsupported=false;
+      const text=[];
+      for (const part of parts) {
+        if (typeof part==="string") text.push(part);
+        else if (part && typeof part==="object" && ["text","input_text","output_text"].includes(part.content_type || part.type) && typeof part.text==="string") text.push(part.text);
+        else if (part && typeof part==="object" && (part.asset_pointer || part.file_id || part.fileId) && attachments.length) { /* attachment represented separately */ }
+        else unsupported=true;
+      }
+      if (unsupported || (!parts.length && !attachments.length) || (content.content_type && !["text","multimodal_text"].includes(content.content_type))) complete=false;
+      const markdown=text.join("\n\n");
+      if (markdown.trim() || attachments.length) turns.push({key:role+"|"+(message.id || id),messageId:String(message.id || id),role,markdown,attachments,orderHint:turns.length,firstSeen:turns.length});
+    }
+    return {turns,complete:complete && turns.length>0};
   }
 
   function scanMessageForFileRefs(message, conversationId, appearanceStart = 0) {
@@ -428,10 +458,30 @@
   }
 
   async function fetchConversationData(conversationId, accessToken = "", accountId = "") {
-    const headers = {};
-    if (accessToken) headers.authorization = `Bearer ${accessToken}`;
-    if (accountId) headers["chatgpt-account-id"] = accountId;
+    if (!/^[A-Za-z0-9_-]{8,}$/.test(conversationId)) throw new Error("Invalid conversation ID");
+    const headers=authHeaders({accessToken,accountId});
     return fetchJsonWithPageFallback(`${location.origin}/backend-api/conversation/${encodeURIComponent(conversationId)}`, { headers });
+  }
+
+  async function readConversation() {
+    const context=await getDownloadContext();
+    const {conversationId,accessToken,accountId}=context;
+    if (!conversationId || getConversationId()!==conversationId) return {...context,ok:false,warning:"Conversation ID unavailable or changed"};
+    let conversationData;
+    try {
+      conversationData=await fetchConversationData(conversationId,accessToken,accountId);
+    } catch (error) {
+      // Same-origin session-cookie fallback only; never copy tokens into page JS.
+      if (accessToken && [401,403].includes(error?.status)) {
+        try {conversationData=await fetchConversationData(conversationId,"",accountId);} catch (_) {}
+      }
+      if (!conversationData) return {...context,ok:false,warning:"Conversation API unavailable"+(error?.status?" (HTTP "+error.status+")":"")};
+    }
+    if (getConversationId()!==conversationId) return {...context,ok:false,warning:"Conversation changed during export"};
+    const returnedId=conversationData?.conversation_id || conversationData?.id;
+    if (returnedId && returnedId!==conversationId) return {...context,ok:false,warning:"Conversation response ID mismatch"};
+    if (!readActiveBranch(conversationData).complete) return {...context,ok:false,warning:"Conversation API did not return a complete active branch"};
+    return {...context,ok:true,conversationData};
   }
 
   function authHeaders(context) {
@@ -595,38 +645,10 @@
     if (!conversationId) return { ok: false, conversationId: "", attachments: [], warning: tr("無法從網址取得聊天室 ID。", "The conversation ID could not be read from the URL.") };
 
     options.onProgress?.(tr("正在讀取聊天室結構化資料……", "Reading structured conversation data…"), { phase: "conversation-data", progress: 62 });
-    const session = await getSession();
-    const accessToken = String(session?.accessToken || session?.access_token || "");
-    const accountId = accountIdFromSession(session);
-
-    let conversationData;
-    try {
-      conversationData = await fetchConversationData(conversationId, accessToken, accountId);
-    } catch (firstError) {
-      if (accessToken) {
-        try {
-          conversationData = await fetchConversationData(conversationId, "", accountId);
-        } catch (_) {
-          return {
-            ok: false,
-            conversationId,
-            accessToken,
-            accountId,
-            attachments: [],
-            warning: tr("聊天室附件資料讀取失敗：{error}", "Failed to read conversation attachment data: {error}", { error: firstError?.message || tr("未知錯誤", "Unknown error") }),
-          };
-        }
-      } else {
-        return {
-          ok: false,
-          conversationId,
-          accessToken: "",
-          accountId,
-          attachments: [],
-          warning: tr("聊天室附件資料讀取失敗：{error}", "Failed to read conversation attachment data: {error}", { error: firstError?.message || tr("未知錯誤", "Unknown error") }),
-        };
-      }
-    }
+    const snapshot=options.snapshot?.conversationId===conversationId ? options.snapshot : await readConversation();
+    const {accessToken="",accountId="",conversationData}=snapshot;
+    if (!snapshot.ok || getConversationId()!==conversationId) return {ok:false,conversationId,accessToken,accountId,attachments:[],warning:snapshot.warning || "Conversation changed during attachment scan"};
+    if (options.isCancelled?.()) throw new Error("Export cancelled by the user.");
 
     const activeEntries = activeMessageEntries(conversationData);
     const messages = activeEntries.map((entry) => entry.message);
@@ -689,6 +711,7 @@
     const context = { conversationId, accessToken, accountId };
     let resolvedCount = 0;
     const resolved = await mapLimit(deduped, 3, async (ref) => {
+      if (options.isCancelled?.() || getConversationId()!==conversationId) throw new Error("Attachment scan cancelled or conversation changed");
       const value = await resolveFileInfo(ref, context);
       resolvedCount += 1;
       options.onProgress?.(tr("正在解析附件下載資訊：{current}/{total}", "Resolving attachment download information: {current}/{total}", { current: resolvedCount, total: deduped.length }), {
@@ -719,6 +742,8 @@
     getConversationId,
     extractFileId,
     activeMessages,
+    readConversation,
+    visibleTranscript,
     scanMessageForFileRefs,
     collectAttachments,
     resolveAttachment,

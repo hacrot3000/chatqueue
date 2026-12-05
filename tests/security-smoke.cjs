@@ -31,6 +31,22 @@ async function runChecks(read, URLCtor = URL) {
   let foreign = false; try {await client("https://evil.example/");} catch (_) {foreign=true;}
   check("foreign API blocked before fetch", foreign && calls.length === 1);
   check("no page-owned fetch fallback", !/wrappedJSObject|cloneInto\(/.test(capi));
+
+  // Structured transcript fixtures exercise the real helpers (no network).
+  const branchCode=extract(capi,"  function readActiveBranch(","  function scanMessageForFileRefs(");
+  const transcript=new Function("scanMessageForFileRefs",branchCode+";return {readActiveBranch,visibleTranscript};")((m,c)=>m.metadata?.attachment?[{name:"file.txt",fileId:"file-12345678",role:m.author.role}]:[]);
+  const msg=(id,role,parts,extra={})=>({id,author:{role},content:{content_type:"text",parts},...extra});
+  const mapping={root:{parent:null,message:null},u:{parent:"root",message:msg("u","user",["first"])},analysis:{parent:"u",message:msg("analysis","assistant",["PRIVATE"],{channel:"analysis"})},tool:{parent:"analysis",message:msg("tool","tool",["PRIVATE TOOL"])},a:{parent:"tool",message:msg("a","assistant",["answer\n\n\n```js\nlet x=1;\n```"],{channel:"final"})},u2:{parent:"a",message:msg("u2","user",["second"],{metadata:{attachment:true}})},alt:{parent:"u",message:msg("alt","assistant",["alternate"])},hidden:{parent:"u2",message:msg("hidden","assistant",["hidden"],{metadata:{is_visually_hidden_from_conversation:true}})},leaf:{parent:"hidden",message:msg("leaf","assistant",["last"],{channel:"final"})}};
+  const tree={mapping,current_node:"leaf"};
+  const visible=transcript.visibleTranscript(tree,"abcdefgh");
+  check("API transcript follows current branch and excludes reasoning, tools, hidden messages and alternate replies",visible.complete&&visible.turns.map(x=>x.messageId).join(",")==="u,a,u2,leaf");
+  check("API transcript preserves multiline code and attachment references",visible.turns[1].markdown.includes("\n\n\n")&&visible.turns[2].attachments[0].name==="file.txt");
+  check("API transcript refuses missing parents, missing current node and cycles",!transcript.readActiveBranch({...tree,current_node:"missing"}).complete&&!transcript.readActiveBranch({mapping,current_node:""}).complete&&!transcript.readActiveBranch({mapping:{loop:{parent:"loop"}},current_node:"loop"}).complete&&!transcript.readActiveBranch({mapping:{leaf:{parent:"absent"}},current_node:"leaf"}).complete);
+  const unknown={mapping:{root:{parent:null},u:{parent:"root",message:msg("u","user",[{type:"unknown",secret:"not text"}])}},current_node:"u"};
+  check("unsupported structured content does not masquerade as a complete transcript",!transcript.visibleTranscript(unknown,"abcdefgh").complete);
+  const exportSource=load("export/conversation-export.js"),archiveSource=load("export/archive-export.js");
+  check("both export actions share API-first snapshot and ZIP reuses it",exportSource.includes("await structuredApi.readConversation()")&&archiveSource.includes("snapshot:result.snapshot")&&archiveSource.includes("const complete = Boolean(result.complete);"));
+  check("modern role selectors and conservative virtual DOM fallback",exportSource.includes("[data-accepted-prompt-id]")&&exportSource.includes("data-message-role")&&exportSource.includes("metrics.client*0.75")&&exportSource.includes("reachedTop && reachedBottom && hasContiguousExplicitTurnOrder(collection)"));
   const recent = load("export/recent-files.js");
   check("recent-file automatic resolver does not read session", !/getDownloadContext|collectAttachments|buildDownloadReference\(/.test(extract(recent,"  async function resolveEntry(","  function collectLatestButtons(")));
   check("no queue website storage fallback", !/\blocalStorage\s*\./.test(content));

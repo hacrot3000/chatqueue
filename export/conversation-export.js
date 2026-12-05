@@ -420,22 +420,34 @@
     }
     setMenuOpen(false);
     if (action === "download-markdown") beginMarkdownExport();
-    if (action === "download-archive") window.__CQS_ARCHIVE_EXPORT__?.beginArchiveExport();
+    if (action === "download-archive") {
+      if (window.__CQS_ARCHIVE_EXPORT__?.beginArchiveExport) window.__CQS_ARCHIVE_EXPORT__.beginArchiveExport();
+      else showExportToast("Archive module unavailable. Reload the extension and refresh the conversation.");
+    }
     if (action === "open-handoff") window.__CQS_HANDOFF_PROMPT__?.open();
   }
 
   function getTurnCandidates() {
-    const roleNodes = [...document.querySelectorAll("[data-message-author-role='user'], [data-message-author-role='assistant']")];
+    const roles=["data-message-author-role","data-turn","data-message-role","data-author-role"];
+    const selectors=roles.flatMap(attr=>["user","assistant"].map(role=>"["+attr+"='"+role+"']"));
+    selectors.push("[data-markdown-text-style='user-message']","[data-markdown-text-style='assistant-message']","[data-accepted-prompt-id]");
+    const roleNodes=[...document.querySelectorAll(selectors.join(","))];
     const records = [];
     const seen = new Set();
     for (const roleNode of roleNodes) {
       if (!isRendered(roleNode)) continue;
-      const role = roleNode.getAttribute("data-message-author-role");
-      if (role !== "user" && role !== "assistant") continue;
-      const turn = roleNode.closest("[data-testid^='conversation-turn-'], [data-message-id], article, [data-turn]") || roleNode;
-      if (seen.has(turn)) continue;
+      if (roleNode.closest("[hidden],[aria-hidden='true'],[inert],nav,aside,[id^='cqs-']")) continue;
+      const role=roles.map(attr=>roleNode.getAttribute(attr)).find(value=>value==="user"||value==="assistant")
+        || (roleNode.hasAttribute("data-accepted-prompt-id") || roleNode.getAttribute("data-markdown-text-style")==="user-message"?"user":"assistant");
+      const turn=(role==="user" && roleNode.closest("[data-accepted-prompt-id]"))
+        || roleNode.closest("[data-testid^='conversation-turn-'],article,[data-turn='user'],[data-turn='assistant']") || roleNode;
+      const existing=records.find(record=>record.turn===turn && record.role===role);
+      if (existing) {
+        if (roleNode.hasAttribute("data-message-author-role")) existing.roleNode=roleNode;
+        continue;
+      }
       seen.add(turn);
-      records.push({ role, roleNode, turn });
+      records.push({role,roleNode,turn});
     }
     return records;
   }
@@ -454,6 +466,8 @@
     const testId = record.turn.getAttribute?.("data-testid") || "";
     const messageId = record.turn.getAttribute?.("data-message-id")
       || record.roleNode.getAttribute?.("data-message-id")
+      || record.turn.getAttribute?.("data-accepted-prompt-id")
+      || record.turn.getAttribute?.("data-turn-key")
       || record.turn.id
       || "";
     if (messageId || testId) return `${record.role}|${messageId || testId}`;
@@ -472,9 +486,9 @@
 
   function getContentRoot(record) {
     if (record.role === "assistant") {
-      return record.roleNode.querySelector(".markdown, [class*='prose'], [data-message-content]") || record.roleNode;
+      return record.roleNode.querySelector(".markdown, [data-message-content], [data-final-response], [data-dil-response], [data-markdown-text-style='assistant-message'], [class*='prose']") || record.roleNode;
     }
-    return record.roleNode.querySelector("[data-message-content], .whitespace-pre-wrap") || record.roleNode;
+    return record.roleNode.querySelector("[data-user-message-bubble], [data-message-content], [data-markdown-text-style='user-message'], .whitespace-pre-wrap") || record.roleNode;
   }
 
   function extensionToType(filename) {
@@ -941,7 +955,8 @@
         })(),
         firstSeen: existing?.firstSeen ?? collection.size,
       };
-      collection.set(key, snapshot);
+      // A remounted placeholder must not replace a longer collected message.
+      if (!existing || snapshot.markdown.length>=existing.markdown.length) collection.set(key,snapshot);
     });
     return turns.length;
   }
@@ -1002,7 +1017,37 @@
     return unique.length === indexes.length && unique[0] <= 1 && unique.at(-1) - unique[0] + 1 === unique.length;
   }
 
-  async function collectConversation(progress) {
+  async function collectConversation(progress=()=>{}) {
+    const startedAt=Date.now(),path=location.pathname;
+    const structuredApi=window.__CQS_CONVERSATION_API__;
+    const assertCurrent=()=>{
+      if (state.cancelRequested) throw new Error(exportCancelled());
+      if (location.pathname!==path) throw new Error("Conversation changed during export. Please retry in the intended chat.");
+    };
+    let snapshot=null;
+    if (structuredApi?.readConversation && structuredApi.getConversationId()) {
+      progress(0,tr("正在讀取聊天室資料……","Reading conversation data…"),{phase:"api",progress:5});
+      try {snapshot=await structuredApi.readConversation();} catch (_) {}
+      assertCurrent();
+      if (snapshot?.ok) {
+        const result=structuredApi.visibleTranscript(snapshot.conversationData,snapshot.conversationId);
+        // Detect stale server snapshots when visible user/assistant message IDs
+        // are available. DOM-only Work content falls back to the same scanner.
+        const ids=new Set(result.turns.map(turn=>turn.messageId));
+        const visibleIds=getTurnCandidates().map(record=>record.roleNode.getAttribute("data-message-id") || record.turn.getAttribute("data-message-id")).filter(Boolean);
+        if (result.complete && visibleIds.every(id=>ids.has(id))) {
+          progress(result.turns.length,tr("已讀取完整對話。","Read complete active conversation branch."),{phase:"api",progress:58});
+          return {...result,snapshot,source:"api",path,elapsedMs:Date.now()-startedAt};
+        }
+      }
+    }
+    progress(0,tr("正在掃描頁面……","Conversation API incomplete or unavailable; scanning the page…"),{phase:"dom",progress:8});
+    const result=await collectDomConversation(progress,assertCurrent);
+    assertCurrent();
+    return {...result,snapshot,source:"dom",path,elapsedMs:Date.now()-startedAt};
+  }
+
+  async function collectDomConversation(progress,assertCurrent) {
     const collection = new Map();
     const container = findScrollContainer();
     const original = getScrollMetrics(container);
@@ -1024,7 +1069,7 @@
       let countStableRounds = 0;
       let lastCount = -1;
       for (let round = 0; round < 14 && Date.now() - startedAt < 7000; round += 1) {
-        if (state.cancelRequested) throw new Error(exportCancelled());
+        assertCurrent();
         forceConversationTop(container);
         await wait(130);
         snapshotTurns(collection);
@@ -1083,7 +1128,7 @@
         snapshotTurns(collection);
 
         for (let stepIndex = 0; stepIndex < 56 && Date.now() - startedAt < 12000; stepIndex += 1) {
-          if (state.cancelRequested) throw new Error(exportCancelled());
+          assertCurrent();
           metrics = getScrollMetrics(container);
           maxTop = Math.max(0, metrics.height - metrics.client);
           if (metrics.top >= maxTop - 3) {
@@ -1098,11 +1143,10 @@
             continue;
           }
 
-          const remaining = maxTop - metrics.top;
-          const minimumStride = Math.max(720, metrics.client * 1.45);
-          const cappedStride = Math.max(minimumStride, remaining / Math.max(1, 56 - stepIndex));
-          setScrollTop(container, Math.min(maxTop, metrics.top + cappedStride));
-          await wait(65);
+          // Overlap windows instead of jumping over unmounted virtual turns.
+          const stride=Math.max(1,Math.floor(metrics.client*0.75));
+          setScrollTop(container, Math.min(maxTop, metrics.top + stride));
+          await wait(120);
           snapshotTurns(collection);
           progress(collection.size, tr("正在快速掃描目前分支……", "Quickly scanning the current branch…"), { phase: "scan", progress: 36 + ((stepIndex + 1) / 56) * 22, step: stepIndex + 1, totalSteps: 56 });
         }
@@ -1112,14 +1156,14 @@
       const restoreTop = originalNearBottom
         ? Math.max(0, metrics.height - metrics.client)
         : Math.max(0, originalRatio * Math.max(0, metrics.height - metrics.client));
-      setScrollTop(container, restoreTop);
+      if (container.isConnected!==false) setScrollTop(container, restoreTop);
     }
 
     const turns = [...collection.values()].sort((a, b) => {
       if (a.orderHint !== b.orderHint) return a.orderHint - b.orderHint;
       return a.firstSeen - b.firstSeen;
     });
-    return { turns, complete: reachedTop && reachedBottom, reachedTop, reachedBottom, elapsedMs: Date.now() - startedAt };
+    return { turns, complete: reachedTop && reachedBottom && hasContiguousExplicitTurnOrder(collection), reachedTop, reachedBottom, elapsedMs: Date.now() - startedAt };
   }
 
   function getConversationTitle() {
@@ -1141,7 +1185,7 @@
     }
   }
 
-  function buildMarkdown(turns, complete) {
+  function buildMarkdown(turns, complete, source="dom") {
     const title = getConversationTitle();
     const runtime = globalThis.browser?.runtime || globalThis.chrome?.runtime;
     const version = String(runtime?.getManifest?.()?.version || "").trim();
@@ -1153,6 +1197,7 @@
       tr("- 匯出範圍：目前顯示的對話分支", "- Export scope: currently displayed conversation branch"),
       tr("- 完整性：{status}", "- Completeness: {status}", { status: complete ? tr("已完成自動載入與掃描", "automatic loading and scanning completed") : tr("僅能確認已掃描到的內容，較早或尚未載入的訊息可能缺漏", "only scanned content could be confirmed; earlier or unloaded messages may be missing") }),
       tr("- 訊息數量：{count}", "- Message count: {count}", { count: turns.length }),
+      tr("- 資料來源：{source}", "- Source: {source}", {source:source==="api"?"ChatGPT conversation API (active branch)":"Rendered conversation (DOM)"}),
       tr("- 匯出工具：ChatGPT Queue Sender{version}", "- Exported by: ChatGPT Queue Sender{version}", { version: version ? ` v${version}` : "" }),
       "",
       "---",
@@ -1187,7 +1232,7 @@
       );
     }
     lines.push(tr("> 本檔案只包含目前頁面可取得的對話內容，不包含隱藏系統指令、內部推理、帳號資料或其他聊天室。", "> This file contains only conversation content available on the current page. It does not include hidden system instructions, internal reasoning, account data, or other conversations."), "");
-    return `${lines.join("\n").replace(/\n{3,}/g, "\n\n").trim()}\n`;
+    return `${lines.join("\n").trim()}\n`;
   }
 
   function safeFilename(value) {
@@ -1281,7 +1326,7 @@
         const proceed = window.confirm(tr("已找到 {count} 則訊息，但無法確認較早內容是否全部載入。要匯出目前已找到的內容嗎？", "{count} messages were found, but earlier content may not be fully loaded. Export the content found so far?", { count: result.turns.length }));
         if (!proceed) return;
       }
-      const markdown = buildMarkdown(result.turns, result.complete);
+      const markdown = buildMarkdown(result.turns, result.complete,result.source);
       downloadMarkdown(markdown);
       closeModal();
       showExportToast(tr("Markdown 已下載：{count} 則訊息，耗時 {seconds} 秒。", "Markdown downloaded: {count} messages in {seconds} seconds.", { count: result.turns.length, seconds: (result.elapsedMs / 1000).toFixed(1) }));
