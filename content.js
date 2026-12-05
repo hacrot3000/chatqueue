@@ -572,7 +572,7 @@
     const previousScopeKey = state.scopeKey;
     const previousQueueCount = state.queue.length;
     try {
-      const draftRouteBecameConversation = isDraftScope(previousScopeKey)
+      const draftRouteBecameConversation = !state.rolloverJournal?.id && isDraftScope(previousScopeKey)
         && isConversationScope(nextScopeKey);
       if (draftRouteBecameConversation) {
         await sendExtensionMessage({
@@ -2634,7 +2634,7 @@
     return { visible, retry: value.pausedReason === "error",
       enabled: visible && !value.storageFault && !value.runPromise && !value.scopeSwitching
         && !value.queueStartEditing && !value.rolloverRecovering && !value.rolloverId
-        && !value.scheduledSendActive };
+        && !value.scheduledSendActive && !value.rolloverJournal?.id };
   }
 
   function canEditRepeat(item) {
@@ -3048,12 +3048,12 @@
   }
 
   function requestAutoRun() {
-    if ((state.rolloverJournal?.id && isDraftScope(state.scopeKey)) || state.userStopped || state.rolloverId || state.rolloverRecovering || state.storageFault || state.pausedReason || state.autoRunArmed || state.runPromise || state.queue.some(item => item.status === "uncertain") || !state.queue.length || state.running || state.scheduledSendActive || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
+    if (state.rolloverJournal?.id || state.userStopped || state.rolloverId || state.rolloverRecovering || state.storageFault || state.pausedReason || state.autoRunArmed || state.runPromise || state.queue.some(item => item.status === "uncertain") || !state.queue.length || state.running || state.scheduledSendActive || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
     if (state.leaseRetryAt > Date.now()) return;
     state.autoRunArmed = true;
     renderUi();
     setTimeout(() => {
-      if (state.autoRunArmed && !(state.rolloverJournal?.id && isDraftScope(state.scopeKey)) && !state.userStopped && !state.rolloverId && !state.rolloverRecovering && !state.pausedReason && !state.running && !state.runPromise && state.queue.length && !state.scopeSwitching && !state.queueStartEditing && !queueStartPending()) {
+      if (state.autoRunArmed && !state.rolloverJournal?.id && !state.userStopped && !state.rolloverId && !state.rolloverRecovering && !state.pausedReason && !state.running && !state.runPromise && state.queue.length && !state.scopeSwitching && !state.queueStartEditing && !queueStartPending()) {
         state.autoRunArmed = false;
         const promise = startQueue();
         state.runPromise = promise;
@@ -3075,7 +3075,7 @@
 
   function queueScopeReadyForInput() {
     return state.initialized
-      && !(state.rolloverJournal?.id && isDraftScope(state.scopeKey))
+      && !state.rolloverJournal?.id
       && !state.rolloverId && !state.rolloverRecovering
       && !state.storageFault
       && !state.scopeSwitching
@@ -3378,7 +3378,7 @@
   // Discard only an exact copy whose original queue is still durably retained.
   function carriedRolloverDraftMatches(source,journal,path,draft,now=Date.now()) {
     if (!validRolloverJournal(journal) || journal.navigationIntent!==true
-      || now-journal.createdAt<0 || now-journal.createdAt>10*60*1000
+      || journal.createdAt>now+60000
       || !source || source.rolloverId!==journal.id || source.pausedReason!=="error"
       || source.failureCode!=="conversation-length-limit" || !String(source.newConversationMessage||"").trim()
       || !Array.isArray(source.queue) || source.queue.some(item=>item.kind==="rollover")) return false;
@@ -3524,7 +3524,7 @@
     state.rolloverNavigationAt=0;
     state.rolloverNavigationAttempts=0;
     const id = uid();
-    const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now(), navigationIntent:true};
+    const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now(), navigationIntent:true, cleanProjectRoute:true};
     state.rolloverId = id;
     if (!(await storageSet(state,scope))) return false;
     if (!(await storageWriteKey(rolloverJournalKey(),journal))) return false;
@@ -3577,6 +3577,10 @@
     if (normalizeText(getComposerText())) return blockRollover("source-draft");
     if (rolloverSourceBusy(notice)) return blockRollover("source-busy");
     if (!notice) return blockRollover("notice-missing");
+    if (journal.cleanProjectRoute===true) {
+      void navigateCleanRollover(journal);
+      return;
+    }
     if (notice.button) {
       if (state.rolloverNavigationAttempts>=3) return blockRollover("navigation-not-confirmed");
       state.rolloverNavigationAttempts=(state.rolloverNavigationAttempts||0)+1;
@@ -3591,11 +3595,47 @@
     showToast("Open a new chat in the same project. The original queue is safely paused.", {duration:8000});
   }
 
+  async function navigateCleanRollover(journal) {
+    if (state.rolloverRecovering || state.storageFault || state.running || state.rolloverJournal?.id!==journal.id) return;
+    state.rolloverRecovering=true;
+    try {
+      const stored=await storageReadKey(rolloverJournalKey());
+      const source=await storageGet(journal.scope), target=await storageGet("draft-tab:"+state.tabId);
+      if (!validRolloverJournal(stored) || stored.id!==journal.id || !planRollover(source||{},journal.id,"draft-tab:"+state.tabId)
+        || state.storageFault || location.pathname!==journal.sourcePath || normalizeText(getComposerText()) || rolloverSourceBusy(findConversationLimitNotice())) return;
+      if (!compatibleRolloverDraft(target,source)) {
+        await openCleanRolloverTab(journal);
+        return;
+      }
+      const next={...stored,fallbackAt:Date.now()};
+      if (!(await storageWriteKey(rolloverJournalKey(),next))) return;
+      state.rolloverJournal=next;
+      state.rolloverNavigationAt=Date.now();
+      state.rolloverNavigationAttempts++;
+      location.assign(rolloverProjectPath(next));
+    } finally {state.rolloverRecovering=false;renderUi();}
+  }
+
+  async function openCleanRolloverTab(journal,manual=false) {
+    // One automatic clean-tab attempt per journal; explicit Recover can retry.
+    if (!manual && journal.cleanTabAttempted) return blockRollover("clean-tab-route-unverified");
+    const result=await sendExtensionMessage({type:"CQS_ROLLOVER_CLEAN_TAB",id:journal.id,manual});
+    if (!result?.ok) return blockRollover(result?.reason||"clean-tab-unavailable");
+    state.rolloverJournal=null;
+    state.rolloverBlock="";
+    state.autoRunArmed=false;
+    state.userStopped=true;
+    showToast("Continuation opened in a clean tab; existing queue preserved.",{duration:8000});
+    return true;
+  }
+
   async function recoverConversationRollover(targetScope) {
     const journal = state.rolloverJournal;
     if (!journal?.id || state.rolloverRecovering || state.storageFault || !firefoxApi?.storage?.local) return false;
     if (!validRolloverJournal(journal)) return blockRollover("invalid-transfer-journal");
-    if (Date.now()-journal.createdAt > 10*60*1000) return blockRollover("transfer-expired");
+    // Hidden/discarded tabs may resume hours later. The durable source
+    // transaction and exact project, checked under locks, establish validity.
+    if (journal.createdAt>Date.now()+60000) return blockRollover("invalid-transfer-journal");
     if (!isDraftScope(targetScope) || targetScope !== getScopeKeyForLocation()) return false;
     if (!isVerifiedProjectDraft(location.pathname,journal.project)
       || !validRolloverJournal(journal)) return blockRollover("target-project-unverified");
@@ -3610,7 +3650,8 @@
         locks.push({scopeKey:scope,token:lease.token,expiresAt:lease.expiresAt});
       }
       const saved = await storageGet(journal.scope), target = await storageGet(targetScope);
-      if (!saved || !compatibleRolloverDraft(target,saved)
+      const stored=await storageReadKey(rolloverJournalKey());
+      if (stored?.id!==journal.id || !saved || !compatibleRolloverDraft(target,saved)
         || targetScope!==getScopeKeyForLocation() || !isVerifiedProjectDraft(location.pathname,journal.project)
         || normalizeText(getComposerText()) || getConversationTurns().length || hasBusyEvidence()) return blockRollover("target-state-changed");
       const plan = planRollover(saved,journal.id,targetScope);
@@ -3736,6 +3777,18 @@
     }
     if (normalizeText(getComposerText()) && await recoverCarriedRolloverDraft()) return;
     if (await recoverConversationRollover(state.scopeKey)) {requestAutoRun();return;}
+    if (isDraftScope(state.scopeKey) && (location.pathname==="/" || isVerifiedProjectDraft(location.pathname,state.rolloverJournal.project))
+      && !getConversationTurns().length && getComposerInput() && !hasBusyEvidence()
+      && !getActiveDictationControl() && !getTranscriptionIndicator()
+      && (state.queue.length || state.queueStartAt || state.rolloverDraft?.id || state.scheduleItems.length
+        || (location.pathname==="/" && (normalizeText(getComposerText()) || !canFallbackToProject(state.rolloverJournal,location.pathname))))) {
+      if (Date.now() >= (state.rolloverCleanRetryAt||0)) {
+        state.rolloverCleanRetryAt=Date.now()+30000;
+        state.rolloverRecovering=true;
+        try {await openCleanRolloverTab(state.rolloverJournal);} finally {state.rolloverRecovering=false;renderUi();}
+      }
+      return;
+    }
     const blankAllocated = canRecoverBlankRolloverRoute(state.rolloverJournal,location.pathname,state.rolloverNavigationAt)
       && !state.queue.length && !state.queueStartAt && !state.newConversationMessage && !state.scheduleItems.length && rolloverDraftReady();
     if (blankAllocated) {
@@ -3764,6 +3817,17 @@
   // into an existing conversation or overwrite a destination draft queue.
   async function openRolloverProject(manual,returnToSource=false) {
     if (manual && !returnToSource && normalizeText(getComposerText())) await recoverCarriedRolloverDraft();
+    // Explicit Recover can preserve occupied/foreign drafts and existing chats
+    // verbatim by opening a clean destination instead of overwriting them.
+    if (manual && !returnToSource && !state.running && !state.runPromise && !state.storageFault
+      && !state.scopeSwitching && !state.rolloverRecovering && !state.queueStartEditing && !state.scheduledSendActive
+      && validRolloverJournal(state.rolloverJournal) && (normalizeText(getComposerText())
+        || (isDraftScope(state.scopeKey) && (state.queue.length || state.queueStartAt || state.rolloverDraft?.id || state.scheduleItems.length))
+        || (isConversationScope(state.scopeKey) && location.pathname!==state.rolloverJournal.sourcePath))) {
+      state.rolloverRecovering=true;
+      try {await openCleanRolloverTab(state.rolloverJournal,true);} finally {state.rolloverRecovering=false;renderUi();}
+      return;
+    }
     if (state.storageFault || state.running || state.runPromise || state.scopeSwitching || state.queueStartEditing
       || state.rolloverRecovering || state.scheduledSendActive || !validRolloverJournal(state.rolloverJournal)
       || getScopeKeyForLocation()!==state.scopeKey || normalizeText(getComposerText()) || hasBusyEvidence()
@@ -3822,7 +3886,7 @@
       throw new QueueAbortError(tr("聊天室已切換，佇列已留在原聊天室。", "The conversation changed. The queue remains in the original conversation."));
     }
     if (state.storageFault) throw new Error("Extension storage unavailable; queue paused");
-    if (state.abort) throw new QueueAbortError();
+    if (state.abort || state.rolloverJournal?.id) throw new QueueAbortError();
   }
 
   async function waitFor(fn, timeoutMs, errorMessage, stepMs = 250, ignoreAbort = false) {
@@ -4459,7 +4523,7 @@
     if (getScopeKeyForLocation() !== scopeKey || state.scopeKey !== scopeKey) {
       return { ok: false, message: tr("目標分頁已切換到其他聊天室，為避免誤送已取消本次發送。", "The target tab switched to another conversation, so the scheduled send was canceled to prevent a mis-send.") };
     }
-    if (state.running || state.scheduledSendActive || state.rolloverId || state.rolloverRecovering || (state.rolloverJournal?.id && isDraftScope(scopeKey))) {
+    if (state.running || state.scheduledSendActive || state.rolloverId || state.rolloverRecovering || state.rolloverJournal?.id) {
       return { ok: false, message: tr("目標聊天室目前正在執行其他佇列或定時發送。", "The target conversation is already running another queue or scheduled send.") };
     }
 
@@ -4470,7 +4534,7 @@
       await waitFor(() => getComposerInput(), 10000, tr("找不到 ChatGPT 輸入框。", "The ChatGPT composer could not be found."), 200);
       await waitUntilReadyBeforeSend(15000);
 
-      if (state.running || state.rolloverId || state.rolloverRecovering || (state.rolloverJournal?.id && isDraftScope(scopeKey)) || getScopeKeyForLocation() !== scopeKey) {
+      if (state.running || state.rolloverId || state.rolloverRecovering || state.rolloverJournal?.id || getScopeKeyForLocation() !== scopeKey) {
         return { ok: false, message: tr("聊天室狀態在發送前發生變化，為避免誤送已取消。", "The conversation state changed before sending, so the scheduled send was canceled.") };
       }
 
@@ -4652,7 +4716,7 @@
   }
 
   async function startQueue() {
-    if ((state.rolloverJournal?.id && isDraftScope(state.scopeKey)) || state.userStopped || state.rolloverId || state.rolloverRecovering || state.storageFault || state.pausedReason || state.running || state.scheduledSendActive || state.queue.length === 0 || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
+    if (state.rolloverJournal?.id || state.userStopped || state.rolloverId || state.rolloverRecovering || state.storageFault || state.pausedReason || state.running || state.scheduledSendActive || state.queue.length === 0 || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
 
     const runScope = state.scopeKey;
     if (!runScope || getScopeKeyForLocation() !== runScope) {
@@ -4691,7 +4755,7 @@
     const latestSaved = await storageGet(runScope);
     if (!latestSaved) { await releaseQueueLease(runScope); return; }
     if (latestSaved && Array.isArray(latestSaved.queue)) applySavedQueueState(latestSaved);
-    if (state.rolloverId || state.pausedReason || state.queue.some(item => item.status === "uncertain") || queueStartPending()) { await releaseQueueLease(runScope); renderUi(); return; }
+    if (state.rolloverJournal?.id || state.rolloverId || state.pausedReason || state.queue.some(item => item.status === "uncertain") || queueStartPending()) { await releaseQueueLease(runScope); renderUi(); return; }
     if (!state.queue.length) {
       await releaseQueueLease(runScope);
       markManagerDirty();
@@ -4743,8 +4807,14 @@
       // Persist before any send; retries/reload do not delay later messages.
       state.queueStartAt = 0;
       if (!(await storageSet(state))) throw new Error("Extension storage unavailable; queue start blocked");
-      while (state.queue.length > 0 && !state.abort && !state.storageFault) {
+      while (state.queue.length > 0 && !state.abort && !state.storageFault && !state.rolloverJournal?.id) {
         const current = state.queue[0];
+        if (state.rolloverDraft?.id && current.kind!=="rollover" && !state.rolloverDraft.acceptedUserKey) {
+          throw new Error("Continuation handoff not yet verified; ordinary queue send blocked");
+        }
+        if (state.rolloverDraft?.id && current.kind==="rollover" && current.text.trim()!==state.newConversationMessage.trim()) {
+          throw new Error("Continuation handoff differs from saved Start new conversation message; send blocked");
+        }
         const outcome = await sendOne(current);
 
         // An accepted submission remains awaiting-response until completion.
@@ -4768,7 +4838,7 @@
         await wait(450);
       }
 
-      stopped = stopped || state.abort || state.storageFault;
+      stopped = stopped || state.abort || state.storageFault || Boolean(state.rolloverJournal?.id);
       if (!stopped && state.queue.length === 0) {
         state.pausedReason = "";
         state.lastError = tr("佇列已全部送出。", "All queued messages were sent.");

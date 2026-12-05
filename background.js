@@ -1159,6 +1159,48 @@
     });
   }
 
+  function openRolloverCleanTab(message,sender) {
+    return withQueueLeaseMutation(async()=>{
+      const tabId=senderTabId(sender),origin=trustedChatOrigin(sender?.url||sender?.tab?.url||"");
+      if (tabId<0 || !origin || origin!==trustedChatOrigin(sender?.tab?.url||"") || (sender.frameId!=null && sender.frameId!==0)
+        || sender.tab.incognito || (sender.tab.cookieStoreId && sender.tab.cookieStoreId!=="firefox-default")
+        || !api.tabs?.create || !api.tabs?.update) return {ok:false,reason:"clean-tab-context-unavailable"};
+      const journalKey="cqs_rollover_tab_v1:"+tabId;
+      const journal=await storageGet(journalKey);
+      const route=/^\/g\/(g-p-[A-Za-z0-9_-]+)(?:\/[^/]+)?\/c\/([A-Za-z0-9_-]{8,})\/?$/.exec(String(journal?.sourcePath||""));
+      if (!route || journal.id!==message.id || journal.navigationIntent!==true || journal.project!==route[1]
+        || journal.scope!=="conversation:"+route[2] || !Number.isFinite(journal.createdAt)
+        || (journal.cleanTabAttempted && message.manual!==true)) return {ok:false,reason:"invalid-transfer-journal"};
+      const key=scope=>"cqs_queue_sender_state_v5:"+encodeURIComponent(scope);
+      const source=await storageGet(key(journal.scope));
+      if (!source || source.rolloverId!==journal.id || source.pausedReason!=="error" || !String(source.newConversationMessage||"").trim()
+        || !Array.isArray(source.queue) || source.queue.some(item=>item.kind==="rollover")) return {ok:false,reason:"source-plan-invalid"};
+      const oldDraft="draft-tab:"+tabId;
+      const {leases}=await readQueueLeaseState();
+      if (leases[journal.scope] || leases[oldDraft]) return {ok:false,reason:"transfer-lock-unavailable"};
+      const prior=await storageGet(key(oldDraft));
+      let tab=null,staged=false;
+      try {
+        tab=await api.tabs.create({url:"about:blank",active:true,openerTabId:tabId,windowId:sender.tab.windowId});
+        if (!Number.isInteger(tab?.id) || tab.id===tabId) throw new Error("tab");
+        const nextKey="cqs_rollover_tab_v1:"+tab.id;
+        const target=await storageGet(key("draft-tab:"+tab.id));
+        if ((await storageGet(nextKey))?.id || target?.queue?.length || target?.rolloverId || target?.rolloverDraft?.id || target?.queueStartAt || target?.newConversationMessage) throw new Error("occupied");
+        // Journal committed before exposing the project. Original draft
+        // remains intact and stopped, not merged with the continuation.
+        const updates={[nextKey]:{...journal,createdAt:Date.now(),fallbackAt:0,cleanProjectRoute:true,cleanTabAttempted:true},[journalKey]:null};
+        if (prior?.queue?.length && !prior.pausedReason) updates[key(oldDraft)]={...prior,pausedReason:"stopped"};
+        await queueLeaseStorage.set(updates);staged=true;
+        await api.tabs.update(tab.id,{url:origin+"/g/"+route[1]+"/project"});
+        return {ok:true,tabId:tab.id};
+      } catch (_) {
+        if (staged) await queueLeaseStorage.set({[journalKey]:journal,["cqs_rollover_tab_v1:"+tab.id]:null});
+        if (Number.isInteger(tab?.id)) {try {await api.tabs.remove(tab.id);} catch (_) {}}
+        return {ok:false,reason:"clean-tab-unavailable"};
+      }
+    });
+  }
+
   function queueLeaseReply(task) {
     return Promise.resolve(task).catch(() => ({ok:false,reason:"lease-storage-unavailable",retryAfterMs:3000}));
   }
@@ -1170,6 +1212,9 @@
     }
     if (message.type === "CQS_CLAIM_LEGACY_QUEUE") {
       return claimLegacyQueue(message, sender);
+    }
+    if (message.type === "CQS_ROLLOVER_CLEAN_TAB") {
+      return queueLeaseReply(openRolloverCleanTab(message,sender));
     }
     if (message.type === "CQS_QUEUE_LEASE_ACQUIRE") {
       return queueLeaseReply(acquireQueueLease(message, sender));
