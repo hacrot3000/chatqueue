@@ -398,7 +398,7 @@ async function runChecks(read, URLCtor = URL) {
   check("same project intermediate route can recover",rollover.canFallbackToProject(transferJournal,"/g/"+projectId+"/new"));
   check("other project or existing conversation cannot redirect automatically",!rollover.canFallbackToProject(transferJournal,"/g/g-p-other/project")&&!rollover.canFallbackToProject(transferJournal,"/g/"+projectId+"/c/abcdefgh"));
   check("fallback is once only and legacy journal requires explicit recovery",!rollover.canFallbackToProject({...transferJournal,fallbackAt:Date.now()},"/")&&!rollover.canFallbackToProject({...transferJournal,navigationIntent:false},"/"));
-  check("expired journal remains valid for manual recovery but not auto redirect",rollover.validRolloverJournal({...transferJournal,createdAt:Date.now()-700000})&&!rollover.canFallbackToProject({...transferJournal,createdAt:Date.now()-700000},"/"));
+  check("old durable journal can still recover automatically",rollover.validRolloverJournal({...transferJournal,createdAt:Date.now()-700000})&&rollover.canFallbackToProject({...transferJournal,createdAt:Date.now()-700000},"/"));
 
   check("identical handoff-only draft does not block transfer",rollover.compatibleRolloverDraft({queue:[],newConversationMessage:"handoff"},savedRollover));
   check("conflicting draft configuration or pending queue cannot be overwritten",!rollover.compatibleRolloverDraft({newConversationMessage:"different"},savedRollover)&&!rollover.compatibleRolloverDraft({queue:[{text:"keep"}]},savedRollover)&&!rollover.compatibleRolloverDraft({rolloverDraft:{id:"prior"}},savedRollover));
@@ -423,9 +423,20 @@ async function runChecks(read, URLCtor = URL) {
   check("uncertain handoff retains provenance without becoming replayable",state.queue[0].status==="uncertain"&&state.queue[0].submission.prepared===true&&state.pausedReason==="error");
   const longPlan=rollover.planRollover({...carriedSource,queue:[{id:"a",text:"tiếp",status:"pending",repeatRemaining:980},{id:"b",text:"later",status:"pending",repeatRemaining:1}]},"t","draft-tab:12");
   check("handoff is first and preserves 981 remaining sends",longPlan.target.queue[0].text==="handoff"&&longPlan.target.queue[0].kind==="rollover"&&repeats.queueRemainingSends(longPlan.target.queue)===982);
+  const infiniteRow={id:"infinite",text:"continue",repeatRemaining:"unlimited",status:"awaiting-response",submission:{}};
+  const infiniteQueue=[{...infiniteRow},{id:"later",text:"later",repeatRemaining:2}];
+  for(let i=0;i<10005;i++) repeats.consumeCompletedRepeat(infiniteQueue,"infinite");
+  check("Unlimited never decrements or advances to following rows",infiniteQueue.length===2&&infiniteQueue[0].repeatRemaining==="unlimited"&&infiniteQueue[0].status==="pending"&&infiniteQueue[0].submission===null&&repeats.queueRemainingSends(infiniteQueue)===Infinity);
+  const durableInfinite=JSON.parse(JSON.stringify(serializer({queue:[infiniteRow]},"conversation:abcdefgh")));
+  restore(durableInfinite);
+  check("Unlimited round trips through JSON and restore",state.queue[0].repeatRemaining==="unlimited"&&durableInfinite.queue[0].repeatRemaining==="unlimited");
+  const infinitePlan=rollover.planRollover({...carriedSource,queue:[infiniteRow,{id:"later",text:"later",repeatRemaining:2,status:"pending"}]},"t","draft-tab:12");
+  check("rollover preserves Unlimited and inserts one-shot handoff first",infinitePlan.source.queue[0].repeatRemaining===1&&infinitePlan.target.queue[0].kind==="rollover"&&infinitePlan.target.queue[0].repeatRemaining===1&&infinitePlan.target.queue[1].repeatRemaining==="unlimited"&&infinitePlan.target.queue[2].repeatRemaining===2);
+  check("handoff cannot become Unlimited",repeats.queueRemainingSends([{...infiniteRow,kind:"rollover"}])===1&&serializer({queue:[{...infiniteRow,kind:"rollover"}]},"conversation:abcdefgh").queue[0].repeatRemaining===1);
+  check("normal queue waits have no time deadline; scheduled send remains bounded",content.includes("waitUntilReadyBeforeSend(timeoutMs = Infinity")&&content.includes("waitForResponseFinished(submission, timeoutMs = Infinity")&&content.includes("await waitUntilReadyBeforeSend(15000)"));
   const clickedAt=transferJournal.createdAt+100;
   check("recent native click can return a blank allocated same-project chat to project draft",rollover.canRecoverBlankRolloverRoute(transferJournal,"/g/"+projectId+"/c/ijklmnop",clickedAt,clickedAt+1000));
-  check("no fallback to source, unrelated project, stale click or unverified native action",!rollover.canRecoverBlankRolloverRoute(transferJournal,transferJournal.sourcePath,clickedAt,clickedAt+1000)&&!rollover.canRecoverBlankRolloverRoute(transferJournal,"/g/g-p-other/c/ijklmnop",clickedAt,clickedAt+1000)&&!rollover.canRecoverBlankRolloverRoute(transferJournal,"/g/"+projectId+"/c/ijklmnop",clickedAt,clickedAt+31000)&&!rollover.canRecoverBlankRolloverRoute(transferJournal,"/g/"+projectId+"/c/ijklmnop",0,clickedAt+1000));
+  check("fallback after long suspension is allowed only for a verified navigation intent and project",!rollover.canRecoverBlankRolloverRoute(transferJournal,transferJournal.sourcePath,clickedAt,clickedAt+1000)&&!rollover.canRecoverBlankRolloverRoute(transferJournal,"/g/g-p-other/c/ijklmnop",clickedAt,clickedAt+1000)&&rollover.canRecoverBlankRolloverRoute(transferJournal,"/g/"+projectId+"/c/ijklmnop",clickedAt,clickedAt+86400000)&&!rollover.canRecoverBlankRolloverRoute(transferJournal,"/g/"+projectId+"/c/ijklmnop",0,clickedAt+1000));
   const durableMarker={...transferJournal,acceptedUserKey:"user:id:accepted:8:fixture"};
   const staged=serializer({queue:[{id:"r",text:"continue",repeatRemaining:100}],newConversationMessage:"handoff",rolloverDraft:durableMarker},"draft-tab:12");
   check("draft recovery marker and configuration survive serialization",staged.rolloverDraft.id===durableMarker.id&&staged.newConversationMessage==="handoff"&&staged.queue[0].repeatRemaining===100&&serializer(staged,"conversation:ijklmnop").rolloverDraft===null);

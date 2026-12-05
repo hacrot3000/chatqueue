@@ -23,7 +23,7 @@ Prepare prompts once and let ChatQueue submit them through the existing ChatGPT 
 | --- | --- |
 | Sequential message queue | Submit one prompt at a time after conservative completion checks. |
 | Configurable queue capacity | Default 10 entries; configurable from 1 to 500 per conversation. |
-| Repeated messages | Set 1–1,000 remaining sends per entry without duplicating its text. |
+| Repeated messages | Set 1–1,000 remaining sends or Unlimited per entry without duplicating its text. |
 | Queue start time | Delay the beginning of the entire queue until a selected local date and time. |
 | One-time scheduled send | Schedule a single prompt separately using Firefox background alarms. |
 | Automatic conversation handoff | Detect the conversation-length warning, open a new chat in the verified Project, submit a configured handoff prompt, and continue unsent work. |
@@ -120,7 +120,7 @@ The extension waits for a response to complete before processing the next prompt
 
 Open Queue Manager and adjust **Repeat remaining** using the minus/plus buttons or the numeric input. The default is 1; enter any integer from 1 to 1,000. Changes are saved automatically; direct numeric input commits when changed, on Enter, or when leaving the field. No Save button is needed.
 
-For example, queue `Continue` once and set its repeat count to `100`. This represents 100 sequential sends in one queue slot. Each confirmed completed attempt reduces the count by one; subsequent entries wait until the repetitions finish.
+For example, queue `Continue` once and set its repeat count to `100`. This represents 100 sequential sends in one queue slot. Each confirmed completed attempt reduces the count by one; subsequent entries wait until the repetitions finish. Select **∞** for Unlimited, which remains at the head until stopped, deleted when stopped, or changed to a finite count. Click Unlimited again to return to 1 remaining send. Unlimited survives reloads and conversation rollover; the handoff is always sent once before the repeated message. Regular queue readiness and response-completion waits have no elapsed-time deadline. Technical send acknowledgement, scheduled sends, and lease checks retain their own safety bounds.
 
 The count includes the current in-progress attempt. Unconfirmed submissions are not automatically replayed. Repetitions not yet attempted can move to a new conversation during handoff. The automatically generated rollover entry itself is single-shot.
 

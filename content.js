@@ -404,11 +404,20 @@
   }
 
   function normalizeRepeatRemaining(value) {
+    // Persist a JSON-safe sentinel; Infinity is only used for display math.
+    if (value==="unlimited") return "unlimited";
     return Number.isSafeInteger(value) && value >= 1 ? Math.min(1000,value) : 1;
   }
 
   function queueRemainingSends(queue) {
-    return queue.reduce((sum,item)=>sum+(item.kind==="rollover"?1:normalizeRepeatRemaining(item.repeatRemaining)),0);
+    return queue.reduce((sum,item)=>{
+      const remaining=item.kind==="rollover"?1:normalizeRepeatRemaining(item.repeatRemaining);
+      return sum+(remaining==="unlimited"?Infinity:remaining);
+    },0);
+  }
+
+  function formatSendCount(value) {
+    return value===Infinity?"∞":String(value);
   }
 
   // Count includes the current attempt while awaiting its response.
@@ -419,7 +428,7 @@
     const remaining=item.kind==="rollover"?1:normalizeRepeatRemaining(item.repeatRemaining);
     if (remaining===1) queue.splice(index,1);
     else {
-      item.repeatRemaining=remaining-1;
+      item.repeatRemaining=remaining==="unlimited"?"unlimited":remaining-1;
       item.status="pending";
       item.submission=null;
     }
@@ -2445,10 +2454,16 @@
       number.type="number";number.min="1";number.max="1000";number.step="1";
       number.dataset.cqsRepeatInput="1";
       number.setAttribute("aria-label",tr("剩餘發送次數","Remaining sends"));
-      number.value=String(item.kind==="rollover"?1:normalizeRepeatRemaining(item.repeatRemaining));
+      const remaining=item.kind==="rollover"?1:normalizeRepeatRemaining(item.repeatRemaining);
+      number.value=remaining==="unlimited"?"":String(remaining);
+      number.placeholder=remaining==="unlimited"?"∞":"";
+      const unlimited=makeActionButton("∞","repeat-unlimited");
+      unlimited.setAttribute("aria-label",tr("無限重複","Unlimited repeat"));
+      unlimited.title=tr("切換無限重複；再次按下恢復為 1 次","Toggle Unlimited repeat; click again to return to 1 remaining send");
+      unlimited.setAttribute("aria-pressed",String(remaining==="unlimited"));
       const plus=makeActionButton("+","repeat-plus");
       plus.setAttribute("aria-label",tr("增加次數","Increase repeat count"));
-      repeat.append(label,minus,number,plus);
+      repeat.append(label,minus,number,plus,unlimited);
       body.appendChild(textarea);
       body.appendChild(repeat);
       body.appendChild(actions);
@@ -2652,23 +2667,34 @@
       if (!item || !input) continue;
       const value=item.kind==="rollover"?1:normalizeRepeatRemaining(item.repeatRemaining);
       const enabled=canEditRepeat(item);
-      if (!input.matches(":focus")) input.value=String(value);
-      input.disabled=!enabled;
-      card.querySelector("[data-cqs-action='repeat-minus']").disabled=!enabled||value<=1;
-      card.querySelector("[data-cqs-action='repeat-plus']").disabled=!enabled||value>=1000;
+      const infinite=value==="unlimited";
+      if (!input.matches(":focus") || infinite) input.value=infinite?"":String(value);
+      input.placeholder=infinite?"∞":"";
+      input.disabled=!enabled||infinite;
+      card.querySelector("[data-cqs-action='repeat-minus']").disabled=!enabled||infinite||value<=1;
+      card.querySelector("[data-cqs-action='repeat-plus']").disabled=!enabled||infinite||value>=1000;
+      const toggle=card.querySelector("[data-cqs-action='repeat-unlimited']");
+      if (toggle) {
+        toggle.disabled=!enabled;
+        toggle.textContent=infinite?"Unlimited":"∞";
+        toggle.setAttribute("aria-pressed",String(infinite));
+      }
     }
   }
 
   async function changeItemRepeat(id,value,isDelta) {
     let item=state.queue.find(x=>x.id===id);
     if (!canEditRepeat(item)) {renderUi();return;}
-    if (!Number.isSafeInteger(value) || (!isDelta && (value<1||value>1000))) {
+    const toggleUnlimited=!isDelta && value==="toggle-unlimited";
+    if (!toggleUnlimited && (!Number.isSafeInteger(value) || (!isDelta && (value<1||value>1000)))) {
       markManagerDirty();renderUi();
       showToast(tr("請輸入 1 至 1000 次","Enter a repeat count from 1 to 1000."));
       return;
     }
     const apply=target=>{
-      target.repeatRemaining=normalizeRepeatRemaining(isDelta?normalizeRepeatRemaining(target.repeatRemaining)+value:value);
+      const current=normalizeRepeatRemaining(target.repeatRemaining);
+      if (toggleUnlimited) target.repeatRemaining=current==="unlimited"?1:"unlimited";
+      else if (!isDelta || current!=="unlimited") target.repeatRemaining=normalizeRepeatRemaining(isDelta?current+value:value);
       syncRunTotal();
     };
     const scope=state.scopeKey;
@@ -2734,17 +2760,17 @@
     const remainingSends=queueRemainingSends(state.queue);
     const runCurrent = getRunCurrentIndex();
     setTextIfChanged(count, state.running
-      ? `${runCurrent}/${runTotal}`
+      ? `${runCurrent}/${formatSendCount(runTotal)}`
       : hasQueue && hasScheduled
         ? tr("佇列 {queue} · 定時 {scheduled}", "Queue {queue} · Scheduled {scheduled}", { queue: state.queue.length, scheduled: state.scheduleItems.length })
         : hasScheduled
           ? tr("定時 {count}", "Scheduled {count}", { count: state.scheduleItems.length })
           : tr("佇列 {count}", "Queue {count}", { count: state.queue.length }));
-    if (!state.running && remainingSends>state.queue.length) setTextIfChanged(count,count.textContent+" · "+remainingSends+" sends");
+    if (!state.running && remainingSends>state.queue.length) setTextIfChanged(count,count.textContent+" · "+formatSendCount(remainingSends)+" sends");
 
     if (state.running) {
       const statusText = getQueueStatusText(state.queue[0]?.status) + (state.queueWaitReason ? " [" + state.queueWaitReason + "]" : "");
-      setTextIfChanged(preview, `${statusText} ${runCurrent}/${runTotal}：${shorten(state.queue[0]?.text || "")}`);
+      setTextIfChanged(preview, `${statusText} ${runCurrent}/${formatSendCount(runTotal)}：${shorten(state.queue[0]?.text || "")}`);
     } else if (hasQueue) {
       if (state.storageFault) {
         setTextIfChanged(preview, "Extension storage failed — copy unsaved messages before reload");
@@ -2804,12 +2830,12 @@
         ? tr(
           "{current}/{total} · 佇列 {count}/{max} · 定時 {scheduled}",
           "{current}/{total} · Queue {count}/{max} · Scheduled {scheduled}",
-          { current: getRunCurrentIndex(), total: getRunTotal(), count: state.queue.length, max: state.maxQueue, scheduled: state.scheduleItems.length },
+          { current: getRunCurrentIndex(), total: formatSendCount(getRunTotal()), count: state.queue.length, max: state.maxQueue, scheduled: state.scheduleItems.length },
         )
         : state.scheduleItems.length
           ? tr("佇列 {count}/{max} · 定時 {scheduled}", "Queue {count}/{max} · Scheduled {scheduled}", { count: state.queue.length, max: state.maxQueue, scheduled: state.scheduleItems.length })
           : `${state.queue.length}/${state.maxQueue}`);
-      if (remainingSends>state.queue.length) setTextIfChanged(managerCount,managerCount.textContent+" · "+remainingSends+" sends remaining");
+      if (remainingSends>state.queue.length) setTextIfChanged(managerCount,managerCount.textContent+" · "+formatSendCount(remainingSends)+" sends remaining");
     }
 
     for (const root of [bar,manager]) {
@@ -2852,7 +2878,7 @@
     const preview = bar?.querySelector("[data-cqs-preview-text]");
     if (!preview) return;
     if (state.running) {
-      setTextIfChanged(preview, `${getQueueStatusText(state.queue[0]?.status)} ${getRunCurrentIndex()}/${getRunTotal()}：${shorten(state.queue[0]?.text || "")}`);
+      setTextIfChanged(preview, `${getQueueStatusText(state.queue[0]?.status)} ${getRunCurrentIndex()}/${formatSendCount(getRunTotal())}：${shorten(state.queue[0]?.text || "")}`);
     } else if (state.queue.length) {
       if (state.queueStartAt > 0) { renderUi(); return; }
       const prefix = state.pausedReason === "error" ? tr("發送暫停，請重試", "Sending paused. Retry") : state.pausedReason === "stopped" ? tr("已停止後續發送", "Future sending stopped") : tr("下一則", "Next");
@@ -2933,6 +2959,10 @@
       return;
     }
 
+    if (action === "repeat-unlimited") {
+      await changeItemRepeat(getItemIdFromAction(actionEl),"toggle-unlimited",false);
+      return;
+    }
     if (action === "repeat-minus" || action === "repeat-plus") {
       await changeItemRepeat(getItemIdFromAction(actionEl),action==="repeat-plus"?1:-1,true);
       return;
@@ -3330,7 +3360,7 @@
   function canFallbackToProject(journal,path,now=Date.now()) {
     const segment=projectSegment(path);
     return Boolean(validRolloverJournal(journal) && journal.navigationIntent===true && !journal.fallbackAt
-      && now-journal.createdAt>=0 && now-journal.createdAt<=10*60*1000
+      && journal.createdAt<=now+60000
       && path!==journal.sourcePath && !/\/c\/[A-Za-z0-9_-]{8,}(?:\/|$)/.test(path)
       && !isVerifiedProjectDraft(path,journal.project)
       && (sameProject(segment,journal.project) || (!segment && path==="/")));
@@ -3349,7 +3379,7 @@
         // Preserve only the possibly submitted attempt in the source; all
         // never-attempted repetitions travel with the continuation.
         retained.push({...item,repeatRemaining:1,status:"uncertain",submission:null});
-        if (remaining>1) pending.push({...item,id:item.id+"-rollover-"+id,repeatRemaining:remaining-1,status:"pending",submission:null});
+        if (remaining==="unlimited" || remaining>1) pending.push({...item,id:item.id+"-rollover-"+id,repeatRemaining:remaining==="unlimited"?"unlimited":remaining-1,status:"pending",submission:null});
       } else pending.push({...item,repeatRemaining:remaining,status:"pending",submission:null});
     }
     return {
@@ -3366,11 +3396,11 @@
   }
 
   // A native click can allocate a blank chat ID immediately. Never merge into
-  // that ID; only return to the original verified project draft after a recent
+  // that ID; only return to the original verified project draft after an
   // observed click, and only while the target remains genuinely empty.
   function canRecoverBlankRolloverRoute(journal,path,clickedAt,now=Date.now()) {
     return Boolean(validRolloverJournal(journal) && journal.navigationIntent===true && !journal.fallbackAt
-      && Number.isFinite(clickedAt) && clickedAt>=journal.createdAt && now-clickedAt>=0 && now-clickedAt<=30000
+      && Number.isFinite(clickedAt) && clickedAt>=journal.createdAt && clickedAt<=now+60000
       && path!==journal.sourcePath && sameProject(projectFromConversationPath(path),journal.project));
   }
 
@@ -3987,7 +4017,7 @@
         version: (firefoxApi || chromeApi)?.runtime?.getManifest?.().version || "unknown",
         trigger, reason: reason || "unknown", phase: phase || "unknown",
         waitMs: state.queueWaitSince ? Date.now() - state.queueWaitSince : 0,
-        queue: { count: state.queue.length, remainingSends: queueRemainingSends(state.queue), running: state.running, pausedReason: state.pausedReason,
+        queue: { count: state.queue.length, remainingSends: queueRemainingSends(state.queue)===Infinity?"unlimited":queueRemainingSends(state.queue), running: state.running, pausedReason: state.pausedReason,
           startScheduled: state.queueStartAt > 0, startPending: queueStartPending(),
           status: state.queue[0]?.status || "", failureCode: safeFailureCode(state.lastFailureCode), scheduled: state.scheduledSendActive,
           scopeMatches: state.scopeKey === getScopeKeyForLocation(), hasLease: Boolean(state.leaseToken),
@@ -4083,7 +4113,7 @@
     console.info("[CQS] queue readiness: " + phase + " / " + (reason || "ready"));
   }
 
-  async function waitUntilReadyBeforeSend(timeoutMs = 30 * 60 * 1000, preparedItem = null) {
+  async function waitUntilReadyBeforeSend(timeoutMs = Infinity, preparedItem = null) {
     const start = Date.now();
     let stableTicks = 0;
     let lastSignature = "";
@@ -4448,7 +4478,7 @@
     throw new Error(tr("訊息沒有成功送出，已保留在佇列中。請確認 ChatGPT 送出按鈕可用後再重試。", "The message was not sent and remains in the queue. Make sure ChatGPT's send button is available, then retry."));
   }
 
-  async function waitForResponseFinished(submission, timeoutMs = 30 * 60 * 1000) {
+  async function waitForResponseFinished(submission, timeoutMs = Infinity) {
     const start = Date.now();
     let stableIdleTicks = 0;
     let assistantProgressSeen = false;
@@ -4456,7 +4486,8 @@
 
     while (Date.now() - start < timeoutMs) {
       if (state.activeRunScope && getScopeKeyForLocation() !== state.activeRunScope) state.abort = true;
-      if (state.abort) return false;
+      if (state.abort || state.rolloverJournal?.id) return false;
+      if (state.storageFault) throw new Error("Extension storage unavailable; queue paused");
       throwIfConversationLimit();
 
       responseMonitorTick();
