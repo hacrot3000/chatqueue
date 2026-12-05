@@ -380,12 +380,12 @@ async function runChecks(read, URLCtor = URL) {
   check("pre-click marker survives restore without becoming ambiguous",state.queue[0].status==="prepared"&&state.queue[0].submission.prepared===true);
   restore({queue:[{id:"bad",text:"handoff",status:"prepared"}]});
   check("unproven prepared marker is not trusted",state.queue[0].status==="pending");
-  const preparedCode=extract(content,"  function ownsPreparedComposer(","  function makeSubmissionSnapshot(");
+  const preparedCode=extract(content,"  function preparedViewMatches(","  function makeSubmissionSnapshot(");
   const ps={scopeKey:"conversation:abcdefgh",path:"/g/g-p-test/c/abcdefgh",userKeyBefore:"old",assistantSignatureBefore:"assistant",prepared:true};
   const pi={status:"prepared",text:"handoff",submission:ps};
   function preparedFixture({draft="handoff",scope=ps.scopeKey,path=ps.path,key="old",sig="assistant",body="handoff",accepted=true}={}) {
-    const user={closest:()=>accepted?{}:null,getAttribute:()=>null,querySelector:()=>({innerText:body})};
-    return new Function("getScopeKeyForLocation","location","getTurnIdentity","getLatestUserTurn","getLastAssistantSignature","normalizeText","getComposerText","isDraftScope","isConversationScope","sameProject","projectSegment","projectFromConversationPath",preparedCode+";return {ownsPreparedComposer,preparedSubmissionAccepted};")(()=>scope,{pathname:path},()=>key,()=>user,()=>sig,v=>String(v||"").trim(),()=>draft,v=>v.startsWith("draft-tab:"),v=>v.startsWith("conversation:"),(a,b)=>a&&a===b,()=> "g-p-test",()=> "g-p-test");
+    const user={closest:()=>accepted?{}:null,getAttribute:()=>null,querySelector:selector=>selector==="[data-message-id]"?null:{innerText:body}};
+    return new Function("getScopeKeyForLocation","location","getTurnIdentity","getLatestUserTurn","getLastAssistantSignature","normalizeText","getComposerText","isDraftScope","isConversationScope","sameProject","projectSegment","projectFromConversationPath",preparedCode+";return {preparedViewMatches,ownsPreparedComposer,preparedSubmissionAccepted};")(()=>scope,{pathname:path},()=>key,()=>user,()=>sig,v=>String(v||"").trim(),()=>draft,v=>v.startsWith("draft-tab:"),v=>v.startsWith("conversation:"),(a,b)=>a&&a===b,()=> "g-p-test",()=> "g-p-test");
   }
   check("only exact persisted prepared draft is owned",preparedFixture().ownsPreparedComposer(pi)&&!preparedFixture({draft:"user draft"}).ownsPreparedComposer(pi)&&!preparedFixture().ownsPreparedComposer({...pi,status:"pending"}));
   check("changed path or turn prevents prepared send",!preparedFixture({path:"/c/another"}).ownsPreparedComposer(pi)&&!preparedFixture({key:"new"}).ownsPreparedComposer(pi));
@@ -399,6 +399,36 @@ async function runChecks(read, URLCtor = URL) {
   check("paused length-limit rollover is retried automatically",content.includes('state.lastFailureCode==="conversation-length-limit" && !state.rolloverId')&&content.includes("state.rolloverRetryAt=Date.now()+10000"));
   check("prepared marker is durable before insertion and actual click",content.indexOf('item.status="prepared";\n      item.submission=snapshot;')<content.indexOf("setComposerText(item.text);")&&content.includes('item.status="uncertain";\n      send.click();'));
   check("manual prepared send recovery saves under live lease",content.includes("async function recoverPreparedAfterManualSend()")&&content.includes("!preparedSubmissionAccepted(item)"));
+  check("cleared prepared prompt may only be reinserted in the unchanged original view",preparedFixture({draft:""}).preparedViewMatches(pi)&&!preparedFixture({draft:"",key:"new"}).preparedViewMatches(pi));
+  check("pre-click marker cannot authorize edited queue text",content.includes('textarea.disabled = item.status==="prepared"')&&content.includes('if (!item || item.status==="prepared") return;'));
+  check("queue click does not fall back to a second Enter on delayed confirmation",content.includes('if (snapshot.prepared!==true && normalizeText(getComposerText()) === normalizeText(expectedText))'));
+  check("click rechecks local lease after durable marker",content.includes('state.leaseExpiresAt<=Date.now()) {\n        markLeaseInterrupted("lease-lost");'));
+  // Execute actual sendOne with a remounted Send control, not just static text.
+  const sendSource=extract(content,"  async function adoptPreparedSubmission(","  function removeQueueItemById(");
+  let composerText="",liveButton,clicks=0,staleClicks=0,insertions=0,writes=[];
+  const mockState={leaseToken:"token",leaseScope:ps.scopeKey,leaseExpiresAt:Date.now()+180000};
+  const item={id:"handoff",text:"handoff",status:"pending",kind:"rollover"};
+  const snapshot={...ps,prepared:false};
+  liveButton={isConnected:true,click:()=>{staleClicks++;}};
+  const ctx={
+    state:mockState,throwIfConversationLimit:()=>{},preparedSubmissionAccepted:()=>false,
+    storageSet:async()=>{writes.push({status:item.status,prepared:item.submission?.prepared});return true;},
+    renderUi:()=>{},waitFor:async fn=>{const result=fn();if(!result)throw Error("fixture wait");return result;},
+    getComposerInput:()=>({}),waitUntilReadyBeforeSend:async()=>{},throwIfAborted:()=>{},
+    makeSubmissionSnapshot:()=>({...snapshot}),ownsPreparedComposer:()=>composerText==="handoff",
+    preparedViewMatches:()=>true,normalizeText:v=>String(v||"").trim(),getComposerText:()=>composerText,
+    getScopeKeyForLocation:()=>ps.scopeKey,location:{pathname:ps.path},getTurnIdentity:()=>ps.userKeyBefore,
+    getLatestUserTurn:()=>({}),getLastAssistantSignature:()=>ps.assistantSignatureBefore,
+    isConversationReadyToSubmit:()=>true,setComposerText:v=>{composerText=v;insertions++;},
+    wait:async()=>{},getSendButton:()=>liveButton,
+    ensureQueueLeaseBeforeSend:async()=>{liveButton={isConnected:true,click:()=>{clicks++;composerText="";}};},
+    assertReadyForSubmission:()=>{},waitForSubmissionConfirmed:async()=>{},
+    waitForResponseFinished:async()=>true,markLeaseInterrupted:()=>{throw Error("lost");}
+  };
+  const sendFixture=new Function(...Object.keys(ctx),sendSource+";return sendOne;")(...Object.values(ctx));
+  const sendOutcome=await sendFixture(item);
+  check("handoff send uses live remounted button once",sendOutcome.completed&&insertions===1&&clicks===1&&staleClicks===0);
+  check("handoff writes prepared then sending then awaiting-response",writes.some(x=>x.status==="prepared"&&x.prepared)&&writes.some(x=>x.status==="sending")&&writes.at(-1).status==="awaiting-response");
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;

@@ -2178,7 +2178,7 @@
       textarea.value = item.text;
       textarea.placeholder = tr("輸入這一則要發送的訊息", "Enter the message to send");
       textarea.setAttribute("aria-label", tr("第 {index} 則訊息", "Message {index}", { index: index + 1 }));
-      textarea.disabled = state.running && index === 0;
+      textarea.disabled = item.status==="prepared" || (state.running && index === 0);
 
       const actions = document.createElement("div");
       actions.className = "cqs-item-actions";
@@ -2593,7 +2593,7 @@
     if (!textarea) return;
     const id = textarea.closest("[data-cqs-item-id]")?.dataset.cqsItemId;
     const item = state.queue.find((candidate) => candidate.id === id);
-    if (!item) return;
+    if (!item || item.status==="prepared") return;
     item.text = textarea.value;
     storageSet(state);
     updatePreviewFromState();
@@ -3620,13 +3620,16 @@
   }
 
   // A pre-click snapshot belongs only to its queue, scope and unchanged view.
-  function ownsPreparedComposer(item) {
+  function preparedViewMatches(item) {
     const snapshot=item?.submission;
     return Boolean(item?.status==="prepared" && snapshot?.prepared===true
       && snapshot.scopeKey===getScopeKeyForLocation() && snapshot.path===location.pathname
       && getTurnIdentity(getLatestUserTurn(),"user")===snapshot.userKeyBefore
-      && getLastAssistantSignature()===snapshot.assistantSignatureBefore
-      && normalizeText(getComposerText())===normalizeText(item.text));
+      && getLastAssistantSignature()===snapshot.assistantSignatureBefore);
+  }
+
+  function ownsPreparedComposer(item) {
+    return preparedViewMatches(item) && normalizeText(getComposerText())===normalizeText(item.text);
   }
 
   function preparedSubmissionAccepted(item) {
@@ -3710,7 +3713,9 @@
       await wait(250);
     }
 
-    if (normalizeText(getComposerText()) === normalizeText(expectedText)) {
+    // A queue submission with a durable sending marker has already attempted
+    // one click. Do not issue a second Enter while acknowledgement is delayed.
+    if (snapshot.prepared!==true && normalizeText(getComposerText()) === normalizeText(expectedText)) {
       await ensureQueueLeaseBeforeSend(snapshot.scopeKey);
       assertReadyForSubmission(snapshot, expectedText);
       dispatchEnterFallback(input);
@@ -3891,7 +3896,13 @@
     const snapshot=alreadyPrepared?item.submission:makeSubmissionSnapshot();
     if (alreadyPrepared && !ownsPreparedComposer(item)) {
       if (await adoptPreparedSubmission(item)) return {submitted:true,completed:await waitForResponseFinished(item.submission)};
-      throw new Error("Prepared composer changed before submission; review the original prompt before retrying");
+      // A cleared pre-click draft may be reinserted only in its original
+      // unchanged view, never after a new turn or a navigation.
+      if (!preparedViewMatches(item) || normalizeText(getComposerText())) throw new Error("Prepared composer changed before submission; review the original prompt before retrying");
+      await ensureQueueLeaseBeforeSend(snapshot.scopeKey);
+      throwIfAborted();
+      if (!preparedViewMatches(item) || normalizeText(getComposerText()) || !isConversationReadyToSubmit()) throw new Error("ChatGPT's work state changed before submission");
+      setComposerText(item.text);
     }
     if (!alreadyPrepared) {
       if (normalizeText(getComposerText())) throw new Error("Unqueued text is already in the ChatGPT composer");
@@ -3926,6 +3937,10 @@
     let input;
     try {
       assertReadyForSubmission(snapshot,item.text);
+      if (!state.leaseToken || state.leaseScope!==snapshot.scopeKey || state.leaseExpiresAt<=Date.now()) {
+        markLeaseInterrupted("lease-lost");
+        throw new Error("Queue lease lost before submission");
+      }
       input=getComposerInput();
       const send=getSendButton(true);
       if (!send || !input || send.isConnected===false) throw new Error("The send button did not become available");
@@ -4109,7 +4124,14 @@
           state.queue[0].status = "pending";
           state.queue[0].submission = null;
         }
-        reportQueueStopped();
+        // A prepared draft can turn into a conversation on manual Send
+        // before the route monitor runs. Keep a recoverable error, not a
+        // manual Stop, so the new accepted prompt can be reconciled.
+        if (!state.userStopped && state.queue[0]?.status==="prepared" && preparedSubmissionAccepted(state.queue[0])) {
+          failed=true;
+          state.pausedReason="error";
+          state.lastFailureCode="state-changed";
+        } else reportQueueStopped();
       } else {
         failed = true;
         state.lastFailureCode = state.leaseInterrupted ? normalizeLeaseFailure(state.leaseFailure) : classifyQueueError(error, state.queueWaitReason, state.storageFault);
