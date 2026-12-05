@@ -325,3 +325,6 @@ Based on [hacrot3000/chatgpt-queue-sender](https://github.com/hacrot3000/chatgpt
 
 ### Conversation export compatibility (0.9.30)
 Both Markdown and ZIP now prefer the authenticated same-origin ChatGPT conversation endpoint and traverse only the active message branch. Hidden analysis, tool messages and alternate branches are excluded from the transcript. ZIP reuses the same snapshot for attachment discovery. If the internal endpoint is unavailable, incomplete, or contains unsupported visible content, export uses the updated DOM scanner and asks before saving an unverified partial transcript. File download availability still depends on ChatGPT authorization and file lifetime. No new permissions, external services or page-world credential bridges. Live Firefox verification remains necessary.
+
+### High reasoning effort
+The extension selects High through ChatGPT's native reasoning menu on new idle drafts and before queued (including rollover handoff) and scheduled submissions. It verifies the current composer attribute before clicking Send, does not choose Extra High or switch models, and preserves queued messages if a recognized picker cannot be set to High. Legacy layouts without an observed reasoning picker remain compatible. No DOM attribute spoofing or internal model APIs are used.

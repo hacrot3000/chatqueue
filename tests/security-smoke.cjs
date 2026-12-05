@@ -491,7 +491,7 @@ async function runChecks(read, URLCtor = URL) {
     state:mockState,throwIfConversationLimit:()=>{},preparedSubmissionAccepted:()=>false,rememberRolloverAcceptance:()=>{},
     storageSet:async()=>{writes.push({status:item.status,prepared:item.submission?.prepared});return true;},
     renderUi:()=>{},waitFor:async fn=>{const result=fn();if(!result)throw Error("fixture wait");return result;},
-    getComposerInput:()=>({}),waitUntilReadyBeforeSend:async()=>{},throwIfAborted:()=>{},
+    getComposerInput:()=>({}),waitUntilReadyBeforeSend:async()=>{},requireHighReasoningEffort:async()=>{},throwIfAborted:()=>{},
     makeSubmissionSnapshot:()=>({...snapshot}),ownsPreparedComposer:()=>composerText==="handoff",
     preparedViewMatches:()=>true,normalizeText:v=>String(v||"").trim(),getComposerText:()=>composerText,
     getScopeKeyForLocation:()=>ps.scopeKey,location:{pathname:ps.path},getTurnIdentity:()=>ps.userKeyBefore,
@@ -538,6 +538,27 @@ async function runChecks(read, URLCtor = URL) {
   retryError.innerText="Retry";check("generic retry without error is ignored",!retryFn.findErrorRetryEvidence());retryError.innerText="Network error";
   retryTranscript.querySelectorAll=()=>[retryOwner,{}];check("historical Retry button cannot be clicked",!retryFn.findErrorRetryEvidence());retryTranscript.querySelectorAll=()=>[retryOwner];
   retryFn.autoRetry.count=5;retryNow+=100000;retryFn.autoRetryOnError();retryNow+=3000;check("retry exhaustion preserves submitted row",!retryFn.autoRetryOnError()&&retryFn.autoRetry.exhausted&&retryClicks===1);
+
+  const effortSource=extract(content,"  const REASONING_PICKER=","  function isAttachmentPreviewControl(");
+  let effort="medium",effortOpen=false,effortClick=0,effortNow=20000,effortPath="/c/fixture",effortBusy=false,effortDraft="",effortPresent=true,effortDisabled=false;
+  const option=(label,disabled=false)=>({innerText:label,textContent:label,childElementCount:0,isConnected:true,getAttribute:k=>k==="data-disabled"&&disabled?"":null,closest:()=>effortMenu,querySelectorAll:()=>[],click:()=>{effortClick++;effort="high";effortOpen=false;}});
+  const mediumOption=option("Medium"),highOption=option("High"),extraOption=option("Extra High");
+  let effortOptions=[mediumOption,highOption,extraOption];
+  const effortMenu={id:"fixture-menu",getAttribute:()=>null,querySelectorAll:()=>effortOptions,dispatchEvent:()=>{effortOpen=false;}};
+  const effortPicker={id:"picker",isConnected:true,getAttribute:k=>k==="data-selected-reasoning-effort"?effort:k==="aria-expanded"?String(effortOpen):k==="aria-controls"?"fixture-menu":null,dispatchEvent:()=>{effortOpen=true},click:()=>{effortOpen=true}};
+  const effortRoot={querySelectorAll:()=>effortPresent?[effortPicker]:[]};
+  const effortState={};
+  const effortContext={state:effortState,location:{get pathname(){return effortPath;}},getScopeKeyForLocation:()=>effortPath,document:{querySelectorAll:()=>effortOpen?[effortMenu]:[],querySelector:()=>null},getComposerInput:()=>({closest:()=>effortRoot}),getComposerRoot:()=>effortRoot,isVisible:()=>true,isCqsUi:()=>false,isDisabled:n=>n===effortPicker&&effortDisabled,isWorkComposer:()=>false,getTurnIdentity:()=>"user:fixture",getLatestUserTurn:()=>({}),normalizeText:v=>String(v||"").replace(/\s+/g," ").trim(),getComposerText:()=>effortDraft,getNativeStopButton:()=>false,getStreamingIndicator:()=>false,getActiveWorkIndicator:()=>effortBusy,getActiveDictationControl:()=>false,getTranscriptionIndicator:()=>false,findConversationLimitNotice:()=>false,PointerEvent:class{},KeyboardEvent:class{},Date:{now:()=>effortNow},wait:async ms=>{effortNow+=ms}};
+  const effortFn=new Function(...Object.keys(effortContext),effortSource+";return {ensureHighReasoningEffort,reasoningReady,findHighReasoningOption,reasoningEffortStatus,requireHighReasoningEffort};")(...Object.values(effortContext));
+  check("native High only, never Extra High",effortFn.findHighReasoningOption(effortMenu)===highOption);
+  check("Medium is changed to High through native menu and verified",await effortFn.ensureHighReasoningEffort()&&effortClick===1&&effortFn.reasoningReady());
+  check("already High does not open the menu",await effortFn.ensureHighReasoningEffort()&&effortClick===1&&!effortOpen);
+  effort="medium";effortBusy=true;check("active work prevents reasoning selection",!await effortFn.ensureHighReasoningEffort()&&effortClick===1);effortBusy=false;
+  effortOptions=[mediumOption,extraOption];check("missing High never chooses another effort",!await effortFn.ensureHighReasoningEffort()&&effortClick===1&&!effortOpen);
+  effortOptions=[option("High",true),extraOption];check("disabled High never clicked",!await effortFn.ensureHighReasoningEffort()&&effortClick===1);
+  effortPresent=false;check("remounted or missing known picker is not considered ready",effortFn.reasoningEffortStatus()==="unavailable"&&!effortFn.reasoningReady());effortPresent=true;
+  effortOptions=[highOption];effortDisabled=true;let effortFailed=false;try{await effortFn.requireHighReasoningEffort()}catch(e){effortFailed=/High reasoning effort/.test(e.message)}check("unverified High prevents automated send",effortFailed);effortDisabled=false;
+  check("queued and scheduled sends verify High before final native click",content.includes("await requireHighReasoningEffort();")&&content.includes('if (!reasoningReady()) throw new Error("High reasoning effort'));
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;

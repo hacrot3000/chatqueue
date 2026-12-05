@@ -1623,6 +1623,130 @@
     return send?.closest("form") || input?.closest("[data-testid]") || send?.parentElement || null;
   }
 
+  // User preference: use the native High reasoning effort, not a DOM
+  // attribute rewrite or an internal API. Never select a different model.
+  const REASONING_PICKER="[data-composer-model-picker] button[data-composer-navigation-target='reasoning'][data-selected-reasoning-effort]";
+  const reasoningPreference={seen:false,pending:null,lastIdleAttempt:0};
+  function getReasoningPicker() {
+    const input=getComposerInput(),root=getComposerRoot();
+    const form=input?.closest("form");
+    const candidates=[...new Set([...(root?.querySelectorAll(REASONING_PICKER)||[]),...(form?.querySelectorAll(REASONING_PICKER)||[])])]
+      .filter(n=>isVisible(n)&&!isCqsUi(n)&&n.isConnected!==false);
+    if (candidates.length!==1) return null;
+    reasoningPreference.seen=true;
+    return candidates[0];
+  }
+  function reasoningEffortStatus() {
+    const picker=getReasoningPicker();
+    if (picker) return picker.getAttribute("data-selected-reasoning-effort")==="high"?"high":"not-high";
+    // Do not break legacy layouts or Work mode with no reasoning control.
+    // After observing the native picker, a transient missing control in Chat
+    // is not positive evidence of High.
+    return reasoningPreference.seen && !isWorkComposer(getComposerInput())?"unavailable":"unsupported";
+  }
+  function reasoningReady() {
+    return ["high","unsupported"].includes(reasoningEffortStatus());
+  }
+  function visibleReasoningMenus() {
+    return [...document.querySelectorAll("[role='menu']")].filter(n=>isVisible(n)&&!isCqsUi(n));
+  }
+  function ownedReasoningMenu(picker,before) {
+    if (!picker || picker.getAttribute("aria-expanded")!=="true") return null;
+    const menus=visibleReasoningMenus().filter(n=>!before.includes(n));
+    const controls=picker.getAttribute("aria-controls"),id=picker.id;
+    const linked=menus.filter(n=>(controls&&n.id===controls)||(id&&String(n.getAttribute("aria-labelledby")||"").split(/\s+/).includes(id)));
+    return linked.length===1?linked[0]:linked.length===0&&menus.length===1?menus[0]:null;
+  }
+  function findHighReasoningOption(menu) {
+    if (!menu) return null;
+    const choices=[...menu.querySelectorAll("[role='menuitemradio'],[role='menuitem'],[role='option']")].filter(n=>{
+      if (!isVisible(n)||isCqsUi(n)||isDisabled(n)||n.isConnected===false||n.getAttribute("data-disabled")!==null||n.closest("[role='menu']")!==menu) return false;
+      // The item may have a description. Only its explicit effort value,
+      // accessible label, or first label line/leaf can identify High.
+      const effort=n.getAttribute("data-reasoning-effort");
+      if (effort!==null) return effort==="high";
+      const label=normalizeText(n.getAttribute("aria-label"));
+      if (label) return /^high$/i.test(label);
+      const line=String(n.innerText||"").split(/\r?\n/).map(normalizeText).find(Boolean);
+      if (line && /^high$/i.test(line)) return true;
+      if (/^high$/i.test(normalizeText(n.textContent))) return true;
+      const leaf=[...n.querySelectorAll("span,div")].find(x=>x.childElementCount===0&&normalizeText(x.textContent));
+      return Boolean(leaf&&/^high$/i.test(normalizeText(leaf.textContent)));
+    });
+    return choices.length===1?choices[0]:null;
+  }
+  async function selectHighReasoningEffort() {
+    const scope=getScopeKeyForLocation(),path=location.pathname;
+    const userKey=getTurnIdentity(getLatestUserTurn(),"user"),draft=normalizeText(getComposerText());
+    const valid=()=>!state.abort&&!state.storageFault&&!state.scopeSwitching
+      && scope===getScopeKeyForLocation()&&path===location.pathname
+      && userKey===getTurnIdentity(getLatestUserTurn(),"user")&&draft===normalizeText(getComposerText())
+      && !getNativeStopButton()&&!getStreamingIndicator()&&!getActiveWorkIndicator()
+      && !getActiveDictationControl()&&!getTranscriptionIndicator()&&!findConversationLimitNotice();
+    let picker=getReasoningPicker();
+    if (!picker || reasoningReady()) return reasoningReady();
+    if (!valid()||isDisabled(picker)||picker.getAttribute("aria-expanded")==="true") return false;
+    const before=visibleReasoningMenus();
+    if (before.length || document.querySelector("[role='dialog'][aria-modal='true'],[role='alertdialog']")) return false;
+    let opened=false;
+    try {
+      // Radix menu triggers may open on pointerdown rather than click.
+      picker.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true,cancelable:true,button:0,buttons:1,pointerId:1,pointerType:"mouse",isPrimary:true}));
+      await wait(120);
+      if (!valid()) return false;
+      if (getReasoningPicker()===picker && picker.getAttribute("aria-expanded")!=="true" && !visibleReasoningMenus().length) picker.click();
+      const start=Date.now();
+      while (Date.now()-start<3000) {
+        if (!valid()||getReasoningPicker()!==picker) return reasoningReady();
+        const menu=ownedReasoningMenu(picker,before);
+        if (menu) {
+          opened=true;
+          const high=findHighReasoningOption(menu);
+          if (high) {
+            high.click();
+            const verified=Date.now();
+            while (Date.now()-verified<3000) {
+              if (!valid()) return false;
+              if (reasoningEffortStatus()==="high") {
+                await wait(180);
+                return valid()&&reasoningEffortStatus()==="high";
+              }
+              await wait(120);
+            }
+            return false;
+          }
+        }
+        await wait(120);
+      }
+      return false;
+    } finally {
+      // Close only the menu opened by this operation; never dismiss a user's
+      // dialog or another conversation's menu after a navigation.
+      if (valid() && getReasoningPicker()===picker && ownedReasoningMenu(picker,before)) {
+        const menu=ownedReasoningMenu(picker,before);
+        menu.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",code:"Escape",bubbles:true,cancelable:true}));
+      }
+    }
+  }
+  async function ensureHighReasoningEffort() {
+    if (reasoningPreference.pending) await reasoningPreference.pending;
+    if (reasoningReady()) return true;
+    if (reasoningPreference.pending) return reasoningPreference.pending;
+    const task=selectHighReasoningEffort().catch(()=>false);
+    reasoningPreference.pending=task;
+    try {return await task;} finally {if(reasoningPreference.pending===task) reasoningPreference.pending=null;}
+  }
+  async function requireHighReasoningEffort() {
+    if (!(await ensureHighReasoningEffort()) || !reasoningReady()) throw new Error("High reasoning effort could not be confirmed; queue and draft preserved.");
+  }
+  function maintainHighOnNewDraft() {
+    if (!state.initialized||state.running||state.scheduledSendActive||state.scopeSwitching||state.rolloverRecovering||state.rolloverId||state.rolloverJournal?.id
+      ||state.queue.length||getConversationId()||normalizeText(getComposerText())||getComposerWaitReason()
+      ||reasoningPreference.pending||Date.now()-reasoningPreference.lastIdleAttempt<15000||reasoningEffortStatus()!=="not-high") return;
+    reasoningPreference.lastIdleAttempt=Date.now();
+    void ensureHighReasoningEffort();
+  }
+
   function isAttachmentPreviewControl(button) {
     if (!button) return false;
     const testid = String(button.dataset?.testid || button.getAttribute?.("data-testid") || "");
@@ -3713,7 +3837,7 @@
   }
 
   function safeFailureCode(value) {
-    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete|background-unavailable|runtime-disconnected|lease-storage-unavailable|lease-migration-wait|owned-by-another-tab|invalid-context|lease-lost|target-owned|lease-invalid-reply|lease-timeout|native-response-error|native-retry-exhausted|native-retry-click)$/.test(String(value || "")) ? String(value) : "";
+    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete|background-unavailable|runtime-disconnected|lease-storage-unavailable|lease-migration-wait|owned-by-another-tab|invalid-context|lease-lost|target-owned|lease-invalid-reply|lease-timeout|native-response-error|native-retry-exhausted|native-retry-click|reasoning-high-unavailable)$/.test(String(value || "")) ? String(value) : "";
   }
 
   function classifyQueueError(error, reason, storageFault = false) {
@@ -3723,6 +3847,7 @@
     if (storageFault) return "storage-unavailable";
     if (/queue lease lost/i.test(message)) return "lease-lost";
     if (/Native response Retry exhausted/i.test(message)) return "native-retry-exhausted";
+    if (/High reasoning effort could not be confirmed/i.test(message)) return "reasoning-high-unavailable";
     if (/completion could not be confirmed/i.test(message)) return safeFailureCode(reason) || "completion-timeout";
     if (/unqueued text|unsent text|already.*composer/i.test(message)) return "composer-draft";
     if (/composer could not be found/i.test(message)) return "composer-timeout";
@@ -3832,6 +3957,7 @@
           streaming: diagnosticAncestry(getStreamingIndicator()), activeWork: diagnosticAncestry(getActiveWorkIndicator()),
           completion: diagnosticAncestry(getAssistantCompletionControl()), nativeRetry: diagnosticAncestry(findErrorRetryButton()),
           nativeRetryAttempts:autoRetry.count, nativeRetryExhausted:autoRetry.exhausted,
+          reasoningEffort:reasoningEffortStatus(),
           latestRole: getLatestConversationRole(),
           counts: getConversationCounts(), currentView: isConversationViewCurrent(),
           latestUser: diagnosticAncestry(getLatestUserTurn()), latestAssistant: diagnosticAncestry(getLatestAssistantTurn()) },
@@ -4202,6 +4328,7 @@
       || !isConversationReadyToSubmit()) {
       throw new Error(tr("ChatGPT 的工作狀態已改變，尚未送出這則訊息。佇列已暫停，請等目前回覆完成後再繼續。", "ChatGPT's work state changed before submission. This message was not sent. The queue is paused; wait for the current response to finish before continuing."));
     }
+    if (!reasoningReady()) throw new Error("High reasoning effort could not be confirmed; queue and draft preserved.");
     if (normalizeText(getComposerText()) !== normalizeText(expectedText)) {
       throw new Error(tr("輸入框內容在送出前已改變，為避免誤送，已保留目前文字並暫停佇列。", "The composer changed before submission. Its current text was preserved and the queue was paused to avoid sending the wrong message."));
     }
@@ -4361,6 +4488,7 @@
         return { ok: false, message: tr("輸入框已有未送出的文字，為避免覆蓋，本次定時發送失敗。", "There is already unsent text in the composer. The scheduled send failed to avoid overwriting it.") };
       }
 
+      await requireHighReasoningEffort();
       const snapshot = makeSubmissionSnapshot();
       const input = setComposerText(text);
       composerInserted = true;
@@ -4370,8 +4498,9 @@
         return { ok: false, message: tr("發送前聊天室或佇列狀態已改變，本次定時發送取消。", "The conversation or queue state changed before submission, so the scheduled send was canceled.") };
       }
 
+      await requireHighReasoningEffort();
       assertReadyForSubmission(snapshot, text);
-      const send = await waitFor(
+      await waitFor(
         () => getSendButton(true),
         10000,
         tr("送出按鈕沒有變成可點擊狀態。", "The send button did not become available."),
@@ -4379,6 +4508,8 @@
       );
       await ensureQueueLeaseBeforeSend(snapshot.scopeKey);
       assertReadyForSubmission(snapshot, text);
+      const send=getSendButton(true);
+      if (!send || send.isConnected===false) throw new Error("The send button did not become available");
       send.click();
       await waitForSubmissionConfirmed(snapshot, text, input);
       return { ok: true, submittedAt: Date.now() };
@@ -4427,6 +4558,7 @@
     }
     await waitFor(() => getComposerInput(), 15000, "The ChatGPT composer could not be found",250);
     await waitUntilReadyBeforeSend(undefined,alreadyPrepared?item:null);
+    await requireHighReasoningEffort();
     throwIfAborted();
     const snapshot=alreadyPrepared?item.submission:makeSubmissionSnapshot();
     if (alreadyPrepared && !ownsPreparedComposer(item)) {
@@ -4469,6 +4601,7 @@
       return isConversationReadyToSubmit() && getSendButton(true);
     },15000,"The send button did not become available",250);
     if (await adoptPreparedSubmission(item)) return {submitted:true,completed:await waitForResponseFinished(item.submission)};
+    await requireHighReasoningEffort();
     await ensureQueueLeaseBeforeSend(snapshot.scopeKey);
     assertReadyForSubmission(snapshot, item.text);
     item.status="sending";
@@ -4868,6 +5001,7 @@
     setInterval(scheduleUiRefresh, 1800);
     setInterval(responseMonitorTick, 650);
     setInterval(autoRetryOnError, 1500);
+    setInterval(maintainHighOnNewDraft, 1500);
     // Local wall-clock gate. Timers may be throttled or suspended; a due
     // queue is rechecked on tab wake, reload and the next tick.
     const checkQueueStart = () => {
