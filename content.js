@@ -33,6 +33,8 @@
     rolloverRecovering: false,
     rolloverBlock: "",
     rolloverNavigationAt: 0,
+    rolloverNavigationAttempts: 0,
+    rolloverRetryAt: 0,
     queueStartEditing: false,
     maxQueue: QUEUE_SETTINGS.defaultLimit,
     running: false,
@@ -446,6 +448,7 @@
               scopeKey: String(submission.scopeKey || normalizedScopeKey),
               submittedAt: Number(submission.submittedAt) || 0,
               path: String(submission.path || ""),
+              prepared: submission.prepared === true,
             }
           : null,
       })),
@@ -492,8 +495,8 @@
             repeatRemaining: item.kind === "rollover" ? 1 : normalizeRepeatRemaining(item.repeatRemaining),
             kind: item.kind === "handoff" || item.kind === "saved-prompt" || item.kind === "rollover" ? item.kind : "",
             promptId: item.kind === "saved-prompt" ? String(item.promptId || "") : "",
-            status: item.status === "awaiting-response" && item.submission ? "awaiting-response" : ["sending", "uncertain"].includes(item.status) ? "uncertain" : "pending",
-            submission: item.status === "awaiting-response" && item.submission ? item.submission : null,
+            status: item.status === "prepared" && item.submission?.prepared === true ? "prepared" : item.status === "awaiting-response" && item.submission ? "awaiting-response" : ["sending", "uncertain"].includes(item.status) ? "uncertain" : "pending",
+            submission: (item.status === "awaiting-response" || (item.status === "prepared" && item.submission?.prepared === true)) && item.submission ? item.submission : null,
           }))
           .filter((item) => item.text.trim())
       : [];
@@ -2275,6 +2278,7 @@
     if (status === "waiting") return tr("等待可送出", "Waiting to send");
     if (status === "awaiting-response" || status === "generating") return tr("等待回覆完成", "Waiting for response");
     if (status === "sending") return tr("正在送出", "Sending");
+    if (status === "prepared") return "Prepared — waiting for Send";
     if (status === "uncertain") return tr("送出狀態未確認", "Submission uncertain");
     return tr("正在處理", "Processing");
   }
@@ -3176,15 +3180,18 @@
 
   async function prepareConversationRollover(scope) {
     const project = projectFromConversationPath(location.pathname);
+    if (!findConversationLimitNotice()) return blockRollover("notice-missing");
     if (!project) return blockRollover("source-project-unverified");
     if (state.tabId < 0) return blockRollover("tab-unavailable");
     if (!state.newConversationMessage.trim()) return blockRollover("handoff-missing");
     if (state.abort || state.storageFault || getScopeKeyForLocation() !== scope) return blockRollover("source-state-changed");
     if (state.rolloverId || state.rolloverJournal?.id) return blockRollover("transfer-already-pending");
     if (state.queue.some(item => item.kind === "rollover")) return blockRollover("handoff-already-pending");
-    if (hasBusyEvidence()) return blockRollover("source-busy");
+    if (rolloverSourceBusy(findConversationLimitNotice())) return blockRollover("source-busy");
     if (normalizeText(getComposerText())) return blockRollover("source-draft");
     state.rolloverBlock = "";
+    state.rolloverNavigationAt=0;
+    state.rolloverNavigationAttempts=0;
     const id = uid();
     const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now(), navigationIntent:true};
     state.rolloverId = id;
@@ -3225,12 +3232,25 @@
     }
   }
 
+  function rolloverSourceBusy(notice) {
+    // A native terminal length alert can coexist with stale work markers.
+    // A real Stop, streaming or dictation signal still blocks navigation.
+    if (getNativeStopButton() || getStreamingIndicator() || getActiveDictationControl() || getTranscriptionIndicator()) return true;
+    return Boolean(hasBusyEvidence() && !(notice?.button && notice.node?.closest("aside[role='alert']")));
+  }
+
   function navigateConversationRollover() {
     const journal = state.rolloverJournal;
-    if (!journal?.id || journal.id !== state.rolloverId || location.pathname !== journal.sourcePath || normalizeText(getComposerText()) || hasBusyEvidence()) return;
+    if (!journal?.id || journal.id !== state.rolloverId || location.pathname !== journal.sourcePath) return;
     const notice = findConversationLimitNotice();
+    if (normalizeText(getComposerText())) return blockRollover("source-draft");
+    if (rolloverSourceBusy(notice)) return blockRollover("source-busy");
     if (!notice) return blockRollover("notice-missing");
-    if (notice.button) { state.rolloverNavigationAt=Date.now(); state.rolloverBlock=""; notice.button.click(); return; }
+    if (notice.button) {
+      if (state.rolloverNavigationAttempts>=3) return blockRollover("navigation-not-confirmed");
+      state.rolloverNavigationAttempts=(state.rolloverNavigationAttempts||0)+1;
+      state.rolloverNavigationAt=Date.now(); state.rolloverBlock=""; notice.button.click(); return;
+    }
     // Only use a same-origin project link actually present on the page.
     const links = [...document.querySelectorAll("a[href]")].filter(a => {
       try { const u=new URL(a.href); return u.origin===location.origin && isVerifiedProjectDraft(u.pathname,journal.project) && isVisible(a) && !isCqsUi(a); } catch (_) { return false; }
@@ -3292,12 +3312,21 @@
   }
 
   async function checkRolloverRecovery() {
-    if (!state.initialized || state.scopeSwitching || state.running || state.runPromise || state.queueStartEditing || state.scheduledSendActive || state.rolloverRecovering || !state.rolloverJournal?.id) return;
+    if (!state.initialized || state.scopeSwitching || state.running || state.runPromise || state.queueStartEditing || state.scheduledSendActive || state.rolloverRecovering || state.storageFault || state.userStopped) return;
     if (state.scopeKey !== getScopeKeyForLocation()) return;
+    if (!state.rolloverJournal?.id) {
+      if (state.pausedReason==="error" && state.lastFailureCode==="conversation-length-limit" && !state.rolloverId
+        && state.newConversationMessage.trim() && !state.queue.some(item=>item.kind==="rollover")
+        && Date.now()>=state.rolloverRetryAt && findConversationLimitNotice() && !rolloverSourceBusy(findConversationLimitNotice()) && !normalizeText(getComposerText())) {
+        state.rolloverRetryAt=Date.now()+10000;
+        await retryConversationRollover();
+      }
+      return;
+    }
     if (state.rolloverId && state.rolloverJournal.id===state.rolloverId && location.pathname===state.rolloverJournal.sourcePath) {
       // A text-only warning can gain its native button later. Retry navigation
       // only once per loaded page, or after an explicit user retry.
-      if (!state.rolloverNavigationAt && findConversationLimitNotice()?.button) navigateConversationRollover();
+      if ((!state.rolloverNavigationAt || Date.now()-state.rolloverNavigationAt>=5000) && state.rolloverNavigationAttempts<3 && findConversationLimitNotice()?.button) navigateConversationRollover();
       return;
     }
     if (await recoverConversationRollover(state.scopeKey)) {requestAutoRun();return;}
@@ -3484,6 +3513,9 @@
           workMode: isWorkComposer(input), workTerminal: Boolean(getCurrentWorkCompletion()),
           lengthNotice: Boolean(limitNotice), lengthButton: Boolean(limitNotice?.button),
           lengthNativeAlert: Boolean(limitNotice?.node?.closest("aside[role='alert']")),
+          preparedHead: state.queue[0]?.status==="prepared",
+          preparedComposerMatches: ownsPreparedComposer(state.queue[0]),
+          rolloverNavigationAttempts: state.rolloverNavigationAttempts,
           rolloverDraftRouteVerified: Boolean(state.rolloverJournal?.id && isVerifiedProjectDraft(location.pathname,state.rolloverJournal.project)),
           rolloverSameProject: Boolean(state.rolloverJournal?.id && sameProject(projectSegment(location.pathname),state.rolloverJournal.project)),
           rolloverGenericHome: location.pathname==="/",
@@ -3552,7 +3584,7 @@
     console.info("[CQS] queue readiness: " + phase + " / " + (reason || "ready"));
   }
 
-  async function waitUntilReadyBeforeSend(timeoutMs = 30 * 60 * 1000) {
+  async function waitUntilReadyBeforeSend(timeoutMs = 30 * 60 * 1000, preparedItem = null) {
     const start = Date.now();
     let stableTicks = 0;
     let lastSignature = "";
@@ -3560,7 +3592,7 @@
     while (Date.now() - start < timeoutMs) {
       throwIfAborted();
       throwIfConversationLimit();
-      if (normalizeText(getComposerText())) {
+      if (normalizeText(getComposerText()) && !ownsPreparedComposer(preparedItem)) {
         throw new Error(tr("偵測到 ChatGPT 輸入框已有未加入的文字。為避免覆蓋，佇列已暫停；請先將該文字加入佇列或清空輸入框後重試。", "Unqueued text is already in the ChatGPT composer. The queue was paused to avoid overwriting it. Queue or clear that text, then retry."));
       }
       responseMonitorTick();
@@ -3585,6 +3617,33 @@
       await wait(650);
     }
     throw new Error(tr("尚未確認 ChatGPT 已完成回覆，佇列已暫停。請確認回覆完成後再繼續。", "ChatGPT response completion could not be confirmed. The queue is paused; confirm the response is finished before continuing."));
+  }
+
+  // A pre-click snapshot belongs only to its queue, scope and unchanged view.
+  function ownsPreparedComposer(item) {
+    const snapshot=item?.submission;
+    return Boolean(item?.status==="prepared" && snapshot?.prepared===true
+      && snapshot.scopeKey===getScopeKeyForLocation() && snapshot.path===location.pathname
+      && getTurnIdentity(getLatestUserTurn(),"user")===snapshot.userKeyBefore
+      && getLastAssistantSignature()===snapshot.assistantSignatureBefore
+      && normalizeText(getComposerText())===normalizeText(item.text));
+  }
+
+  function preparedSubmissionAccepted(item) {
+    const snapshot=item?.submission;
+    if (item?.status!=="prepared" || snapshot?.prepared!==true || normalizeText(getComposerText())) return false;
+    const current=getScopeKeyForLocation();
+    const migrated=isDraftScope(snapshot.scopeKey) && isConversationScope(current)
+      && sameProject(projectSegment(snapshot.path),projectFromConversationPath(location.pathname));
+    if (current!==snapshot.scopeKey && !migrated) return false;
+    if (current===snapshot.scopeKey && location.pathname!==snapshot.path) return false;
+    const user=getLatestUserTurn();
+    if (!user || !(user.closest?.("[data-accepted-prompt-id]") || user.getAttribute?.("data-message-id")
+      || user.querySelector?.("[data-message-id]"))) return false;
+    const key=getTurnIdentity(user,"user");
+    const body=user.querySelector?.("[data-user-message-bubble],[data-markdown-text-style='user-message'],[data-message-author-role='user']") || user;
+    return Boolean(key && key!==snapshot.userKeyBefore
+      && normalizeText(body.innerText || body.textContent || "")===normalizeText(item.text));
   }
 
   function makeSubmissionSnapshot() {
@@ -3799,8 +3858,18 @@
     }
   }
 
+  async function adoptPreparedSubmission(item) {
+    if (!preparedSubmissionAccepted(item)) return false;
+    item.status="awaiting-response";
+    item.submission.prepared=false;
+    if (!(await storageSet(state))) throw new Error("Submission was confirmed but could not be saved; check before retrying");
+    renderUi();
+    return true;
+  }
+
   async function sendOne(item) {
     throwIfConversationLimit();
+    if (item.status==="prepared") await adoptPreparedSubmission(item);
     if (item.status === "awaiting-response" && item.submission) {
       item.status = "awaiting-response";
       storageSet(state);
@@ -3809,38 +3878,66 @@
       return { submitted: true, completed };
     }
 
-    item.status = "waiting";
-    item.submission = null;
-    storageSet(state);
-    renderUi();
-
-    await waitFor(() => getComposerInput(), 15000, tr("找不到 ChatGPT 輸入框。請確認目前在 ChatGPT 對話頁。", "The ChatGPT composer could not be found. Make sure this is a ChatGPT conversation page."), 250);
-    await waitUntilReadyBeforeSend();
-    throwIfAborted();
-
-    const existingDraft = normalizeText(getComposerText());
-    if (existingDraft) {
-      throw new Error(tr("偵測到 ChatGPT 輸入框已有未加入的文字。為避免覆蓋，佇列已暫停；請先將該文字加入佇列或清空輸入框後重試。", "Unqueued text is already in the ChatGPT composer. The queue was paused to avoid overwriting it. Queue or clear that text, then retry."));
+    const alreadyPrepared=item.status==="prepared" && item.submission?.prepared===true;
+    if (!alreadyPrepared) {
+      item.status="waiting";
+      item.submission=null;
+      storageSet(state);
+      renderUi();
     }
-
-    item.status = "sending";
-    if (!(await storageSet(state))) throw new Error("Extension storage unavailable; message not sent");
-    renderUi();
-
-    const snapshot = makeSubmissionSnapshot();
-    const input = setComposerText(item.text);
-    await wait(450);
+    await waitFor(() => getComposerInput(), 15000, "The ChatGPT composer could not be found",250);
+    await waitUntilReadyBeforeSend(undefined,alreadyPrepared?item:null);
     throwIfAborted();
-
-    assertReadyForSubmission(snapshot, item.text);
-    const send = await waitFor(() => getSendButton(true), 15000, tr("送出按鈕沒有變成可點擊。請確認帳號沒有達到使用限制，或頁面不是正在產生回覆。", "The send button did not become available. Check account limits and make sure ChatGPT is not still generating a response."), 250);
+    const snapshot=alreadyPrepared?item.submission:makeSubmissionSnapshot();
+    if (alreadyPrepared && !ownsPreparedComposer(item)) {
+      if (await adoptPreparedSubmission(item)) return {submitted:true,completed:await waitForResponseFinished(item.submission)};
+      throw new Error("Prepared composer changed before submission; review the original prompt before retrying");
+    }
+    if (!alreadyPrepared) {
+      if (normalizeText(getComposerText())) throw new Error("Unqueued text is already in the ChatGPT composer");
+      snapshot.prepared=true;
+      item.status="prepared";
+      item.submission=snapshot;
+      if (!(await storageSet(state))) throw new Error("Extension storage unavailable; message not sent");
+      throwIfAborted();
+      if (normalizeText(getComposerText()) || getScopeKeyForLocation()!==snapshot.scopeKey || location.pathname!==snapshot.path
+        || getTurnIdentity(getLatestUserTurn(),"user")!==snapshot.userKeyBefore
+        || getLastAssistantSignature()!==snapshot.assistantSignatureBefore || !isConversationReadyToSubmit()) {
+        item.status="pending";item.submission=null;
+        throw new Error("ChatGPT's work state changed before submission");
+      }
+      setComposerText(item.text);
+    }
+    renderUi();
+    // The editor can remount its controls after inserting multiline text.
+    // Wait for the live control; never click a stale reference after an await.
+    await wait(450);
+    await waitFor(()=>{
+      throwIfConversationLimit();
+      if (preparedSubmissionAccepted(item)) return true;
+      if (!ownsPreparedComposer(item)) throw new Error("Prepared composer changed before submission");
+      return isConversationReadyToSubmit() && getSendButton(true);
+    },15000,"The send button did not become available",250);
+    if (await adoptPreparedSubmission(item)) return {submitted:true,completed:await waitForResponseFinished(item.submission)};
     await ensureQueueLeaseBeforeSend(snapshot.scopeKey);
     assertReadyForSubmission(snapshot, item.text);
-    // Persisted "sending" is a write-ahead marker. If interrupted, do not resend blindly.
-    item.status = "uncertain";
-    send.click();
+    item.status="sending";
+    if (!(await storageSet(state))) throw new Error("Extension storage unavailable; message not sent");
+    let input;
+    try {
+      assertReadyForSubmission(snapshot,item.text);
+      input=getComposerInput();
+      const send=getSendButton(true);
+      if (!send || !input || send.isConnected===false) throw new Error("The send button did not become available");
+      item.status="uncertain";
+      send.click();
+    } catch(error) {
+      if (item.status==="sending") item.status="prepared";
+      throw error;
+    }
 
     await waitForSubmissionConfirmed(snapshot, item.text, input);
+    snapshot.prepared=false;
     item.status = "awaiting-response";
     item.submission = snapshot;
     if (!(await storageSet(state))) throw new Error("Submission was confirmed but could not be saved; check before retrying");
@@ -3919,7 +4016,7 @@
       .map((item) => ({
         ...item,
         text: String(item.text || "").trim(),
-        status: item.status === "awaiting-response" && item.submission ? "awaiting-response" : ["sending", "uncertain"].includes(item.status) ? "uncertain" : "pending",
+        status: item.status === "prepared" && item.submission?.prepared === true ? "prepared" : item.status === "awaiting-response" && item.submission ? "awaiting-response" : ["sending", "uncertain"].includes(item.status) ? "uncertain" : "pending",
       }))
       .filter((item) => item.text);
 
@@ -4007,7 +4104,7 @@
         if (!rolloverPrepared) showToast("Conversation limit: queue preserved [" + (state.rolloverBlock || "rollover-blocked") + "].", {duration: 8000});
       } else if (error instanceof QueueAbortError) {
         stopped = true;
-        if (state.queue[0] && !["uncertain", "awaiting-response"].includes(state.queue[0].status)) {
+        if (state.queue[0] && !["uncertain", "awaiting-response", "prepared"].includes(state.queue[0].status)) {
           if (state.queue[0].status === "sending") clearComposerIfMatches(state.queue[0].text);
           state.queue[0].status = "pending";
           state.queue[0].submission = null;
@@ -4018,7 +4115,7 @@
         state.lastFailureCode = state.leaseInterrupted ? normalizeLeaseFailure(state.leaseFailure) : classifyQueueError(error, state.queueWaitReason, state.storageFault);
         captureQueueDiagnostic("queue-error", state.lastFailureCode);
         if (state.queue[0]) {
-          if (!["awaiting-response", "uncertain"].includes(state.queue[0].status)) {
+          if (!["awaiting-response", "uncertain", "prepared"].includes(state.queue[0].status)) {
             if (state.queue[0].status === "sending") clearComposerIfMatches(state.queue[0].text);
             state.queue[0].status = "pending";
             state.queue[0].submission = null;
@@ -4077,6 +4174,42 @@
       if (state.schedulePanelOpen) positionSchedulePanel();
       renderUi();
     }, 250);
+  }
+
+  async function recoverPreparedAfterManualSend() {
+    const head=state.queue[0];
+    if (!state.initialized || state.running || state.runPromise || state.userStopped || state.pausedReason!=="error"
+      || state.storageFault || state.scopeSwitching || state.queueStartEditing || state.rolloverRecovering
+      || state.rolloverId || state.rolloverJournal?.id || state.scheduledSendActive
+      || !preparedSubmissionAccepted(head)) return;
+    const scope=state.scopeKey;
+    if (scope!==getScopeKeyForLocation()) return;
+    state.queueStartEditing=true;
+    let acquired=false;
+    try {
+      await state.pendingPersist;
+      if (scope!==getScopeKeyForLocation()) return;
+      const lease=await acquireQueueLease(scope);
+      if (!lease.ok) return;
+      acquired=true;
+      const saved=await storageGet(scope);
+      if (!saved || scope!==getScopeKeyForLocation()) return;
+      applySavedQueueState(saved);
+      const item=state.queue[0];
+      if (state.pausedReason!=="error" || state.rolloverId || !preparedSubmissionAccepted(item)) return;
+      item.status="awaiting-response";
+      item.submission.prepared=false;
+      state.pausedReason="";
+      state.lastFailureCode="";
+      const result=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_SAVE",scopeKey:scope,token:state.leaseToken,snapshot:serializeQueueState(state,scope)});
+      if (!result.ok) applySavedQueueState(saved);
+    } finally {
+      if (acquired) await releaseQueueLease(scope);
+      state.queueStartEditing=false;
+      markManagerDirty();
+      renderUi();
+      requestAutoRun();
+    }
   }
 
   function registerContentRuntimeMessages() {
@@ -4179,6 +4312,7 @@
     };
     setInterval(checkQueueStart, 1000);
     setInterval(checkRolloverRecovery, 1500);
+    setInterval(()=>{void recoverPreparedAfterManualSend();},1500);
     document.addEventListener("visibilitychange", checkQueueStart);
     window.addEventListener("focus", checkQueueStart);
     setInterval(() => { void switchQueueScopeIfNeeded(); }, 400);

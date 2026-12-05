@@ -252,7 +252,7 @@ async function runChecks(read, URLCtor = URL) {
   try {await waitFinish({},1000);} catch(error) {escapedWait=error instanceof actualAlert.funcs.ConversationLimitError;}
   check("after-send wait exits immediately on actual native alert",escapedWait);
   const navState={rolloverId:"fixture",rolloverJournal:{id:"fixture",sourcePath:"/g/g-p-test/c/abcdefgh"},rolloverNavigationAt:0,rolloverBlock:""};
-  const nav=new Function("state","location","normalizeText","getComposerText","hasBusyEvidence","findConversationLimitNotice",extract(content,"  function navigateConversationRollover(","  async function recoverConversationRollover(")+";return navigateConversationRollover;")(navState,{pathname:navState.rolloverJournal.sourcePath},v=>v,()=>"",()=>false,actualAlert.funcs.findConversationLimitNotice);
+  const nav=new Function("state","location","normalizeText","getComposerText","rolloverSourceBusy","findConversationLimitNotice",extract(content,"  function navigateConversationRollover(","  async function recoverConversationRollover(")+";return navigateConversationRollover;")(navState,{pathname:navState.rolloverJournal.sourcePath},v=>v,()=>"",()=>false,actualAlert.funcs.findConversationLimitNotice);
   nav();
   check("persisted transfer journal leads to actual native Start new chat click",actualAlert.action.clicks===1&&navState.rolloverNavigationAt>0);
   check("diagnostics include native alert type without message text",content.includes('lengthNativeAlert: Boolean(limitNotice?.node?.closest("aside[role=\'alert\']"))')&&content.includes('alerts: "[role=\'alert\']"'));
@@ -376,6 +376,29 @@ async function runChecks(read, URLCtor = URL) {
   check("pending journal keeps empty destination queue bar visible",content.includes("|| transferPending;")&&content.includes('data-cqs-action="recover-rollover"'));
   check("pending transfer draft blocks new auto-run and input",content.includes("(state.rolloverJournal?.id && isDraftScope(state.scopeKey)) || state.userStopped")&&content.includes("&& !(state.rolloverJournal?.id && isDraftScope(state.scopeKey))"));
   check("recovery action rereads source journal and preserves nonempty target",content.includes("source.rolloverId!==journal.id")&&content.includes("This draft already has queue data."));
+  restore({queue:[{id:"prepared",text:"handoff",status:"prepared",submission:{prepared:true,scopeKey:"draft-tab:1"}}]});
+  check("pre-click marker survives restore without becoming ambiguous",state.queue[0].status==="prepared"&&state.queue[0].submission.prepared===true);
+  restore({queue:[{id:"bad",text:"handoff",status:"prepared"}]});
+  check("unproven prepared marker is not trusted",state.queue[0].status==="pending");
+  const preparedCode=extract(content,"  function ownsPreparedComposer(","  function makeSubmissionSnapshot(");
+  const ps={scopeKey:"conversation:abcdefgh",path:"/g/g-p-test/c/abcdefgh",userKeyBefore:"old",assistantSignatureBefore:"assistant",prepared:true};
+  const pi={status:"prepared",text:"handoff",submission:ps};
+  function preparedFixture({draft="handoff",scope=ps.scopeKey,path=ps.path,key="old",sig="assistant",body="handoff",accepted=true}={}) {
+    const user={closest:()=>accepted?{}:null,getAttribute:()=>null,querySelector:()=>({innerText:body})};
+    return new Function("getScopeKeyForLocation","location","getTurnIdentity","getLatestUserTurn","getLastAssistantSignature","normalizeText","getComposerText","isDraftScope","isConversationScope","sameProject","projectSegment","projectFromConversationPath",preparedCode+";return {ownsPreparedComposer,preparedSubmissionAccepted};")(()=>scope,{pathname:path},()=>key,()=>user,()=>sig,v=>String(v||"").trim(),()=>draft,v=>v.startsWith("draft-tab:"),v=>v.startsWith("conversation:"),(a,b)=>a&&a===b,()=> "g-p-test",()=> "g-p-test");
+  }
+  check("only exact persisted prepared draft is owned",preparedFixture().ownsPreparedComposer(pi)&&!preparedFixture({draft:"user draft"}).ownsPreparedComposer(pi)&&!preparedFixture().ownsPreparedComposer({...pi,status:"pending"}));
+  check("changed path or turn prevents prepared send",!preparedFixture({path:"/c/another"}).ownsPreparedComposer(pi)&&!preparedFixture({key:"new"}).ownsPreparedComposer(pi));
+  check("manual send reconciles only new accepted matching prompt",preparedFixture({draft:"",key:"new"}).preparedSubmissionAccepted(pi)&&!preparedFixture({draft:"",key:"old"}).preparedSubmissionAccepted(pi)&&!preparedFixture({draft:"",key:"new",body:"other"}).preparedSubmissionAccepted(pi)&&!preparedFixture({draft:"",key:"new",accepted:false}).preparedSubmissionAccepted(pi));
+  const busyCode=extract(content,"  function rolloverSourceBusy(","  function navigateConversationRollover(");
+  const terminal={button:{},node:{closest:()=>({})}};
+  function sourceBusy(stop,stream,dictation,busy,notice){return new Function("getNativeStopButton","getStreamingIndicator","getActiveDictationControl","getTranscriptionIndicator","hasBusyEvidence",busyCode+";return rolloverSourceBusy;")(()=>stop,()=>stream,()=>dictation,()=>false,()=>busy)(notice)}
+  check("native terminal alert supersedes stale work marker",!sourceBusy(false,false,false,true,terminal));
+  check("real stop streaming or dictation still blocks rollover",sourceBusy(true,false,false,true,terminal)&&sourceBusy(false,true,false,true,terminal)&&sourceBusy(false,false,true,true,terminal));
+  check("text-only warning does not bypass work blocker",sourceBusy(false,false,false,true,{node:terminal.node}));
+  check("paused length-limit rollover is retried automatically",content.includes('state.lastFailureCode==="conversation-length-limit" && !state.rolloverId')&&content.includes("state.rolloverRetryAt=Date.now()+10000"));
+  check("prepared marker is durable before insertion and actual click",content.indexOf('item.status="prepared";\n      item.submission=snapshot;')<content.indexOf("setComposerText(item.text);")&&content.includes('item.status="uncertain";\n      send.click();'));
+  check("manual prepared send recovery saves under live lease",content.includes("async function recoverPreparedAfterManualSend()")&&content.includes("!preparedSubmissionAccepted(item)"));
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;
