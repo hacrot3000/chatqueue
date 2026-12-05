@@ -153,7 +153,7 @@ async function runChecks(read, URLCtor = URL) {
   check("cancel schedule pauses instead of sending immediately",content.includes('action === "cancel-queue-start"')&&content.includes('if (state.queue.length && !state.pausedReason) state.pausedReason = "stopped";'));
 
   const rolloverHelpers=extract(content,"  function projectSegment(","  function renderRolloverSettings(");
-  const rollover=new Function("normalizeRepeatRemaining",rolloverHelpers+";return {projectFromConversationPath,isVerifiedProjectDraft,planRollover,validRolloverJournal,rolloverProjectPath,canFallbackToProject};")(repeats.normalizeRepeatRemaining);
+  const rollover=new Function("normalizeRepeatRemaining",rolloverHelpers+";return {projectFromConversationPath,isVerifiedProjectDraft,planRollover,validRolloverJournal,rolloverProjectPath,canFallbackToProject,compatibleRolloverDraft,canRecoverBlankRolloverRoute};")(repeats.normalizeRepeatRemaining);
   check("project route is exact",rollover.projectFromConversationPath("/g/g-p-test/c/abcdefgh")==="g-p-test"&&!rollover.projectFromConversationPath("/c/abcdefgh"));
   check("never transfer across project or into existing chat",rollover.isVerifiedProjectDraft("/g/g-p-test/project","g-p-test")&&!rollover.isVerifiedProjectDraft("/g/g-p-other/project","g-p-test")&&!rollover.isVerifiedProjectDraft("/g/g-p-test/c/abcdefgh","g-p-test"));
   const savedRollover={rolloverId:"fixture",pausedReason:"error",newConversationMessage:"handoff",queue:[{id:"a",text:"old",status:"awaiting-response"},{id:"b",text:"next",status:"pending"},{id:"c",text:"later",status:"pending"}]};
@@ -373,6 +373,22 @@ async function runChecks(read, URLCtor = URL) {
   check("other project or existing conversation cannot redirect automatically",!rollover.canFallbackToProject(transferJournal,"/g/g-p-other/project")&&!rollover.canFallbackToProject(transferJournal,"/g/"+projectId+"/c/abcdefgh"));
   check("fallback is once only and legacy journal requires explicit recovery",!rollover.canFallbackToProject({...transferJournal,fallbackAt:Date.now()},"/")&&!rollover.canFallbackToProject({...transferJournal,navigationIntent:false},"/"));
   check("expired journal remains valid for manual recovery but not auto redirect",rollover.validRolloverJournal({...transferJournal,createdAt:Date.now()-700000})&&!rollover.canFallbackToProject({...transferJournal,createdAt:Date.now()-700000},"/"));
+
+  check("identical handoff-only draft does not block transfer",rollover.compatibleRolloverDraft({queue:[],newConversationMessage:"handoff"},savedRollover));
+  check("conflicting draft configuration or pending queue cannot be overwritten",!rollover.compatibleRolloverDraft({newConversationMessage:"different"},savedRollover)&&!rollover.compatibleRolloverDraft({queue:[{text:"keep"}]},savedRollover)&&!rollover.compatibleRolloverDraft({rolloverDraft:{id:"prior"}},savedRollover));
+  const configuredPlan=rollover.planRollover({...savedRollover,queueStartAt:123456,queue:Array.from({length:50},(_,i)=>({id:"q"+i,text:"message "+i,status:"pending",repeatRemaining:7}))},"fixture","draft-tab:12");
+  check("rollover keeps handoff settings and all 350 unsent repeats above default limit",configuredPlan.target.newConversationMessage==="handoff"&&configuredPlan.target.queueStartAt===123456&&configuredPlan.target.queue.length===51&&repeats.queueRemainingSends(configuredPlan.target.queue)===351&&configuredPlan.source.queue.length===0);
+  const clickedAt=transferJournal.createdAt+100;
+  check("recent native click can return a blank allocated same-project chat to project draft",rollover.canRecoverBlankRolloverRoute(transferJournal,"/g/"+projectId+"/c/ijklmnop",clickedAt,clickedAt+1000));
+  check("no fallback to source, unrelated project, stale click or unverified native action",!rollover.canRecoverBlankRolloverRoute(transferJournal,transferJournal.sourcePath,clickedAt,clickedAt+1000)&&!rollover.canRecoverBlankRolloverRoute(transferJournal,"/g/g-p-other/c/ijklmnop",clickedAt,clickedAt+1000)&&!rollover.canRecoverBlankRolloverRoute(transferJournal,"/g/"+projectId+"/c/ijklmnop",clickedAt,clickedAt+31000)&&!rollover.canRecoverBlankRolloverRoute(transferJournal,"/g/"+projectId+"/c/ijklmnop",0,clickedAt+1000));
+  const durableMarker={...transferJournal,acceptedUserKey:"user:id:accepted:8:fixture"};
+  const staged=serializer({queue:[{id:"r",text:"continue",repeatRemaining:100}],newConversationMessage:"handoff",rolloverDraft:durableMarker},"draft-tab:12");
+  check("draft recovery marker and configuration survive serialization",staged.rolloverDraft.id===durableMarker.id&&staged.newConversationMessage==="handoff"&&staged.queue[0].repeatRemaining===100&&serializer(staged,"conversation:ijklmnop").rolloverDraft===null);
+  restore(staged);
+  check("restore retains global queue limit and staged continuation settings",state.maxQueue===36&&state.newConversationMessage==="handoff"&&state.rolloverDraft.id===durableMarker.id);
+  const markerCode=extract(content,"  function rolloverDraftMatchesConversation(","  function rememberRolloverAcceptance(");
+  const matchMarker=(key,path="/g/"+projectId+"/c/ijklmnop",count=1)=>new Function("validRolloverJournal","sameProject","projectFromConversationPath","location","getConversationTurns","getTurnIdentity",markerCode+";return rolloverDraftMatchesConversation;")(rollover.validRolloverJournal,(a,b)=>a===b,()=>path.includes(projectId)?transferJournal.project:"other",{pathname:path},()=>Array.from({length:count},()=>({role:"user",node:{}})),()=>key)(durableMarker);
+  check("reload adoption needs exact stable accepted user identity and same project",matchMarker(durableMarker.acceptedUserKey)&&!matchMarker("user:id:other:8:fixture")&&!matchMarker(durableMarker.acceptedUserKey,"/g/g-p-other/c/ijklmnop")&&!matchMarker(durableMarker.acceptedUserKey,undefined,2));
   check("pending journal keeps empty destination queue bar visible",content.includes("|| transferPending;")&&content.includes('data-cqs-action="recover-rollover"'));
   check("pending transfer draft blocks new auto-run and input",content.includes("(state.rolloverJournal?.id && isDraftScope(state.scopeKey)) || state.userStopped")&&content.includes("&& !(state.rolloverJournal?.id && isDraftScope(state.scopeKey))"));
   check("recovery action rereads source journal and preserves nonempty target",content.includes("source.rolloverId!==journal.id")&&content.includes("This draft already has queue data."));
@@ -419,7 +435,7 @@ async function runChecks(read, URLCtor = URL) {
   const snapshot={...ps,prepared:false};
   liveButton={isConnected:true,click:()=>{staleClicks++;}};
   const ctx={
-    state:mockState,throwIfConversationLimit:()=>{},preparedSubmissionAccepted:()=>false,
+    state:mockState,throwIfConversationLimit:()=>{},preparedSubmissionAccepted:()=>false,rememberRolloverAcceptance:()=>{},
     storageSet:async()=>{writes.push({status:item.status,prepared:item.submission?.prepared});return true;},
     renderUi:()=>{},waitFor:async fn=>{const result=fn();if(!result)throw Error("fixture wait");return result;},
     getComposerInput:()=>({}),waitUntilReadyBeforeSend:async()=>{},throwIfAborted:()=>{},
