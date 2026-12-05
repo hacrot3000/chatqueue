@@ -563,8 +563,8 @@ async function runChecks(read, URLCtor = URL) {
   const effortRoot={querySelectorAll:()=>effortPresent?[effortPicker]:[]};
   const effortState={};
   const effortReports=[];
-  const effortContext={captureQueueDiagnostic:(...args)=>effortReports.push(args),console:{warn:()=>{}},state:effortState,location:{get pathname(){return effortPath;}},getScopeKeyForLocation:()=>effortPath,document:{querySelectorAll:()=>effortOpen?[effortMenu]:[],querySelector:()=>null},getComposerInput:()=>({closest:()=>effortRoot}),getComposerRoot:()=>effortRoot,isVisible:()=>true,isCqsUi:()=>false,isDisabled:n=>n===effortPicker&&effortDisabled,isWorkComposer:()=>false,getTurnIdentity:()=>"user:fixture",getLatestUserTurn:()=>({}),normalizeText:v=>String(v||"").replace(/\s+/g," ").trim(),getComposerText:()=>effortDraft,getNativeStopButton:()=>false,getStreamingIndicator:()=>false,getActiveWorkIndicator:()=>effortBusy,getActiveDictationControl:()=>false,getTranscriptionIndicator:()=>false,findConversationLimitNotice:()=>false,PointerEvent:class{},KeyboardEvent:class{},Date:{now:()=>effortNow},wait:async ms=>{effortNow+=ms}};
-  const effortFn=new Function(...Object.keys(effortContext),effortSource+";return {ensureHighReasoningEffort,reasoningReady,findHighReasoningOption,reasoningEffortStatus,requireHighReasoningEffort,reasoningPreference,effortDebugHtml};")(...Object.values(effortContext));
+  const effortContext={captureQueueDiagnostic:(...args)=>effortReports.push(args),console:{warn:()=>{}},state:effortState,location:{get pathname(){return effortPath;}},getScopeKeyForLocation:()=>effortPath,document:{querySelectorAll:()=>effortOpen?[effortMenu]:[],querySelector:()=>null},getComposerInput:()=>({closest:()=>effortRoot}),getComposerRoot:()=>effortRoot,isVisible:()=>true,isCqsUi:()=>false,isDisabled:n=>n===effortPicker&&effortDisabled,isWorkComposer:()=>false,getTurnIdentity:()=>"user:fixture",getLatestUserTurn:()=>({}),normalizeText:v=>String(v||"").replace(/\s+/g," ").trim(),getComposerText:()=>effortDraft,getNativeStopButton:()=>false,getStreamingIndicator:()=>false,getActiveWorkIndicator:()=>effortBusy,getActiveDictationControl:()=>false,getTranscriptionIndicator:()=>false,findConversationLimitNotice:()=>false,PointerEvent:class{constructor(type,init){this.type=type;Object.assign(this,init);}},KeyboardEvent:class{constructor(type,init){this.type=type;Object.assign(this,init);}},Date:{now:()=>effortNow},wait:async ms=>{effortNow+=ms}};
+  const effortFn=new Function(...Object.keys(effortContext),effortSource+";return {ensureHighReasoningEffort,reasoningReady,findHighReasoningOption,reasoningEffortStatus,requireHighReasoningEffort,reasoningPreference,effortDebugHtml,readReasoningSlider};")(...Object.values(effortContext));
   check("native High only, never Extra High",effortFn.findHighReasoningOption(effortMenu)===highOption);
   check("Medium is changed to High through native menu and verified",await effortFn.ensureHighReasoningEffort()&&effortClick===1&&effortFn.reasoningReady());
   check("already High does not open the menu",await effortFn.ensureHighReasoningEffort()&&effortClick===1&&!effortOpen);
@@ -602,6 +602,44 @@ async function runChecks(read, URLCtor = URL) {
   check("effort capture excludes composer input",effortFn.effortDebugHtml(debugInput).html==="<redacted-element/>");
   check("effort failure embedded in standard diagnostics",content.includes("reasoningSelectionFailure:reasoningPreference.lastFailure"));
   check("queued and scheduled sends verify High before final native click",content.includes("await requireHighReasoningEffort();")&&content.includes('if (!reasoningReady()) throw new Error("High reasoning effort'));
+
+  // Regression fixture from nl.json: visible menuitem row, power-slider
+  // root, three selected-dot spans, invisible ARIA thumb, no High text.
+  let sliderIndex=0,sliderMax=2,sliderLocked=false,sliderMode="row",sliderKeys=0,sliderClicks=0,sliderNames=["none","medium","high"],sliderSelectedOverride=null;
+  const sliderNode=(attrs={})=>({isConnected:true,getAttribute:k=>Object.prototype.hasOwnProperty.call(attrs,k)?attrs[k]:null,querySelectorAll:()=>[],dispatchEvent:()=>{},focus:()=>{}});
+  const sliderThumb=sliderNode();sliderThumb.getAttribute=k=>({"aria-valuemin":"0","aria-valuemax":String(sliderMax),"aria-valuenow":String(sliderIndex)}[k]??null);
+  const sliderAdvance=delta=>{sliderIndex=Math.max(0,Math.min(sliderMax,sliderIndex+delta));effort=sliderNames[sliderIndex];};
+  const keyHandler=kind=>e=>{if(e.type==="keydown"&&sliderMode===kind){sliderKeys++;sliderAdvance(e.key==="ArrowRight"?1:-1);}};
+  sliderThumb.dispatchEvent=keyHandler("thumb");
+  const sliderTrack=sliderNode();sliderTrack.getAttribute=k=>k==="data-locked"?String(sliderLocked):null;
+  const sliderDots=Array.from({length:5},(_,i)=>{const n=sliderNode();n.getAttribute=k=>k==="data-selected"?String(i===(sliderSelectedOverride??sliderIndex)):null;n.getBoundingClientRect=()=>({left:i*20,top:0,width:10,height:10});n.dispatchEvent=e=>{if(e.type==="pointerup"&&sliderMode==="pointer"){sliderClicks++;sliderAdvance(i-sliderIndex);}};n.click=()=>{if(sliderMode==="click"){sliderClicks++;sliderAdvance(i-sliderIndex);}};return n;});
+  sliderTrack.querySelectorAll=s=>s==="span[data-selected]"?sliderDots.slice(0,sliderMax+1):[];
+  const sliderRoot=sliderNode();sliderRoot.querySelectorAll=s=>s.includes("data-locked")?[sliderTrack]:s.includes("aria-valuemin")?[sliderThumb]:[];
+  const sliderRow=sliderNode();sliderRow.querySelectorAll=s=>s==="[data-model-picker-power-slider]"?[sliderRoot]:[];sliderRow.dispatchEvent=keyHandler("row");
+  sliderRow.parentElement=effortMenu;sliderRoot.parentElement=sliderRow;sliderTrack.parentElement=sliderRoot;sliderDots.forEach(n=>n.parentElement=sliderTrack);
+  effortMenu.querySelectorAll=s=>s==="[data-reasoning-slider='true']"?[sliderRow]:[];
+  const resetSlider=(index,mode,names=["none","medium","high"])=>{sliderIndex=index;sliderNames=names;sliderMax=names.length-1;effort=names[index];sliderMode=mode;effortOpen=false;sliderKeys=0;sliderClicks=0;sliderLocked=false;sliderSelectedOverride=null;};
+  resetSlider(0,"row");
+  check("nl.json unlabeled slider shape is recognized",effortFn.readReasoningSlider(effortMenu)?.dotsVerified===true);
+  check("Instant reaches High using native slider row keys",await effortFn.ensureHighReasoningEffort()&&sliderKeys===2&&sliderIndex===2&&!effortOpen);
+  resetSlider(1,"thumb");
+  check("slider thumb keyboard fallback reaches High",await effortFn.ensureHighReasoningEffort()&&sliderKeys===1&&sliderIndex===2);
+  resetSlider(0,"pointer");
+  check("native slider dot pointer fallback advances one stop at a time",await effortFn.ensureHighReasoningEffort()&&sliderClicks===2&&sliderIndex===2);
+  resetSlider(1,"click");
+  check("slider dot click fallback reaches High",await effortFn.ensureHighReasoningEffort()&&sliderClicks===1);
+  resetSlider(0,"row",["none","medium","high","xhigh"]);
+  check("four-stop slider stops at High not Extra High",await effortFn.ensureHighReasoningEffort()&&sliderIndex===2&&sliderKeys===2);
+  resetSlider(3,"row",["none","medium","high","xhigh"]);
+  check("Extra High moves down one step to High",await effortFn.ensureHighReasoningEffort()&&sliderIndex===2&&sliderKeys===1);
+  resetSlider(0,"row",["none","medium","xhigh"]);
+  check("ordinal alone cannot falsely confirm High",!await effortFn.ensureHighReasoningEffort()&&!effortFn.reasoningReady());
+  resetSlider(0,"row");sliderLocked=true;
+  check("locked slider is not changed",!await effortFn.ensureHighReasoningEffort()&&sliderKeys===0&&sliderClicks===0);
+  resetSlider(0,"pointer");sliderSelectedOverride=1;
+  check("inconsistent slider dots cannot be clicked",!await effortFn.ensureHighReasoningEffort()&&sliderClicks===0);
+  resetSlider(0,"none");
+  check("unresponsive slider logs bounded attempts without sending",!await effortFn.ensureHighReasoningEffort()&&effortFn.reasoningPreference.lastFailure.stage==="slider-no-progress"&&effortFn.reasoningPreference.lastFailure.sliderActions.length===4);
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;

@@ -1635,7 +1635,7 @@
   // User preference: use the native High reasoning effort, not a DOM
   // attribute rewrite or an internal API. Never select a different model.
   const REASONING_PICKER="[data-composer-model-picker] button[data-composer-navigation-target='reasoning'][data-selected-reasoning-effort]";
-  const reasoningPreference={seen:false,pending:null,lastIdleAttempt:0,stage:"idle",lastFailure:null};
+  const reasoningPreference={seen:false,pending:null,lastIdleAttempt:0,stage:"idle",lastFailure:null,sliderActions:[]};
   function getReasoningPicker() {
     const input=getComposerInput(),root=getComposerRoot();
     const form=input?.closest("form");
@@ -1734,9 +1734,108 @@
     if (node.isConnected!==false) node.dispatchEvent?.(new PointerEvent("pointerup",{...opts,buttons:0}));
     if (node.isConnected!==false&&isVisible(node)&&reasoningEffortStatus()!=="high") node.click();
   }
+  // nl.json: the current native effort control is a power slider, not
+  // a menu of named effort options. The visible row handles keyboard input;
+  // the hidden Radix thumb exposes its current ordinal.
+  function readReasoningSlider(menu) {
+    if (!menu) return null;
+    const rows=[...menu.querySelectorAll("[data-reasoning-slider='true']")].filter(n=>effortOptionEnabled(n,menu));
+    if(rows.length!==1) return null;
+    const row=rows[0], roots=[...row.querySelectorAll("[data-model-picker-power-slider]")];
+    if(roots.length!==1) return null;
+    const root=roots[0];
+    const tracks=[...root.querySelectorAll("[data-orientation='horizontal'][data-locked]")];
+    const thumbs=[...root.querySelectorAll("[aria-valuemin][aria-valuemax][aria-valuenow]")];
+    if(tracks.length!==1||thumbs.length!==1) return null;
+    const track=tracks[0],thumb=thumbs[0];
+    const min=Number(thumb.getAttribute("aria-valuemin")),max=Number(thumb.getAttribute("aria-valuemax")),now=Number(thumb.getAttribute("aria-valuenow"));
+    if(![min,max,now].every(Number.isInteger)||min!==0||max<2||max>4||now<min||now>max) return null;
+    const dots=[...track.querySelectorAll("span[data-selected]")];
+    const selected=dots.filter(n=>n.getAttribute("data-selected")==="true");
+    const locked=track.getAttribute("data-locked")!=="false"||!effortOptionEnabled(track,menu);
+    return {row,root,track,thumb,min,max,now,dots,locked,
+      dotsVerified:dots.length===max-min+1&&selected.length===1&&dots[now-min]===selected[0]};
+  }
+  function reasoningSliderKey(node,key) {
+    for(const type of ["keydown","keyup"]) node.dispatchEvent(new KeyboardEvent(type,{key,code:key,bubbles:true,cancelable:true,composed:true}));
+  }
+  function reasoningSliderPointer(dot) {
+    const r=dot.getBoundingClientRect();
+    if(r.width<=0||r.height<=0) return false;
+    const opts={bubbles:true,cancelable:true,composed:true,button:0,pointerId:1,pointerType:"mouse",isPrimary:true,clientX:r.left+r.width/2,clientY:r.top+r.height/2};
+    dot.dispatchEvent(new PointerEvent("pointerdown",{...opts,buttons:1}));
+    if(dot.isConnected!==false) dot.dispatchEvent(new PointerEvent("pointerup",{...opts,buttons:0}));
+    return true;
+  }
+  function sliderDebugState(slider) {
+    return slider?{min:slider.min,max:slider.max,now:slider.now,locked:slider.locked,dots:slider.dots.length,dotsVerified:slider.dotsVerified}:null;
+  }
+  async function selectHighFromSlider(picker,menu,before,valid,trace) {
+    const owns=()=>valid()&&getReasoningPicker()===picker&&ownedReasoningMenu(picker,before)===menu;
+    const actions=[];
+    reasoningPreference.sliderActions=actions;
+    const read=()=>owns()?readReasoningSlider(menu):null;
+    const waitChange=async(initial)=>{
+      for(let i=0;i<10;i++){
+        await wait(100);
+        if(!valid()) return false;
+        if(reasoningEffortStatus()==="high") return true;
+        const next=read();
+        if(!next) return false;
+        if(next.now!==initial.now) {await wait(180);return valid();}
+      }
+      return false;
+    };
+    // Ordinal 2 is a plausible High in the three-stop layout, but never
+    // assume that any ordinal is High. Walk one stop at a time and verify
+    // the actual picker value. In a longer layout stop at High, not Extra High.
+    for(let step=0;step<6;step++){
+      if(!valid()) return false;
+      if(reasoningEffortStatus()==="high") return true;
+      const s=read();
+      if(!s||s.locked) {reasoningPreference.stage="slider-unavailable";return false;}
+      const effort=picker.getAttribute("data-selected-reasoning-effort");
+      const direction=/^(?:extra[-_ ]?high|xhigh)$/i.test(effort||"")?-1:1;
+      const target=s.now+direction;
+      if(target<s.min||target>s.max) {reasoningPreference.stage="slider-high-not-confirmed";return false;}
+      const key=direction>0?"ArrowRight":"ArrowLeft";
+      reasoningPreference.stage="slider-key";
+      actions.push({method:"row-key",from:s.now,to:target,key});
+      s.row.focus?.({preventScroll:true});
+      reasoningSliderKey(s.row,key);
+      if(await waitChange(s)) continue;
+      const retry=read();
+      if(!retry||retry.locked||retry.now!==s.now) {reasoningPreference.stage="slider-interrupted";return false;}
+      reasoningPreference.stage="slider-thumb-key";
+      actions.push({method:"thumb-key",from:s.now,to:target,key});
+      reasoningSliderKey(retry.thumb,key);
+      if(await waitChange(retry)) continue;
+      const current=read();
+      if(!current||current.locked||current.now!==s.now||!current.dotsVerified) {reasoningPreference.stage="slider-no-progress";return false;}
+      const dot=current.dots[target-current.min];
+      if(!effortOptionEnabled(dot,menu)) {reasoningPreference.stage="slider-dot-unavailable";return false;}
+      reasoningPreference.stage="slider-pointer";
+      actions.push({method:"dot-pointer",from:s.now,to:target});
+      if(!reasoningSliderPointer(dot)) {reasoningPreference.stage="slider-dot-unavailable";return false;}
+      if(await waitChange(current)) continue;
+      // Some native handlers use click rather than pointerup. Recheck state
+      // so a delayed native update cannot cause a second step.
+      const clickState=read();
+      if(!clickState||clickState.locked||clickState.now!==s.now||!clickState.dotsVerified) {reasoningPreference.stage="slider-interrupted";return false;}
+      const liveDot=clickState.dots[target-clickState.min];
+      if(!effortOptionEnabled(liveDot,menu)) return false;
+      reasoningPreference.stage="slider-dot-click";
+      actions.push({method:"dot-click",from:s.now,to:target});
+      liveDot.click();
+      if(!await waitChange(clickState)) {reasoningPreference.stage="slider-no-progress";return false;}
+    }
+    reasoningPreference.stage="slider-high-not-confirmed";
+    return false;
+  }
+
   // Capture only native picker/menu structure while the popup exists. Never
   // serialize page HTML, composer drafts, conversation text, cookies or URLs.
-  const EFFORT_DEBUG_VALUES=/^(?:high|extra[ -]high|medium|low|instant|standard|extended|thinking|think|reasoning|reasoning effort|thinking effort|select chatgpt model|select thinking effort|select reasoning effort|model|effort|true|false|open|closed|checked|unchecked|indeterminate|selected|unselected|active|inactive|horizontal|vertical|menu|menuitem|menuitemradio|listbox|option|radio|button|group|presentation|none|dialog|tooltip|separator|default|radio-group|top|bottom|left|right|start|end|center|inline|expanded|collapsed|-?\d{1,2})$/i;
+  const EFFORT_DEBUG_VALUES=/^(?:high|extra[ -]high|medium|low|instant|standard|extended|thinking|think|reasoning|reasoning effort|thinking effort|select chatgpt model|select thinking effort|select reasoning effort|model|effort|true|false|open|closed|checked|unchecked|indeterminate|selected|unselected|active|inactive|horizontal|vertical|menu|menuitem|menuitemradio|listbox|option|radio|slider|button|group|presentation|none|dialog|tooltip|separator|default|radio-group|top|bottom|left|right|start|end|center|inline|expanded|collapsed|-?\d{1,2})$/i;
   function effortDebugValue(value) {
     const text=normalizeText(value);
     return !text?"":EFFORT_DEBUG_VALUES.test(text)?text:"[redacted]";
@@ -1783,7 +1882,7 @@
         return exactHighLabel(n)||/^(?:extra[ -]high|medium|low|instant)$/i.test(val);
       }):[];
       return {stage,atMs:Date.now(),effort:effortDebugValue(picker?.getAttribute("data-selected-reasoning-effort")),
-        expanded:picker?.getAttribute("aria-expanded")==="true",popupCount:popups.length,
+        expanded:picker?.getAttribute("aria-expanded")==="true",popupCount:popups.length,slider:sliderDebugState(readReasoningSlider(menu)),
         picker:picker?effortDebugHtml(picker):null,popups:roots.map(n=>({owned:n===menu,...effortDebugHtml(n)})),
         candidates:candidates.slice(0,32).map(n=>({tag:String(n.tagName||"unknown"),label:effortDebugValue(n.textContent),
           ariaLabel:effortDebugValue(n.getAttribute("aria-label")),role:effortDebugValue(n.getAttribute("role")),
@@ -1792,7 +1891,7 @@
     } catch (_) {return {stage,captureFailed:true};}
   }
   function recordEffortFailure(trace) {
-    reasoningPreference.lastFailure={schema:"cqs.reasoning.diagnostics.v1",stage:reasoningPreference.stage,snapshots:trace};
+    reasoningPreference.lastFailure={schema:"cqs.reasoning.diagnostics.v1",stage:reasoningPreference.stage,snapshots:trace,sliderActions:reasoningPreference.sliderActions.slice(0,24)};
     // Also save failures from idle drafts with no active queue. Existing
     // Export diagnostics actions retrieve this same redacted report.
     try {captureQueueDiagnostic("reasoning-selection-failed","reasoning-high-unavailable","reasoning-selection");} catch (_) {}
@@ -1813,6 +1912,7 @@
     const before=visibleReasoningMenus();
     if (before.length || document.querySelector("[role='dialog'][aria-modal='true'],[role='alertdialog']")) return false;
     reasoningPreference.stage="opening";
+    reasoningPreference.sliderActions=[];
     const trace=[effortDebugSnapshot(picker,null,before,"before-open")];
     let lastMenu=null,completed=false;
     try {
@@ -1830,6 +1930,17 @@
           if (lastMenu!==menu) {
             lastMenu=menu;
             if(trace.length<3) trace.push(effortDebugSnapshot(picker,menu,before,"menu-open"));
+          }
+          const slider=readReasoningSlider(menu);
+          if(slider) {
+            trace.push(effortDebugSnapshot(picker,menu,before,"slider-start"));
+            const ok=await selectHighFromSlider(picker,menu,before,valid,trace);
+            if(ok) {
+              await wait(180);
+              completed=valid()&&reasoningEffortStatus()==="high";
+              reasoningPreference.stage=completed?"verified-high":"verification-failed";
+            }
+            return completed;
           }
           const high=findHighReasoningOption(menu);
           if (high) {
