@@ -688,7 +688,11 @@
 
   function getSendButton(readyOnly = true) {
     const input = getComposerInput();
-    const root = getComposerContainer(input) || document;
+    if (!input) return null;
+    // Prefer the native form containing this editor. A newly mounted
+    // project draft may have no surface ancestor, or a sibling Send control.
+    const root = input.closest?.("form[data-chatgpt-composer]") || getComposerContainer(input) || input.closest?.("form");
+    if (!root) return null;
     const selectors = [
       "button[data-composer-send='true']",
       "button[data-composer-submit='true']",
@@ -709,12 +713,19 @@
         buttons.push(...root.querySelectorAll(selector));
       } catch (_) {}
     }
-    const unique = [...new Set(buttons)]
-      .filter((btn) => !isCqsUi(btn) && isVisible(btn)
-        && !/(stop|dictat|record|voice|microphone)/i.test([btn.getAttribute("aria-label"), btn.getAttribute("data-testid")].join(" ")))
+    const eligible = btn => !isCqsUi(btn) && isVisible(btn)
+      && !/(stop|dictat|record|voice|microphone)/i.test([btn.getAttribute("aria-label"), btn.getAttribute("data-testid")].join(" "))
+      && !isAttachmentPreviewControl(btn);
+    const unique = [...new Set(buttons)].filter(eligible)
       .sort((a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top);
-    if (!readyOnly) return unique[0] || null;
-    return unique.find((btn) => !isDisabled(btn)) || null;
+    if (unique.length) return readyOnly ? unique.find(btn=>!isDisabled(btn)) || null : unique[0];
+    // Native form submit is a locale-independent fallback. Never select a
+    // generic page button or guess among multiple submit controls.
+    if (root.matches?.("form[data-chatgpt-composer]") && normalizeText(getComposerText())) {
+      const submits=[...root.querySelectorAll("button[type='submit']")].filter(eligible);
+      if (submits.length===1 && (!readyOnly || !isDisabled(submits[0]))) return submits[0];
+    }
+    return null;
   }
 
   const EXTRA_TURN_SELECTORS = "[data-message-role='user'],[data-message-role='assistant'],[data-author-role='user'],[data-author-role='assistant']";
@@ -1647,8 +1658,10 @@
     if (!text) {
       input.textContent = "";
       input.innerHTML = "";
-    } else if ((input.innerText || input.textContent || "").trim() !== text.trim()) {
-      input.textContent = text;
+    } else if (normalizeText(input.innerText || input.textContent || "") !== normalizeText(text)) {
+      // Do not replace a ProseMirror document with a bare text node: its
+      // editor model may disagree with the visible DOM and reject Send.
+      if (!input.matches?.(".ProseMirror,[data-composer-markdown]")) input.textContent = text;
     }
 
     input.dispatchEvent(new InputEvent("input", {
@@ -3145,6 +3158,65 @@
       && path!==journal.sourcePath && sameProject(projectFromConversationPath(path),journal.project));
   }
 
+  // Native Start new chat may carry the rejected prompt, not the handoff.
+  // Discard only an exact copy whose original queue is still durably retained.
+  function carriedRolloverDraftMatches(source,journal,path,draft,now=Date.now()) {
+    if (!validRolloverJournal(journal) || journal.navigationIntent!==true
+      || now-journal.createdAt<0 || now-journal.createdAt>10*60*1000
+      || !source || source.rolloverId!==journal.id || source.pausedReason!=="error"
+      || source.failureCode!=="conversation-length-limit" || !String(source.newConversationMessage||"").trim()
+      || !Array.isArray(source.queue) || source.queue.some(item=>item.kind==="rollover")) return false;
+    if (path===journal.sourcePath || /\/c\/[A-Za-z0-9_-]{8,}(?:\/|$)/.test(path)
+      || !(path==="/" || isVerifiedProjectDraft(path,journal.project) || sameProject(projectSegment(path),journal.project))) return false;
+    const head=source.queue[0];
+    const exact=value=>String(value||"").replace(/\r\n?/g,"\n").trim();
+    return Boolean(head && ["uncertain","sending","awaiting-response","prepared"].includes(head.status)
+      && exact(draft) && exact(draft)===exact(head.text));
+  }
+
+  function rolloverComposerHasAttachments() {
+    const root=getComposerRoot();
+    return Boolean(root && [...root.querySelectorAll("button")].some(button=>isVisible(button) && isAttachmentPreviewControl(button)));
+  }
+
+  async function recoverCarriedRolloverDraft() {
+    const journal=state.rolloverJournal,scope=state.scopeKey,path=location.pathname;
+    if (!journal?.id || !isDraftScope(scope) || scope!==getScopeKeyForLocation()
+      || state.running || state.runPromise || state.scopeSwitching || state.queueStartEditing || state.rolloverRecovering
+      || state.storageFault || state.scheduledSendActive || state.userStopped
+      || state.queue.length || state.queueStartAt || state.rolloverDraft?.id || state.scheduleItems.length
+      || !getComposerInput() || !normalizeText(getComposerText()) || getConversationTurns().length
+      || hasBusyEvidence() || getActiveDictationControl() || getTranscriptionIndicator() || rolloverComposerHasAttachments()) return false;
+    const clearKey=journal.id+":"+path;
+    if (state.rolloverCarriedClearKey===clearKey) return false;
+    state.rolloverRecovering=true;
+    const locks=[];
+    try {
+      await state.pendingPersist;
+      for (const key of [journal.scope,scope]) {
+        const lease=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_ACQUIRE",scopeKey:key});
+        if (!lease?.ok || !lease.token || !Number.isFinite(lease.expiresAt) || lease.expiresAt<=Date.now()+1000) return false;
+        locks.push({scopeKey:key,token:lease.token,expiresAt:lease.expiresAt});
+      }
+      const stored=await storageReadKey(rolloverJournalKey());
+      const source=await storageGet(journal.scope),target=await storageGet(scope);
+      if (stored?.id!==journal.id || !compatibleRolloverDraft(target,source)
+        || state.rolloverJournal?.id!==journal.id || state.scopeKey!==scope || getScopeKeyForLocation()!==scope || location.pathname!==path
+        || state.storageFault || state.userStopped || state.queue.length || state.scheduleItems.length
+        || !getComposerInput() || getConversationTurns().length || hasBusyEvidence() || getActiveDictationControl()
+        || getTranscriptionIndicator() || rolloverComposerHasAttachments() || locks.some(lock=>lock.expiresAt<=Date.now()+1000)
+        || !carriedRolloverDraftMatches(source,stored,path,getComposerText())) return false;
+      state.rolloverCarriedClearKey=clearKey;
+      clearComposerText();
+      state.rolloverBlock="";
+      return true;
+    } finally {
+      for (const {scopeKey,token} of locks) await sendLeaseMessage({type:"CQS_QUEUE_LEASE_RELEASE",scopeKey,token});
+      state.rolloverRecovering=false;
+      renderUi();
+    }
+  }
+
   const rolloverInputState = new WeakMap();
   function renderRolloverSettings(manager) {
     const input = manager.querySelector("[data-cqs-rollover-message]");
@@ -3367,8 +3439,7 @@
     const user=getLatestUserTurn();
     const key=getTurnIdentity(user,"user");
     if (!user || !/^user:(?:id|virtual):/.test(key) || key===item.submission?.userKeyBefore) return;
-    const body=user.querySelector?.("[data-user-message-bubble],[data-markdown-text-style='user-message'],[data-message-author-role='user']") || user;
-    if (normalizeText(body.innerText || body.textContent || "")===normalizeText(item.text)) state.rolloverDraft={...state.rolloverDraft,acceptedUserKey:key};
+    if (acceptedPromptTextMatches(user,item.text)) state.rolloverDraft={...state.rolloverDraft,acceptedUserKey:key};
   }
 
   // Full document reload may skip the SPA draft-to-conversation observer.
@@ -3384,7 +3455,10 @@
     if (!validRolloverJournal(draft?.rolloverDraft) || state.scopeKey!==scope || getScopeKeyForLocation()!==scope
       || state.scopeSwitching || state.rolloverRecovering || state.storageFault || state.running || state.runPromise || state.queueStartEditing || state.scheduledSendActive) return false;
     if (!sameProject(projectFromConversationPath(location.pathname),draft.rolloverDraft.project)) return false;
-    if (!rolloverDraftMatchesConversation(draft.rolloverDraft)) {
+    const stagedHead=draft.queue?.[0];
+    const stagedFirst=rolloverFirstPrompt(stagedHead,draft.rolloverDraft);
+    const stagedAccepted=Boolean(stagedFirst && acceptedPromptTextMatches(stagedFirst,stagedHead.text));
+    if (!rolloverDraftMatchesConversation(draft.rolloverDraft) && !stagedAccepted) {
       if (state.rolloverDraftNotice!==draft.rolloverDraft.id && getConversationTurns().length) {
         state.rolloverDraftNotice=draft.rolloverDraft.id;
         showToast("Continuation queue is preserved in the original project draft in this tab. Return to that project to recover it; no messages were discarded.",{duration:10000});
@@ -3400,8 +3474,16 @@
         locks.push({scopeKey:key,token:lease.token,expiresAt:lease.expiresAt});
       }
       const latest=await storageGet(draftScope),target=await storageGet(scope);
-      if (!latest || !Array.isArray(latest.queue) || latest.rolloverDraft?.id!==draft.rolloverDraft.id || !rolloverDraftMatchesConversation(latest.rolloverDraft)
+      if (!latest || !Array.isArray(latest.queue) || latest.rolloverDraft?.id!==draft.rolloverDraft.id
         || !compatibleRolloverDraft(target,latest) || state.scopeKey!==scope || getScopeKeyForLocation()!==scope || locks.some(lock=>lock.expiresAt<=Date.now()+1000)) return false;
+      const head=latest.queue[0],first=rolloverFirstPrompt(head,latest.rolloverDraft);
+      const accepted=Boolean(first && acceptedPromptTextMatches(first,head.text));
+      if (!rolloverDraftMatchesConversation(latest.rolloverDraft) && !accepted) return false;
+      if (accepted && ["prepared","pending","sending","uncertain"].includes(head.status)) {
+        head.status="awaiting-response";
+        head.submission={...(head.submission||{}),prepared:false,scopeKey:draftScope,path:latest.savedPath||"",userKeyBefore:"",knownUserKeyBefore:"",userCountBefore:0,assistantCountBefore:0,assistantSignatureBefore:""};
+        latest.pausedReason="";latest.failureCode="";
+      }
       const snapshot={...latest,scopeKey:scope,conversationId:scope.slice("conversation:".length),savedPath:location.pathname,rolloverDraft:null};
       await firefoxApi.storage.local.set({[getScopedStorageKey(scope)]:snapshot,[getScopedStorageKey(draftScope)]:null});
       applySavedQueueState(snapshot);
@@ -3434,6 +3516,7 @@
       if ((!state.rolloverNavigationAt || Date.now()-state.rolloverNavigationAt>=5000) && state.rolloverNavigationAttempts<3 && findConversationLimitNotice()?.button) navigateConversationRollover();
       return;
     }
+    if (normalizeText(getComposerText()) && await recoverCarriedRolloverDraft()) return;
     if (await recoverConversationRollover(state.scopeKey)) {requestAutoRun();return;}
     const blankAllocated = canRecoverBlankRolloverRoute(state.rolloverJournal,location.pathname,state.rolloverNavigationAt)
       && !state.queue.length && !state.queueStartAt && !state.newConversationMessage && !state.scheduleItems.length && rolloverDraftReady();
@@ -3462,6 +3545,7 @@
   // Explicit recovery also works for legacy/expired journals. Never merge
   // into an existing conversation or overwrite a destination draft queue.
   async function openRolloverProject(manual,returnToSource=false) {
+    if (manual && !returnToSource && normalizeText(getComposerText())) await recoverCarriedRolloverDraft();
     if (state.storageFault || state.running || state.runPromise || state.scopeSwitching || state.queueStartEditing
       || state.rolloverRecovering || state.scheduledSendActive || !validRolloverJournal(state.rolloverJournal)
       || getScopeKeyForLocation()!==state.scopeKey || normalizeText(getComposerText()) || hasBusyEvidence()
@@ -3816,6 +3900,15 @@
         item.status = "awaiting-response";
         item.submission.prepared = false;
       } else if (preparedRetryNeedsReview(item)) {
+        const first=rolloverFirstPrompt(item);
+        if (first) {
+          // If formatting prevents exact comparison, the user can attest
+          // that the visible first message is the manually sent handoff.
+          if (!acceptedPromptTextMatches(first,item.text) && !window.confirm("Check the first message in this new chat. If it is the Start new conversation message you already sent manually, choose OK to continue the queue WITHOUT sending it again. Cancel leaves the queue unchanged.")) return;
+          if (rolloverFirstPrompt(item)!==first) return;
+          item.status="awaiting-response";
+          item.submission.prepared=false;
+        } else {
         if (!preparedRetryCanRebase(item)) {
           showToast("Cannot retry safely: wait for the current response, stay in the original chat, and preserve or remove any unrelated draft.");
           return;
@@ -3829,6 +3922,7 @@
         } else {
           item.status = "pending";
           item.submission = null;
+        }
         }
       }
       state.pausedReason = "";
@@ -3854,9 +3948,44 @@
     }
   }
 
+  // A newly accepted prompt may render line breaks differently from the
+  // composer. Check the native message body, not its action buttons.
+  function acceptedPromptTextMatches(user,text) {
+    if (!user) return false;
+    const bodies=[
+      user.querySelector?.("[data-markdown-text-style='user-message']"),
+      user.querySelector?.("[data-user-message-bubble]"),
+      user.querySelector?.("[data-message-author-role='user']"),
+      user.querySelector?.("[data-markdown-copy='include']"),
+      user
+    ].filter(Boolean);
+    const expected=normalizeText(text);
+    return Boolean(expected && bodies.some(body=>[body.innerText,body.textContent].some(value=>normalizeText(value)===expected)));
+  }
+
+  // For the first handoff, the journal/snapshot identifies the original
+  // empty project draft. Require one native accepted user turn in the
+  // same project and never infer acceptance just because the editor cleared.
+  function rolloverFirstPrompt(item,marker=null) {
+    if (item?.kind!=="rollover" || !item.id?.startsWith("rollover-") || normalizeText(getComposerText())) return null;
+    const snapshot=item.submission;
+    const path=location.pathname,project=projectFromConversationPath(path);
+    if (!project) return null;
+    const fromSnapshot=snapshot?.prepared===true && isDraftScope(snapshot.scopeKey)
+      && !snapshot.userKeyBefore && !snapshot.userCountBefore && isVerifiedProjectDraft(snapshot.path,project);
+    const fromMarker=marker?.id && item.id==="rollover-"+marker.id
+      && validRolloverJournal(marker) && sameProject(marker.project,project) && path!==marker.sourcePath;
+    if (!fromSnapshot && !fromMarker) return null;
+    const users=getConversationTurns().filter(turn=>turn.role==="user");
+    if (users.length!==1) return null;
+    const user=users[0].node,key=getTurnIdentity(user,"user");
+    return /^user:(?:id|virtual):/.test(key) ? user : null;
+  }
+
   function preparedSubmissionAccepted(item) {
     const snapshot=item?.submission;
     if (item?.status!=="prepared" || snapshot?.prepared!==true || normalizeText(getComposerText())) return false;
+    if (item.kind==="rollover" && rolloverFirstPrompt(item) && acceptedPromptTextMatches(rolloverFirstPrompt(item),item.text)) return true;
     const current=getScopeKeyForLocation();
     const migrated=isDraftScope(snapshot.scopeKey) && isConversationScope(current)
       && sameProject(projectSegment(snapshot.path),projectFromConversationPath(location.pathname));
@@ -3866,15 +3995,12 @@
     if (!user || !(user.closest?.("[data-accepted-prompt-id]") || user.getAttribute?.("data-message-id")
       || user.querySelector?.("[data-message-id]"))) return false;
     const key=getTurnIdentity(user,"user");
-    const body=user.querySelector?.("[data-markdown-text-style='user-message']")
-      || user.querySelector?.("[data-user-message-bubble]")
-      || user.querySelector?.("[data-message-author-role='user']") || user;
     // A changed text hash on the SAME native prompt is not a new submission.
     const nativeKey = (value) => String(value || "").match(/^(user:(?:id:.+|virtual:\d+:[0-9a-f]+)):\d+:[0-9a-f]+$/)?.[1] || "";
     const beforeNative = nativeKey(snapshot.userKeyBefore);
     return Boolean(key && key!==snapshot.userKeyBefore
       && !(beforeNative && beforeNative === nativeKey(key))
-      && normalizeText(body.innerText || body.textContent || "")===normalizeText(item.text));
+      && acceptedPromptTextMatches(user,item.text));
   }
 
   function makeSubmissionSnapshot() {
