@@ -1,0 +1,324 @@
+<div align="center">
+  <img src="./icons/icon-128.png" alt="ChatGPT Queue Sender icon" width="112" height="112">
+
+# ChatGPT Queue Sender — ChatQueue
+
+**A local-first Firefox extension for sequential prompts, repeated tasks, scheduled queues, and conversation handoff on ChatGPT.**
+
+**Version 0.9.25 · Firefox Manifest V3 · Desktop-first · English / Chinese UI**
+
+[Installation](#installation) · [Quick start](#quick-start) · [Automatic conversation handoff](#automatic-conversation-handoff) · [Privacy and security](#privacy-and-security) · [Troubleshooting](#troubleshooting)
+</div>
+
+> [!NOTE]
+> This is an independently maintained third-party adaptation of [ChatGPT Queue Sender](https://github.com/hacrot3000/chatgpt-queue-sender). It is not an official OpenAI product and does not require an OpenAI API key. This repository contains the enhanced local build; the upstream Firefox Add-ons listing is a separate distribution and may not include these changes.
+
+## Overview
+
+Prepare prompts once and let ChatQueue submit them through the existing ChatGPT composer, in order, as the current response finishes. It is designed for long coding, review, research, and other multi-step workflows that would otherwise require repeatedly returning to the same browser tab.
+
+## Features
+
+| Feature | Description |
+| --- | --- |
+| Sequential message queue | Submit one prompt at a time after conservative completion checks. |
+| Configurable queue capacity | Default 10 entries; configurable from 1 to 500 per conversation. |
+| Repeated messages | Set 1–1,000 remaining sends per entry without duplicating its text. |
+| Queue start time | Delay the beginning of the entire queue until a selected local date and time. |
+| One-time scheduled send | Schedule a single prompt separately using Firefox background alarms. |
+| Automatic conversation handoff | Detect the conversation-length warning, open a new chat in the verified Project, submit a configured handoff prompt, and continue unsent work. |
+| Handoff recovery | Keep interrupted transfers visible; recover the original queue or return to the original chat. |
+| Chat and Work compatibility | Recognize supported normal Chat and Work completion states; wait for active work and user-input requests. |
+| Conversation isolation | Separate queues for individual conversations and new-chat drafts. |
+| Multi-tab execution | Run different conversations independently, with a renewable ownership lease to prevent competing senders in the same conversation. |
+| Queue Manager | Edit, reorder, copy, delete, undo additions, stop, resume, retry, and change repeat counts. |
+| Automatic retry | Bounded retries of recognized native ChatGPT error controls and recovery from eligible queue-lock interruptions. |
+| Completion alerts | Configurable sounds and Firefox/system notifications, including inactive-tab-only alerts. |
+| Saved prompts | Reusable local prompt library with JSON backup and merge-based import. |
+| Export & Transfer | Markdown export, Beta ZIP archive with selected attachments, and editable handoff instructions. |
+| File downloads | Direct download controls and a latest-response files panel; generation timer while a response is active. |
+| Local diagnostics | Structural, redacted troubleshooting snapshots and JSON export. |
+| UI integration | Light/dark theme synchronization, compact controls, English and Chinese localization. |
+
+## Installation
+
+### Requirements
+
+- Firefox Desktop 140 or later. The Android manifest declares Firefox 142 or later, but the modified UI and recovery workflows are desktop-oriented and have not been comprehensively validated on Android.
+- Git and Python 3 for the macOS/Linux source build script.
+- Node.js 18 or later for regression scripts (a current supported Node.js release is recommended).
+- Mozilla `web-ext` for optional automatic temporary loading into a dedicated development profile.
+
+### Build and load in your existing Firefox profile (macOS/Linux)
+
+```bash
+git clone https://github.com/hacrot3000/chatqueue.git
+cd chatqueue
+bash tools/install-firefox.sh --build-only
+```
+
+The build creates:
+
+- `dist/unpacked/` — the staged extension source.
+- `dist/chatgpt-queue-sender-0.9.25-local.xpi` — an unsigned local package (the filename follows the manifest version).
+
+1. Open `about:debugging#/runtime/this-firefox` in Firefox.
+2. Click **Load Temporary Add-on**.
+3. Select `dist/unpacked/manifest.json` in your checkout.
+4. Open or refresh [chatgpt.com](https://chatgpt.com/) (the legacy `chat.openai.com` host is also declared).
+5. Look for the queue button beside the composer controls.
+
+> [!IMPORTANT]
+> The locally modified XPI is unsigned. Standard Firefox release builds require a valid Mozilla signature for permanent installation. A temporary add-on must be loaded again after Firefox exits. Build from current source rather than relying on old checked-in XPI files or signatures. This repository does not claim a Mozilla-signed release of v0.9.25.
+
+### Optional: launch a dedicated development profile
+
+```bash
+npm install -g web-ext
+bash tools/install-firefox.sh --run
+```
+
+The script builds the extension and launches Firefox with a temporary add-on. Keep the terminal running. Sign in to ChatGPT in the dedicated profile when needed.
+
+| Platform | Default development profile |
+| --- | --- |
+| macOS | `~/Library/Application Support/ChatQueueDev/FirefoxProfile` |
+| Linux | `${XDG_DATA_HOME:-$HOME/.local/share}/chatqueue-dev/firefox-profile` |
+
+Use `CQS_FIREFOX_PROFILE` to choose a separate, unused development profile, or `CQS_FIREFOX_BINARY` to select a Firefox executable. If automatic launching encounters a profile permission error, use `--build-only` and manually load the extension instead. Do not disable Firefox signature enforcement or point `web-ext` at an active production profile.
+
+### Update an existing checkout
+
+```bash
+git switch main
+git pull --ff-only
+bash tools/install-firefox.sh --build-only
+```
+
+Click **Reload** for the temporary extension in `about:debugging`, then refresh **all** open ChatGPT tabs so they use the same version of the queue and locking logic. Do not clear extension storage as a routine update step. If the extension reports a storage fault, copy any unsaved prompts before reloading.
+
+## Quick start
+
+1. Type a prompt in the ChatGPT composer.
+2. Click the extension queue button instead of ChatGPT’s native Send button.
+3. Add more prompts while the current response runs. The queue starts automatically when its readiness checks pass, unless paused or scheduled for later.
+4. Click **Manage** on the queue preview to inspect or edit pending entries. Right-clicking the queue button, or clicking it with an empty composer, also opens the manager.
+
+To enqueue multiple separate prompts at once, use a standalone `---` line between them:
+
+```text
+Review the current implementation and fix reproducible issues.
+---
+Run the relevant regression tests.
+---
+Summarize the changes and remaining limitations.
+```
+
+The extension waits for a response to complete before processing the next prompt. An enabled Send button alone does not establish completion.
+
+### Repeat a message
+
+Open Queue Manager and adjust **Repeat remaining** using the minus/plus buttons or the numeric input. The default is 1; enter any integer from 1 to 1,000. Changes are saved automatically; direct numeric input commits when changed, on Enter, or when leaving the field. No Save button is needed.
+
+For example, queue `Continue` once and set its repeat count to `100`. This represents 100 sequential sends in one queue slot. Each confirmed completed attempt reduces the count by one; subsequent entries wait until the repetitions finish.
+
+The count includes the current in-progress attempt. Unconfirmed submissions are not automatically replayed. Repetitions not yet attempted can move to a new conversation during handoff. The automatically generated rollover entry itself is single-shot.
+
+### Configure queue capacity
+
+Open the Firefox toolbar extension popup. Under **Maximum queue messages**, enter a value from 1 to 500, then click **Save** or press Enter. Lowering the limit does not truncate an existing queue. Repeat counts do not consume additional entry slots. This setting is unrelated to ChatGPT account usage limits.
+
+## Scheduling
+
+| Mode | How it works |
+| --- | --- |
+| Queue start time | A one-time gate for the regular queue; after the first start, entries follow ordinary sequential sending. |
+| One-time scheduled send | An independent scheduled prompt, triggered by a Firefox background alarm. |
+
+### Delay the entire queue
+
+Open Queue Manager, set **Queue start time**, and click **Schedule start** before adding prompts. You may schedule an empty queue and fill it later. **Start now** removes the delay, while **Cancel & pause** cancels the deadline without starting the queue. Existing errors, manual stops, and uncertain submissions are not bypassed.
+
+Times use the browser’s local clock. Keep the matching ChatGPT tab and Firefox running. A delayed queue can start after the deadline when its tab resumes; the feature does not wake a sleeping computer or guarantee exact-time execution.
+
+### Schedule one independent message
+
+Type a prompt and press and hold the queue button (about 0.7 seconds). Edit the prompt and select a date/time in the scheduled-send panel, then confirm. Scheduled entries appear in Queue Manager. Firefox uses an alarm to attempt the send in the bound conversation and reports success or failure locally.
+
+This is not a recurring alarm. A missing target tab, active work, an existing manual draft, or an unavailable lock can prevent the send. An alarm more than two minutes late is marked failed rather than silently sending an outdated message. Firefox cannot send prompts while fully closed.
+
+## Automatic conversation handoff
+
+For long-running Project conversations, configure a continuation prompt in advance:
+
+1. Open Queue Manager.
+2. Below **Queue start time**, find **Start new conversation messages**.
+3. Enter the handoff instructions and click **Save**. Leave the field empty to disable automatic handoff.
+
+Example for a coding workflow:
+
+```text
+Continue the project from the latest HANDOFF document in the repository.
+Read the current branch and verify the last completed checkpoint.
+Do not repeat completed tasks. Continue the remaining work and update the handoff.
+```
+
+When ChatGPT displays its native maximum conversation length warning, ChatQueue is designed to:
+
+```mermaid
+flowchart TD
+    A[Conversation length warning] --> B[Persist source queue and transfer journal]
+    B --> C[Open Start new chat]
+    C --> D{Verified empty draft in same Project?}
+    D -->|Yes| E[Transfer remaining queue and settings]
+    E --> F[Send configured handoff prompt once]
+    F --> G[Wait for completion and continue queue]
+    D -->|No| H[Preserve source and expose recovery controls]
+    H --> D
+```
+
+The extension prefers the native **Start new chat** control. It validates the Project ID, destination scope, and empty composer/transcript before transferring. Where supported, a generic home or same-Project intermediate page can be redirected once to the recorded Project landing page. The handoff prompt and unattempted queue entries are carried forward; previously submitted but unresolved attempts stay in the original conversation for review.
+
+If automatic transfer cannot be verified, use **Recover queue** on the preview bar or in Queue Manager. **Original chat** returns to the recorded source. A pending transfer remains visible even when the current draft has no queue entries. Do not add a replacement queue or delete the original one while recovery is pending.
+
+> [!WARNING]
+> Automatic handoff is limited to verifiable ChatGPT Project routes and same-tab continuation. It does not merge into an existing conversation or an occupied draft, generate a complete conversation summary automatically, or bypass account quotas. The 10-minute automatic transfer window can be refreshed through explicit recovery. Changes to ChatGPT routing or UI can still require manual recovery.
+
+## Queue safety and multi-tab behavior
+
+Queue state is scoped by conversation ID, or by browser tab for a new draft. Different conversations can run concurrently. Tabs viewing the same conversation coordinate through extension-local leases, with a 180-second expiry and 10-second renewal attempts. Ownership is checked again before sending and active queue commits are fenced against expired owners.
+
+The queue preserves manual composer drafts, checks response identities and completion evidence, and attempts to recover from eligible lease interruptions by rereading persisted state. It records a sending marker before submission. If submission is ambiguous after an interruption, review the actual conversation before choosing Retry; a blind retry may duplicate a message.
+
+Work support uses recognized native task-turn states and checks for visible activity, approvals, and user-input controls. It does not automatically grant permissions or approve actions. **Stop** pauses future queue sends rather than canceling ChatGPT’s current response; **Resume** continues a stopped queue, and **Retry** handles errors subject to safety checks.
+
+## Saved prompts, exports, and notifications
+
+Open **Export & Transfer** near the ChatGPT header for reusable prompts, exports and manual handoff tools. The saved prompt library is shared across conversations, with no fixed 30-entry cap (browser storage quotas still apply). Add, edit, sort, copy, or enqueue prompts; export a JSON backup and import by merging prompt IDs rather than replacing the entire library.
+
+- **Markdown:** export the available conversation branch with message order, headings, code, tables, links, and visible attachment information.
+- **ZIP archive (Beta):** review attachment selections and versions, then create a local archive containing Markdown, `User Uploads/`, `Provided by ChatGPT/`, and `export-report.txt`. Unavailable or expired files may fail independently and are recorded in the report.
+- **Manual conversation handoff:** preview/edit a structured handoff instruction, queue it in the current chat, then copy the resulting summary. This is separate from automatic rollover using a preconfigured prompt.
+- **Direct downloads:** download assistant-provided files and images without always opening the native preview. The latest-response panel also provides file shortcuts and a generation timer. Automatic file discovery scans local DOM; ambiguous metadata is resolved when needed for a requested download.
+
+Use the toolbar popup to enable completion sounds or desktop notifications, restrict completion alerts to inactive tabs, or test alerts. One-time scheduled-send result notifications are separate from general completion preferences.
+
+## Privacy and security
+
+The active extension is local-first. It is designed without a developer-operated backend, analytics, telemetry, advertising SDKs or remotely loaded executable code. Queue contents, saved prompts, schedules, transfer journals and diagnostic state are stored in Firefox extension storage. User-authorized prompts are submitted to ChatGPT through its existing UI and are subject to the service’s own data handling.
+
+| Permission | Purpose |
+| --- | --- |
+| `storage` | Local queue, settings, locks, saved prompts, schedules and recovery data. |
+| `alarms` | Trigger one-time scheduled sends. |
+| `notifications` | Local completion and scheduling alerts. |
+| `downloads` | User-requested file downloads. |
+| Host permissions | ChatGPT, OpenAI and oaiusercontent HTTPS hosts for conversation/attachment functionality. |
+
+The manifest declares no required data collection and does not request `cookies` or `webRequest`. Authenticated conversation API calls for export/download use the signed-in ChatGPT session, with same-origin checks and redirect rejection. Background archive/download operations validate sender and allowed destinations. Authenticated downloads avoid passing authorization headers to uncontrolled download-manager redirects; normal signed CDN downloads may follow ordinary browser redirects. Storage failures stop unsafe queue execution instead of falling back to website localStorage.
+
+This is not a claim of a complete network sandbox or a formal security audit. Exports can contain private chat content and attachments, and remain the user’s responsibility. Review exported files and diagnostics before sharing.
+
+See [Security and web compatibility](SECURITY_WEB_COMPAT.md) for the review record. **The existing `PRIVACY.md` describes an earlier imported extension, not the current runtime; this section documents the active implementation.**
+
+## Troubleshooting
+
+| Symptom / status | Action |
+| --- | --- |
+| `Future sending stopped` | Click **Resume** on the queue preview or in Queue Manager. |
+| `Sending paused` | Inspect the displayed reason; resolve the problem before Retry. |
+| `composer-draft` | Preserve or clear the manual draft, then retry. |
+| `completion-control-missing` / `assistant-response-missing` | Confirm the response is actually finished; export diagnostics if waiting persists. |
+| `owned-by-another-tab` | Let the owning tab finish, or stop its queue before resuming here. |
+| `lease-lost` / `runtime-disconnected` | Allow recovery, or reload the extension and refresh all tabs if the runtime is disconnected. Review any uncertain submission first. |
+| `target-project-unverified` | Use **Recover queue** or **Original chat**. Do not recreate the original queue or clear storage. |
+| `handoff-missing` | Save the continuation prompt in the source conversation. |
+| Storage failure | Copy unsaved prompts before reload; avoid destructive storage resets. |
+
+### Export a diagnostic report
+
+Use **Manage → Export diagnostics** for a fresh report, or **Export last diagnostics** in the toolbar popup for the latest automatically captured report. The diagnostics are designed to include bounded structural DOM attributes, wait reasons, queue counts, lock state and handoff verification flags without raw conversation text, prompts, credentials or full conversation URLs. Reports stay local unless you choose to share them.
+
+For a bug report, include the extension version, Firefox version, OS, Chat or Work mode, steps to reproduce, and redacted diagnostics. Use the [repository issue tracker](https://github.com/hacrot3000/chatqueue/issues).
+
+## Development and validation
+
+The local build is dependency-light. There is no upstream npm package manifest or AMO publishing pipeline in this repository. Use the actual local scripts:
+
+```bash
+# Source-level regression checks
+node tests/security-smoke.cjs
+
+# Security smoke suite plus five imported regression scripts
+bash tools/test-upstream-regressions.sh
+
+# Rebuild and validate the unsigned XPI structure, CRC and manifest
+bash tools/install-firefox.sh --build-only
+```
+
+The v0.9.25 review recorded **177 passing smoke checks in an isolated JavaScript simulation**. This is not equivalent to running the full suite in native Node.js or testing all features in a live Firefox session. Run the commands on a development machine and verify ordinary Chat, Work, two concurrent tabs, interrupted submissions, repeat counts, scheduling, Project handoff/recovery, export and downloads before distributing a build.
+
+```text
+.
+├── manifest.json
+├── background.js
+├── content.js
+├── content.css
+├── queue-settings.js
+├── i18n.js
+├── _locales/
+├── icons/
+├── popup/
+├── export/
+├── tests/
+├── tools/
+│   ├── install-firefox.sh
+│   └── test-upstream-regressions.sh
+└── dist/                     # generated/staged build output
+```
+
+## Documentation
+
+| Document | Topic |
+| --- | --- |
+| [QUEUE_LIMIT.md](QUEUE_LIMIT.md) | Configurable queue capacity |
+| [QUEUE_REPEAT.md](QUEUE_REPEAT.md) | Per-message repetition |
+| [QUEUE_START_TIME.md](QUEUE_START_TIME.md) | Delayed queue start |
+| [QUEUE_ROLLOVER.md](QUEUE_ROLLOVER.md) | Project continuation and recovery |
+| [QUEUE_LEASE.md](QUEUE_LEASE.md) | Multi-tab locking and interruption recovery |
+| [QUEUE_READINESS.md](QUEUE_READINESS.md) | Queue readiness checks |
+| [WORK_COMPAT.md](WORK_COMPAT.md) | ChatGPT Work support |
+| [QUEUE_DIAGNOSTICS.md](QUEUE_DIAGNOSTICS.md) | Local troubleshooting and installation |
+| [SECURITY_WEB_COMPAT.md](SECURITY_WEB_COMPAT.md) | Security review and compatibility changes |
+| [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md) | Upstream provenance and imported tests |
+
+These technical notes record individual development stages; some branch instructions or earlier version numbers are historical. The current manifest and this README describe the merged `main` build.
+
+## Recent changes
+
+| Version | Highlights |
+| --- | --- |
+| 0.9.25 | Project ID normalization, persistent transfer visibility and manual recovery. |
+| 0.9.24 | Recognize native `aside[role="alert"]` conversation-limit banners. |
+| 0.9.23 | Persistent per-entry repetition counts and rollover of unattempted repetitions. |
+| 0.9.22 | Longer leases, hidden-tab recovery and ownership-checked queue commits. |
+| 0.9.21 | Improved native limit-warning recognition and transfer diagnostics. |
+| 0.9.20 | Resume/Retry on the queue preview and accessible Manager controls. |
+| 0.9.19 | Durable lease authority and pre-send lease validation. |
+| 0.9.18 | ChatGPT Work completion compatibility. |
+| 0.9.17 | Automatic same-Project conversation rollover and handoff prompts. |
+| 0.9.16 | One-time queue start gate. |
+| 0.9.13–0.9.15 | Configurable queue limit, current composer/turn recognition and improved diagnostics. |
+| 0.9.12 baseline | Upstream sequential queue, one-time schedules, export/downloads, prompt library and generation tracking. |
+
+## Limitations
+
+- ChatGPT is a changing web application. UI or routing updates may require new selectors and additional validation.
+- Browser suspension, background timer throttling, network failures, and unsupported Work states can delay or pause execution.
+- Neither scheduling nor automatic handoff can bypass login, subscription, model availability, rate limits or message quotas.
+- ZIP export and direct downloads cannot guarantee access to old, revoked or expired attachments. Security restrictions may prevent some downloads that ChatGPT’s native UI can still handle.
+- The modified extension is not comprehensively tested on Firefox Android or verified as a signed permanent release.
+
+## Credits
+
+Based on [hacrot3000/chatgpt-queue-sender](https://github.com/hacrot3000/chatgpt-queue-sender), with the original runtime baseline and subsequent local improvements documented in [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md). Upstream authorship and applicable rights remain with the respective rights holders; this README does not grant a new software license.
