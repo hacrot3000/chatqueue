@@ -901,3 +901,8 @@ button#cqs-floating-button[data-cqs-theme="dark"] {
 #cqs-manager button[hidden] {
   display: none !important;
 }
+
+#cqs-manager .cqs-item-repeat { display:flex; align-items:center; flex-wrap:wrap; gap:5px; margin-top:6px; font-size:12px; }
+#cqs-manager .cqs-item-repeat span { margin-right:3px; }
+#cqs-manager .cqs-item-repeat input { width:76px; min-width:0; box-sizing:border-box; padding:4px 6px; border:1px solid rgba(142,142,160,.36); border-radius:7px; background:var(--main-surface-primary,#fff); color:var(--text-primary,#111827); font:inherit; text-align:center; }
+#cqs-manager .cqs-item-repeat button { min-width:28px; padding:4px 7px; }

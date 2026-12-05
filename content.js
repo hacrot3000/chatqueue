@@ -394,6 +394,29 @@
     state.leaseExpiresAt=response.expiresAt;
   }
 
+  function normalizeRepeatRemaining(value) {
+    return Number.isSafeInteger(value) && value >= 1 ? Math.min(1000,value) : 1;
+  }
+
+  function queueRemainingSends(queue) {
+    return queue.reduce((sum,item)=>sum+(item.kind==="rollover"?1:normalizeRepeatRemaining(item.repeatRemaining)),0);
+  }
+
+  // Count includes the current attempt while awaiting its response.
+  function consumeCompletedRepeat(queue,id) {
+    const index=queue.findIndex(item=>item.id===id);
+    if (index<0) return false;
+    const item=queue[index];
+    const remaining=item.kind==="rollover"?1:normalizeRepeatRemaining(item.repeatRemaining);
+    if (remaining===1) queue.splice(index,1);
+    else {
+      item.repeatRemaining=remaining-1;
+      item.status="pending";
+      item.submission=null;
+    }
+    return true;
+  }
+
   function serializeQueueState(value, scopeKey = state.scopeKey) {
     const normalizedScopeKey = String(scopeKey || "");
     return {
@@ -406,9 +429,10 @@
       queueStartAt: Number.isSafeInteger(value.queueStartAt) && value.queueStartAt > 0 ? value.queueStartAt : 0,
       newConversationMessage: String(value.newConversationMessage || "").slice(0, 20000),
       rolloverId: String(value.rolloverId || ""),
-      queue: value.queue.map(({ id, text, status, submission, kind, promptId }) => ({
+      queue: value.queue.map(({ id, text, status, submission, kind, promptId, repeatRemaining }) => ({
         id,
         text,
+        repeatRemaining: kind === "rollover" ? 1 : normalizeRepeatRemaining(repeatRemaining),
         kind: kind === "handoff" || kind === "saved-prompt" || kind === "rollover" ? kind : "",
         promptId: kind === "saved-prompt" ? String(promptId || "") : "",
         status: status || "pending",
@@ -465,6 +489,7 @@
           .map((item) => ({
             id: item.id || uid(),
             text: String(item.text || ""),
+            repeatRemaining: item.kind === "rollover" ? 1 : normalizeRepeatRemaining(item.repeatRemaining),
             kind: item.kind === "handoff" || item.kind === "saved-prompt" || item.kind === "rollover" ? item.kind : "",
             promptId: item.kind === "saved-prompt" ? String(item.promptId || "") : "",
             status: item.status === "awaiting-response" && item.submission ? "awaiting-response" : ["sending", "uncertain"].includes(item.status) ? "uncertain" : "pending",
@@ -591,8 +616,8 @@
   }
 
   function getRunTotal() {
-    if (!state.running) return state.queue.length;
-    return Math.max(state.runTotal || 0, state.runDone + state.queue.length, 1);
+    if (!state.running) return queueRemainingSends(state.queue);
+    return Math.max(state.runTotal || 0, state.runDone + queueRemainingSends(state.queue), 1);
   }
 
   function getRunCurrentIndex() {
@@ -1628,7 +1653,7 @@
   }
 
   function syncRunTotal() {
-    if (state.running) state.runTotal = state.runDone + state.queue.length;
+    if (state.running) state.runTotal = state.runDone + queueRemainingSends(state.queue);
   }
 
   function markManagerDirty() {
@@ -2085,6 +2110,16 @@
 
     manager.addEventListener("click", onCqsClick);
     manager.addEventListener("input", onManagerInput);
+    manager.addEventListener("change", event => {
+      if (!event.isTrusted) return;
+      const input=event.target.closest("[data-cqs-repeat-input]");
+      if (input) void changeItemRepeat(getItemIdFromAction(input),Number(input.value),false);
+    });
+    manager.addEventListener("keydown", event => {
+      if (!event.isTrusted || event.key!=="Enter") return;
+      const input=event.target.closest("[data-cqs-repeat-input]");
+      if (input) {event.preventDefault();input.blur();}
+    });
     manager.querySelector("[data-cqs-queue-start-input]").addEventListener("input", event => {
       if (event.isTrusted) event.target.dataset.cqsEdited = "1";
     });
@@ -2144,7 +2179,22 @@
       actions.appendChild(makeActionButton(tr("複製", "Copy"), "copy-item"));
       actions.appendChild(makeActionButton(tr("刪除", "Delete"), "delete-item", state.running && index === 0));
 
+      const repeat=document.createElement("div");
+      repeat.className="cqs-item-repeat";
+      const label=document.createElement("span");
+      label.textContent=tr("剩餘次數","Repeat remaining");
+      const minus=makeActionButton("−","repeat-minus");
+      minus.setAttribute("aria-label",tr("減少次數","Decrease repeat count"));
+      const number=document.createElement("input");
+      number.type="number";number.min="1";number.max="1000";number.step="1";
+      number.dataset.cqsRepeatInput="1";
+      number.setAttribute("aria-label",tr("剩餘發送次數","Remaining sends"));
+      number.value=String(item.kind==="rollover"?1:normalizeRepeatRemaining(item.repeatRemaining));
+      const plus=makeActionButton("+","repeat-plus");
+      plus.setAttribute("aria-label",tr("增加次數","Increase repeat count"));
+      repeat.append(label,minus,number,plus);
       body.appendChild(textarea);
+      body.appendChild(repeat);
       body.appendChild(actions);
       card.appendChild(indexEl);
       card.appendChild(body);
@@ -2330,6 +2380,78 @@
         && !value.scheduledSendActive };
   }
 
+  function canEditRepeat(item) {
+    return Boolean(item && item.kind!=="rollover" && state.initialized && !state.storageFault
+      && !state.scopeSwitching && !state.queueStartEditing && !state.rolloverId && !state.rolloverRecovering
+      && !state.scheduledSendActive && state.scopeKey===getScopeKeyForLocation()
+      && (state.running ? !state.abort && !state.leaseInterrupted && state.leaseScope===state.scopeKey
+        && Boolean(state.leaseToken) && state.leaseExpiresAt>Date.now() : !state.runPromise));
+  }
+
+  function renderRepeatControls(manager) {
+    for (const card of manager.querySelectorAll("[data-cqs-item-id]")) {
+      const item=state.queue.find(x=>x.id===card.dataset.cqsItemId);
+      const input=card.querySelector("[data-cqs-repeat-input]");
+      if (!item || !input) continue;
+      const value=item.kind==="rollover"?1:normalizeRepeatRemaining(item.repeatRemaining);
+      const enabled=canEditRepeat(item);
+      if (!input.matches(":focus")) input.value=String(value);
+      input.disabled=!enabled;
+      card.querySelector("[data-cqs-action='repeat-minus']").disabled=!enabled||value<=1;
+      card.querySelector("[data-cqs-action='repeat-plus']").disabled=!enabled||value>=1000;
+    }
+  }
+
+  async function changeItemRepeat(id,value,isDelta) {
+    let item=state.queue.find(x=>x.id===id);
+    if (!canEditRepeat(item)) {renderUi();return;}
+    if (!Number.isSafeInteger(value) || (!isDelta && (value<1||value>1000))) {
+      markManagerDirty();renderUi();
+      showToast(tr("請輸入 1 至 1000 次","Enter a repeat count from 1 to 1000."));
+      return;
+    }
+    const apply=target=>{
+      target.repeatRemaining=normalizeRepeatRemaining(isDelta?normalizeRepeatRemaining(target.repeatRemaining)+value:value);
+      syncRunTotal();
+    };
+    const scope=state.scopeKey;
+    if (state.running) {
+      apply(item);
+      renderUi();
+      if (!(await storageSet(state,scope))) showToast("Repeat change could not be saved. Check the queue before retrying.");
+      return;
+    }
+    // An idle edit must not overwrite a queue owned by another tab.
+    state.queueStartEditing=true;
+    state.autoRunArmed=false;
+    let acquired=false;
+    try {
+      await state.pendingPersist;
+      if (state.storageFault || getScopeKeyForLocation()!==scope) return;
+      const lease=await acquireQueueLease(scope);
+      if (!lease.ok) {showToast("Queue lock unavailable; repeat count unchanged.");return;}
+      acquired=true;
+      const saved=await storageGet(scope);
+      if (!saved || state.storageFault || getScopeKeyForLocation()!==scope) return;
+      applySavedQueueState(saved);
+      item=state.queue.find(x=>x.id===id);
+      if (!item || item.kind==="rollover" || state.rolloverId) return;
+      apply(item);
+      const result=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_SAVE",scopeKey:scope,token:state.leaseToken,snapshot:serializeQueueState(state,scope)});
+      if (!result.ok) {
+        const latest=await storageGet(scope);
+        if (latest && getScopeKeyForLocation()===scope) applySavedQueueState(latest);
+        showToast("Repeat change not saved; queue lock unavailable.");
+      }
+    } finally {
+      if (acquired) await releaseQueueLease(scope);
+      state.queueStartEditing=false;
+      markManagerDirty();
+      renderUi();
+      requestAutoRun();
+    }
+  }
+
   function renderUi() {
     const bar = ensurePreviewBar();
     const manager = ensureManager();
@@ -2351,6 +2473,7 @@
     bar.hidden = !hasPending;
 
     const runTotal = getRunTotal();
+    const remainingSends=queueRemainingSends(state.queue);
     const runCurrent = getRunCurrentIndex();
     setTextIfChanged(count, state.running
       ? `${runCurrent}/${runTotal}`
@@ -2359,6 +2482,7 @@
         : hasScheduled
           ? tr("定時 {count}", "Scheduled {count}", { count: state.scheduleItems.length })
           : tr("佇列 {count}", "Queue {count}", { count: state.queue.length }));
+    if (!state.running && remainingSends>state.queue.length) setTextIfChanged(count,count.textContent+" · "+remainingSends+" sends");
 
     if (state.running) {
       const statusText = getQueueStatusText(state.queue[0]?.status) + (state.queueWaitReason ? " [" + state.queueWaitReason + "]" : "");
@@ -2425,6 +2549,7 @@
         : state.scheduleItems.length
           ? tr("佇列 {count}/{max} · 定時 {scheduled}", "Queue {count}/{max} · Scheduled {scheduled}", { count: state.queue.length, max: state.maxQueue, scheduled: state.scheduleItems.length })
           : `${state.queue.length}/${state.maxQueue}`);
+      if (remainingSends>state.queue.length) setTextIfChanged(managerCount,managerCount.textContent+" · "+remainingSends+" sends remaining");
     }
 
     renderQueueStart(manager);
@@ -2434,6 +2559,7 @@
       renderManagerList();
       state.managerDirty = false;
     }
+    if (state.managerOpen) renderRepeatControls(manager);
 
     updateFloatingButton();
     positionManager();
@@ -2534,6 +2660,11 @@
         showToast(tr("已取消這則定時發送。", "Scheduled send canceled."));
       }
       await refreshScheduledItems();
+      return;
+    }
+
+    if (action === "repeat-minus" || action === "repeat-plus") {
+      await changeItemRepeat(getItemIdFromAction(actionEl),action==="repeat-plus"?1:-1,true);
       return;
     }
 
@@ -2740,6 +2871,7 @@
       text,
       kind: normalizedKind,
       promptId: normalizedKind === "saved-prompt" ? String(options.promptId || "") : "",
+      repeatRemaining: 1,
       status: "pending",
     }));
     state.queue.push(...accepted);
@@ -2890,12 +3022,20 @@
     const text = String(saved.newConversationMessage || "").trim();
     if (!text || saved.rolloverId !== id || saved.pausedReason !== "error" || !Array.isArray(saved.queue)
       || saved.queue.some(item => item.kind === "rollover")) return null;
-    const retained = saved.queue.filter(item => ["sending","uncertain","awaiting-response"].includes(item.status)).map(item => ({...item,status:"uncertain",submission:null}));
-    const pending = saved.queue.filter(item => !["sending","uncertain","awaiting-response"].includes(item.status)).map(item => ({...item,status:"pending",submission:null}));
+    const retained=[], pending=[];
+    for (const item of saved.queue) {
+      const remaining=normalizeRepeatRemaining(item.repeatRemaining);
+      if (["sending","uncertain","awaiting-response"].includes(item.status)) {
+        // Preserve only the possibly submitted attempt in the source; all
+        // never-attempted repetitions travel with the continuation.
+        retained.push({...item,repeatRemaining:1,status:"uncertain",submission:null});
+        if (remaining>1) pending.push({...item,id:item.id+"-rollover-"+id,repeatRemaining:remaining-1,status:"pending",submission:null});
+      } else pending.push({...item,repeatRemaining:remaining,status:"pending",submission:null});
+    }
     return {
       source: {...saved, rolloverId:"", queue:retained, pausedReason:"error", failureCode:"conversation-length-limit", queueStartAt:0},
       target: {...saved, scopeKey:newScope, conversationId:"", savedPath:"", rolloverId:"", pausedReason:"", failureCode:"", queueStartAt:0,
-        queue:[{id:"rollover-"+id,text,kind:"rollover",status:"pending",submission:null},...pending]},
+        queue:[{id:"rollover-"+id,text,kind:"rollover",repeatRemaining:1,status:"pending",submission:null},...pending]},
     };
   }
 
@@ -3213,7 +3353,7 @@
         version: (firefoxApi || chromeApi)?.runtime?.getManifest?.().version || "unknown",
         trigger, reason: reason || "unknown", phase: phase || "unknown",
         waitMs: state.queueWaitSince ? Date.now() - state.queueWaitSince : 0,
-        queue: { count: state.queue.length, running: state.running, pausedReason: state.pausedReason,
+        queue: { count: state.queue.length, remainingSends: queueRemainingSends(state.queue), running: state.running, pausedReason: state.pausedReason,
           startScheduled: state.queueStartAt > 0, startPending: queueStartPending(),
           status: state.queue[0]?.status || "", failureCode: safeFailureCode(state.lastFailureCode), scheduled: state.scheduledSendActive,
           scopeMatches: state.scopeKey === getScopeKeyForLocation(), hasLease: Boolean(state.leaseToken),
@@ -3683,7 +3823,7 @@
     state.pausedReason = "";
     state.lastError = "";
     state.runDone = 0;
-    state.runTotal = state.queue.length;
+    state.runTotal = queueRemainingSends(state.queue);
     closeManager();
     renderUi();
 
@@ -3706,10 +3846,10 @@
           if (outcome.completed) {
             window.__CQS_HANDOFF_PROMPT__?.onQueueItemCompleted(current.kind || "");
           }
-          removeQueueItemById(current.id);
+          consumeCompletedRepeat(state.queue,current.id);
           state.runDone += 1;
           syncRunTotal();
-          storageSet(state);
+          if (!(await storageSet(state))) throw new Error("Completed repetition could not be saved; queue paused");
           markManagerDirty();
           renderUi();
         }

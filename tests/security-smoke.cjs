@@ -41,7 +41,9 @@ async function runChecks(read, URLCtor = URL) {
   const isolated = new Function("firefoxApi","chromeApi","storageFailure",storage+";return {storageReadKey,storageWriteKey,storageRemoveKey};")({storage:{local:{get:async()=>{throw Error("fixture");},set:async()=>{throw Error("fixture");},remove:async()=>{throw Error("fixture");}}}},null,()=>failures++);
   check("storage failures stop without fallback", await isolated.storageReadKey("queue") === null && await isolated.storageWriteKey("queue",{}) === false && await isolated.storageRemoveKey("queue") === false && failures === 3);
   const state = {};
-  const restore = new Function("state","uid","safeFailureCode",extract(content,"  function applySavedQueueState(","  async function migrateDraftScopeToConversation(")+";return applySavedQueueState;")(state,()=>"fixture",v=>v||"");
+  const repeatHelpers=extract(content,"  function normalizeRepeatRemaining(","  function serializeQueueState(");
+  const repeats=new Function(repeatHelpers+";return {normalizeRepeatRemaining,queueRemainingSends,consumeCompletedRepeat};")();
+  const restore = new Function("state","uid","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function applySavedQueueState(","  async function migrateDraftScopeToConversation(")+";return applySavedQueueState;")(state,()=>"fixture",v=>v||"",repeats.normalizeRepeatRemaining);
   restore({queue:[{text:"fixture",status:"sending"}]});
   check("interrupted submission is uncertain and paused",state.queue[0].status==="uncertain"&&state.pausedReason==="error");
   restore({queue:[{text:"fixture",status:"awaiting-response",submission:{userCountBefore:1}}]});
@@ -151,7 +153,7 @@ async function runChecks(read, URLCtor = URL) {
   check("cancel schedule pauses instead of sending immediately",content.includes('action === "cancel-queue-start"')&&content.includes('if (state.queue.length && !state.pausedReason) state.pausedReason = "stopped";'));
 
   const rolloverHelpers=extract(content,"  function projectFromConversationPath(","  function renderRolloverSettings(");
-  const rollover=new Function(rolloverHelpers+";return {projectFromConversationPath,isVerifiedProjectDraft,planRollover};")();
+  const rollover=new Function("normalizeRepeatRemaining",rolloverHelpers+";return {projectFromConversationPath,isVerifiedProjectDraft,planRollover};")(repeats.normalizeRepeatRemaining);
   check("project route is exact",rollover.projectFromConversationPath("/g/g-p-test/c/abcdefgh")==="g-p-test"&&!rollover.projectFromConversationPath("/c/abcdefgh"));
   check("never transfer across project or into existing chat",rollover.isVerifiedProjectDraft("/g/g-p-test/project","g-p-test")&&!rollover.isVerifiedProjectDraft("/g/g-p-other/project","g-p-test")&&!rollover.isVerifiedProjectDraft("/g/g-p-test/c/abcdefgh","g-p-test"));
   const savedRollover={rolloverId:"fixture",pausedReason:"error",newConversationMessage:"handoff",queue:[{id:"a",text:"old",status:"awaiting-response"},{id:"b",text:"next",status:"pending"},{id:"c",text:"later",status:"pending"}]};
@@ -278,6 +280,24 @@ async function runChecks(read, URLCtor = URL) {
   check("resume rendered in both preview and manager",content.includes('const continueBtns = [bar, manager]')&&extract(content,"  function ensurePreviewBar(","  function placePreviewBar(").includes('data-cqs-action="continue"'));
   check("lease-induced stop is reported as error",content.includes('reportQueueStopped();')&&content.includes('captureQueueDiagnostic("queue-stop", failure, "run-stop")'));
   check("manager has separately scrollable settings and list",content.includes('class="cqs-manager-body"')&&load("content.css").includes("#cqs-manager .cqs-manager-body"));
+  check("old message defaults to one repeat",(()=>{restore({queue:[{text:"old",status:"pending"}]});return state.queue[0].repeatRemaining===1})());
+  check("repeat survives restore without expansion",(()=>{restore({queue:[{id:"r",text:"continue",repeatRemaining:100,status:"pending"}]});return state.queue.length===1&&state.queue[0].repeatRemaining===100})());
+  check("invalid repeat values default or clamp safely",[null,undefined,"100",NaN,0,-1,1.5].every(x=>repeats.normalizeRepeatRemaining(x)===1)&&repeats.normalizeRepeatRemaining(1001)===1000);
+  const loop=[{id:"r",text:"continue",repeatRemaining:100,status:"awaiting-response",submission:{}},{id:"next",text:"next"}];
+  check("repeat counts logical sends, not rows",repeats.queueRemainingSends(loop)===101&&loop.length===2);
+  repeats.consumeCompletedRepeat(loop,"r");
+  check("completion decrements exactly one and resets submission",loop.length===2&&loop[0].repeatRemaining===99&&loop[0].status==="pending"&&loop[0].submission===null);
+  for(let i=0;i<99;i++)repeats.consumeCompletedRepeat(loop,"r");
+  check("all 100 repetitions finish before next row",loop.length===1&&loop[0].id==="next");
+  check("missing row cannot consume another repeat",!repeats.consumeCompletedRepeat(loop,"r")&&loop.length===1);
+  const one=[{id:"h",kind:"rollover",repeatRemaining:100}];
+  check("automatic handoff is always one-shot",repeats.queueRemainingSends(one)===1&&repeats.consumeCompletedRepeat(one,"h")&&one.length===0);
+  const repeatPlan=rollover.planRollover({...savedRollover,queue:[{id:"head",text:"continue",repeatRemaining:100,status:"awaiting-response"},{id:"other",text:"later",repeatRemaining:4,status:"pending"}]},"fixture","draft-tab:12");
+  check("rollover retains one ambiguous attempt and transfers unsent repeats",repeatPlan.source.queue[0].repeatRemaining===1&&repeatPlan.source.queue[0].status==="uncertain"&&repeatPlan.target.queue[0].repeatRemaining===1&&repeatPlan.target.queue[1].repeatRemaining===99&&repeatPlan.target.queue[1].id!=="head"&&repeatPlan.target.queue[2].repeatRemaining===4);
+  const serializer=new Function("state","location","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function serializeQueueState(","  function storageSet(")+";return serializeQueueState;")({}, {pathname:"/c/fixture"},v=>v||"",repeats.normalizeRepeatRemaining);
+  check("durable repeat field round trips",serializer({queue:[{id:"r",text:"continue",repeatRemaining:100}]},"conversation:fixture").queue[0].repeatRemaining===100);
+  check("repeat edit controls require trusted interaction and save without explicit Save",content.includes('if (!event.isTrusted) return;\n      const input=event.target.closest("[data-cqs-repeat-input]")')&&content.includes('await changeItemRepeat(getItemIdFromAction(actionEl)')&&content.includes('type:"CQS_QUEUE_LEASE_SAVE",scopeKey:scope,token:state.leaseToken,snapshot:serializeQueueState(state,scope)'));
+  check("completion persists decrement before next attempt",content.includes('consumeCompletedRepeat(state.queue,current.id);')&&content.includes('if (!(await storageSet(state))) throw new Error("Completed repetition could not be saved; queue paused")'));
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;
