@@ -152,7 +152,7 @@ async function runChecks(read, URLCtor = URL) {
   check("due schedule is consumed and persisted before first send",startSource.indexOf("state.queueStartAt = 0;")<startSource.indexOf("await sendOne(current)")&&startSource.indexOf("await storageSet(state)")<startSource.indexOf("await sendOne(current)"));
   check("cancel schedule pauses instead of sending immediately",content.includes('action === "cancel-queue-start"')&&content.includes('if (state.queue.length && !state.pausedReason) state.pausedReason = "stopped";'));
 
-  const rolloverHelpers=extract(content,"  function projectFromConversationPath(","  function renderRolloverSettings(");
+  const rolloverHelpers=extract(content,"  function projectSegment(","  function renderRolloverSettings(");
   const rollover=new Function("normalizeRepeatRemaining",rolloverHelpers+";return {projectFromConversationPath,isVerifiedProjectDraft,planRollover,validRolloverJournal,rolloverProjectPath,canFallbackToProject};")(repeats.normalizeRepeatRemaining);
   check("project route is exact",rollover.projectFromConversationPath("/g/g-p-test/c/abcdefgh")==="g-p-test"&&!rollover.projectFromConversationPath("/c/abcdefgh"));
   check("never transfer across project or into existing chat",rollover.isVerifiedProjectDraft("/g/g-p-test/project","g-p-test")&&!rollover.isVerifiedProjectDraft("/g/g-p-other/project","g-p-test")&&!rollover.isVerifiedProjectDraft("/g/g-p-test/c/abcdefgh","g-p-test"));
