@@ -17,7 +17,10 @@
 
   const LEGACY_QUEUE_KEY = "cqs_queue_sender_state_v4";
   const QUEUE_MIGRATION_KEY = "cqs_queue_sender_state_v5_migration";
-  const QUEUE_LEASE_TTL_MS = 14000;
+  // Firefox can throttle hidden tab timers for much longer than 14 seconds.
+  // Finite leases still allow recovery after a crash or discarded tab.
+  const QUEUE_LEASE_TTL_MS = 180000;
+  const LEGACY_QUEUE_LEASE_TTL_MS = 14000;
   const QUEUE_LEASE_STORAGE_KEY = "cqs_queue_sender_session_leases_v1";
   // One authoritative extension-private store, including across background restarts.
   const queueLeaseStorage = api.storage?.local;
@@ -90,7 +93,7 @@
           }
         }
       } catch (_) {
-        leaseMigrationBlockUntil = Math.max(leaseMigrationBlockUntil, Date.now() + QUEUE_LEASE_TTL_MS);
+        leaseMigrationBlockUntil = Math.max(leaseMigrationBlockUntil, Date.now() + LEGACY_QUEUE_LEASE_TTL_MS);
       }
       await writeQueueLeaseState(normalized.leases);
     }
@@ -186,6 +189,29 @@
       leases[toScopeKey] = { tabId, token, expiresAt };
       await writeQueueLeaseState(leases);
       return { ok: true, expiresAt };
+    });
+  }
+
+  function saveQueueUnderLease(message, sender) {
+    return withQueueLeaseMutation(async () => {
+      const scopeKey = String(message?.scopeKey || "");
+      const token = String(message?.token || "");
+      const tabId = senderTabId(sender);
+      const snapshot = message?.snapshot;
+      if (!/^(?:conversation:[A-Za-z0-9_-]{8,}|draft-tab:\d+)$/.test(scopeKey) || tabId < 0 || !token
+        || !snapshot || snapshot.scopeKey !== scopeKey || !Array.isArray(snapshot.queue)
+        || (scopeKey.startsWith("draft-tab:") && scopeKey !== "draft-tab:" + tabId)) {
+        return {ok:false,reason:"invalid-context"};
+      }
+      const {leases} = await readQueueLeaseState();
+      const owner = leases[scopeKey];
+      if (!owner || owner.tabId !== tabId || owner.token !== token || owner.expiresAt <= Date.now()) {
+        return {ok:false,reason:"lease-lost"};
+      }
+      // Serialize queue commits with acquire/renew/release. An expired owner
+      // must never overwrite a successor's durable state.
+      await queueLeaseStorage.set({["cqs_queue_sender_state_v5:" + encodeURIComponent(scopeKey)]:snapshot});
+      return {ok:true};
     });
   }
 
@@ -1156,6 +1182,9 @@
     }
     if (message.type === "CQS_QUEUE_LEASE_TRANSFER") {
       return queueLeaseReply(transferQueueLease(message, sender));
+    }
+    if (message.type === "CQS_QUEUE_LEASE_SAVE") {
+      return queueLeaseReply(saveQueueUnderLease(message, sender));
     }
     if (message.type === "CQS_SCHEDULE_CREATE") {
       return createScheduledMessage(message, sender);

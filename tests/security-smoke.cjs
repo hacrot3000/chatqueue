@@ -223,7 +223,7 @@ async function runChecks(read, URLCtor = URL) {
     session:{get:async()=>{if(failSession)throw Error("private fixture");return cloneLease(oldLease);}}
   }};
   const leaseCode=extract(bg,"  const QUEUE_LEASE_TTL_MS", "  function claimLegacyQueue(");
-  const makeLease=new Function("api",leaseCode+";return {acquireQueueLease,renewQueueLease,releaseQueueLease,transferQueueLease};");
+  const makeLease=new Function("api",leaseCode+";return {acquireQueueLease,renewQueueLease,releaseQueueLease,transferQueueLease,saveQueueUnderLease};");
   const ls=makeLease(apiLease);
   const tabA={tab:{id:1}}, tabB={tab:{id:2}}, scope="conversation:fixture";
   const first=await ls.acquireQueueLease({scopeKey:scope},tabA);
@@ -240,6 +240,27 @@ async function runChecks(read, URLCtor = URL) {
   localLease={};failSession=true;
   check("unreadable legacy store waits out old TTL",(await makeLease(apiLease).acquireQueueLease({scopeKey:scope},tabB)).reason==="lease-migration-wait");
   check("migration wait survives background restart",(await makeLease(apiLease).acquireQueueLease({scopeKey:scope},tabB)).reason==="lease-migration-wait");
+  failSession=false;localLease={};oldLease={};
+  const throttle=makeLease(apiLease), sA="conversation:fixture-a", sB="conversation:fixture-b";
+  const aLease=await throttle.acquireQueueLease({scopeKey:sA},tabA);
+  const bLease=await throttle.acquireQueueLease({scopeKey:sB},tabB);
+  check("two independent conversations acquire simultaneously",aLease.ok&&bLease.ok&&aLease.token!==bLease.token);
+  check("new lease tolerates one-minute hidden-tab throttling",aLease.expiresAt-Date.now()>120000);
+  // Simulate more than 14 seconds of time passing without a timer callback.
+  localLease[key].leases[sA].expiresAt=Date.now()+90000;
+  check("delayed renewal retains owner",(await throttle.renewQueueLease({scopeKey:sA,token:aLease.token},tabA)).ok);
+  const snap={scopeKey:sA,queue:[{text:"fixture",status:"awaiting-response"}]};
+  check("owner can persist a queue snapshot",(await throttle.saveQueueUnderLease({scopeKey:sA,token:aLease.token,snapshot:snap},tabA)).ok);
+  check("other tab cannot write owner snapshot",!(await throttle.saveQueueUnderLease({scopeKey:sA,token:aLease.token,snapshot:snap},tabB)).ok);
+  localLease[key].leases[sA].expiresAt=Date.now()-1;
+  check("expired owner cannot overwrite snapshot",!(await throttle.saveQueueUnderLease({scopeKey:sA,token:aLease.token,snapshot:snap},tabA)).ok);
+  const successor=await throttle.acquireQueueLease({scopeKey:sA},tabB);
+  check("successor has distinct token and old writes remain fenced",successor.ok&&successor.token!==aLease.token&&!(await throttle.saveQueueUnderLease({scopeKey:sA,token:aLease.token,snapshot:snap},tabA)).ok);
+  check("other conversation retains own token",localLease[key].leases[sB].token===bLease.token);
+  check("lease-only pause automatically restores pending work",(()=>{restore({pausedReason:"error",failureCode:"lease-lost",queue:[{text:"fixture",status:"pending"}]});return state.pausedReason===""&&state.queue[0].status==="pending"})());
+  check("uncertain send stays paused even after lease loss",(()=>{restore({pausedReason:"error",failureCode:"lease-lost",queue:[{text:"fixture",status:"sending"}]});return state.pausedReason==="error"&&state.queue[0].status==="uncertain"})());
+  check("manual stop is not auto resumed",(()=>{restore({pausedReason:"stopped",failureCode:"lease-lost",queue:[{text:"fixture",status:"pending"}]});return state.pausedReason==="stopped"})());
+  check("accepted but unfinished head is not removed",content.includes("if (outcome.submitted && outcome.completed)")&&content.includes("if (!state.leaseInterrupted) await storageSet(state, finalRunScope)"));
   failLocal=true;
   let refused=false;try{await makeLease(apiLease).acquireQueueLease({scopeKey:scope},tabA);}catch(_){refused=true;}
   check("local storage errors never grant an in-memory lease",refused);

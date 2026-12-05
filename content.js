@@ -67,6 +67,8 @@
     leaseRetryTimer: null,
     leaseRenewTimer: null,
     leaseRenewMisses: 0,
+    leaseInterrupted: false,
+    userStopped: false,
     pendingPersist: Promise.resolve(true),
     storageFault: false,
     scheduledSendActive: false,
@@ -308,6 +310,12 @@
     }
   }
 
+  function markLeaseInterrupted(reason) {
+    state.leaseFailure=normalizeLeaseFailure(reason);
+    state.leaseInterrupted=true;
+    state.abort=true;
+  }
+
   async function acquireQueueLease(scopeKey) {
     const response = await sendLeaseMessage({type:"CQS_QUEUE_LEASE_ACQUIRE",scopeKey});
     if (response.ok !== true || typeof response.token !== "string" || !response.token
@@ -320,6 +328,7 @@
     state.leaseScope=scopeKey;
     state.leaseExpiresAt=response.expiresAt;
     state.leaseRenewMisses=0;
+    state.leaseInterrupted=false;
     state.leaseFailure="";
     state.leaseFailureCount=0;
     state.leaseRetryAt=0;
@@ -340,23 +349,23 @@
         } else {
           state.leaseRenewMisses++;
           state.leaseFailure=normalizeLeaseFailure(renewed.reason);
-          if (renewed.reason==="lease-lost" || state.leaseRenewMisses>=2 || state.leaseExpiresAt<=Date.now()) state.abort=true;
+          if (renewed.reason==="lease-lost" || state.leaseRenewMisses>=2 || state.leaseExpiresAt<=Date.now()) markLeaseInterrupted(renewed.reason || "lease-lost");
         }
       } finally { renewing=false; }
-    },4000);
+    },10000);
     return {ok:true};
   }
 
   async function ensureQueueLeaseBeforeSend(scopeKey) {
     const token=state.leaseToken;
     if (!token || state.leaseScope!==scopeKey || state.leaseExpiresAt<=Date.now()) {
-      state.leaseFailure="lease-lost";
+      markLeaseInterrupted("lease-lost");
       throw new Error("Queue lease lost before submission");
     }
     const renewed=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_RENEW",scopeKey,token});
     if (renewed.ok!==true || !Number.isFinite(renewed.expiresAt) || renewed.expiresAt<=Date.now()
       || state.leaseToken!==token || state.leaseScope!==scopeKey || getScopeKeyForLocation()!==scopeKey) {
-      state.leaseFailure=normalizeLeaseFailure(renewed.reason || "lease-lost");
+      markLeaseInterrupted(renewed.reason || "lease-lost");
       throw new Error("Queue lease lost before submission");
     }
     state.leaseExpiresAt=Math.max(state.leaseExpiresAt,renewed.expiresAt);
@@ -378,8 +387,7 @@
     const token=state.leaseToken;
     const response=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_TRANSFER",fromScopeKey,toScopeKey,token});
     if (response.ok!==true || !Number.isFinite(response.expiresAt) || response.expiresAt<=Date.now() || state.leaseToken!==token) {
-      state.leaseFailure=normalizeLeaseFailure(response.reason || "lease-lost");
-      state.abort=true;
+      markLeaseInterrupted(response.reason || "lease-lost");
       return;
     }
     state.leaseScope=toScopeKey;
@@ -423,9 +431,25 @@
   function storageSet(value, scopeKey = state.scopeKey) {
     const key = getScopedStorageKey(scopeKey);
     const safeValue = serializeQueueState(value, scopeKey);
+    const guarded = state.running && state.activeRunScope === scopeKey;
+    const token = guarded ? state.leaseToken : "";
     state.pendingPersist = Promise.resolve(state.pendingPersist)
       .catch(() => undefined)
-      .then(() => state.storageFault ? false : storageWriteKey(key, safeValue));
+      .then(async () => {
+        if (state.storageFault) return false;
+        if (!guarded) return storageWriteKey(key,safeValue);
+        if (!token || state.leaseToken!==token || state.leaseScope!==scopeKey) return false;
+        if (state.leaseInterrupted || state.leaseExpiresAt<=Date.now()) {
+          markLeaseInterrupted(state.leaseFailure || "lease-lost");
+          return false;
+        }
+        const result=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_SAVE",scopeKey,token,snapshot:safeValue});
+        if (result.ok!==true) {
+          if (state.leaseToken===token && state.leaseScope===scopeKey) markLeaseInterrupted(result.reason);
+          return false;
+        }
+        return true;
+      });
     return state.pendingPersist;
   }
 
@@ -449,6 +473,11 @@
           .filter((item) => item.text.trim())
       : [];
     if (state.queue.some(item => item.status === "uncertain")) state.pausedReason = "error";
+    else if (state.pausedReason === "error" && state.lastFailureCode === "lease-lost" && !state.rolloverId && !state.userStopped) {
+      // Recover the known 0.9.19–0.9.21 lease-only pause, not user stops or other errors.
+      state.pausedReason = "";
+      state.lastFailureCode = "";
+    }
   }
 
   async function migrateDraftScopeToConversation(oldScopeKey, newScopeKey) {
@@ -520,6 +549,8 @@
       state.leaseRetryAt=0;
       state.leaseFailure="";
       state.leaseFailureCount=0;
+      state.leaseInterrupted=false;
+      state.userStopped=false;
       state.autoRunArmed = false;
       state.abort = false;
       state.running = false;
@@ -2564,6 +2595,7 @@
       state.pausedReason = "";
       state.lastError = "";
       state.lastFailureCode = "";
+      state.userStopped = false;
       state.leaseFailure = "";
       state.leaseFailureCount = 0;
       state.leaseRetryAt = 0;
@@ -2575,6 +2607,7 @@
     }
 
     if (action === "stop") {
+      state.userStopped = true;
       state.abort = true;
       showToast(tr("已停止後續發送；目前正在生成的回覆不會被中斷。", "Future queue sending was stopped. The response currently being generated will not be interrupted."));
       renderUi();
@@ -2592,6 +2625,7 @@
       state.queueStartAt = 0;
       syncRunTotal();
       state.abort = state.running;
+      state.userStopped = state.running;
       state.lastError = tr("已清空佇列。", "The queue was cleared.");
       state.lastUndo = null;
       state.autoRunArmed = false;
@@ -2604,12 +2638,12 @@
   }
 
   function requestAutoRun() {
-    if (state.rolloverId || state.rolloverRecovering || state.storageFault || state.pausedReason || state.autoRunArmed || state.runPromise || state.queue.some(item => item.status === "uncertain") || !state.queue.length || state.running || state.scheduledSendActive || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
+    if (state.userStopped || state.rolloverId || state.rolloverRecovering || state.storageFault || state.pausedReason || state.autoRunArmed || state.runPromise || state.queue.some(item => item.status === "uncertain") || !state.queue.length || state.running || state.scheduledSendActive || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
     if (state.leaseRetryAt > Date.now()) return;
     state.autoRunArmed = true;
     renderUi();
     setTimeout(() => {
-      if (state.autoRunArmed && !state.rolloverId && !state.rolloverRecovering && !state.pausedReason && !state.running && !state.runPromise && state.queue.length && !state.scopeSwitching && !state.queueStartEditing && !queueStartPending()) {
+      if (state.autoRunArmed && !state.userStopped && !state.rolloverId && !state.rolloverRecovering && !state.pausedReason && !state.running && !state.runPromise && state.queue.length && !state.scopeSwitching && !state.queueStartEditing && !queueStartPending()) {
         state.autoRunArmed = false;
         const promise = startQueue();
         state.runPromise = promise;
@@ -3185,6 +3219,7 @@
           scopeMatches: state.scopeKey === getScopeKeyForLocation(), hasLease: Boolean(state.leaseToken),
           leaseFailure: state.leaseFailure ? normalizeLeaseFailure(state.leaseFailure) : "",
           leaseFailureCount: state.leaseFailureCount, leaseValid: Boolean(state.leaseToken && state.leaseExpiresAt>Date.now()),
+          leaseInterrupted: state.leaseInterrupted, leaseRemainingMs: Math.max(0,state.leaseExpiresAt-Date.now()), userStopped: state.userStopped,
           handoffConfigured: Boolean(state.newConversationMessage.trim()), transferPending: Boolean(state.rolloverId || state.rolloverJournal?.id), rolloverBlock: state.rolloverBlock },
         page: { conversation: Boolean(getConversationId()), visibility: document.visibilityState,
           readyState: document.readyState, focused: document.hasFocus() },
@@ -3559,7 +3594,7 @@
   }
 
   function reportQueueStopped() {
-    const failure = state.storageFault ? "storage-unavailable" : state.leaseFailure ? normalizeLeaseFailure(state.leaseFailure) : "";
+    const failure = state.storageFault ? "storage-unavailable" : state.leaseInterrupted && !state.userStopped ? normalizeLeaseFailure(state.leaseFailure) : "";
     state.pausedReason = state.queue.length ? (failure ? "error" : "stopped") : "";
     state.lastFailureCode = failure;
     state.lastError = failure
@@ -3570,7 +3605,7 @@
   }
 
   async function startQueue() {
-    if (state.rolloverId || state.rolloverRecovering || state.storageFault || state.pausedReason || state.running || state.scheduledSendActive || state.queue.length === 0 || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
+    if (state.userStopped || state.rolloverId || state.rolloverRecovering || state.storageFault || state.pausedReason || state.running || state.scheduledSendActive || state.queue.length === 0 || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
 
     const runScope = state.scopeKey;
     if (!runScope || getScopeKeyForLocation() !== runScope) {
@@ -3638,6 +3673,7 @@
     }
 
     state.running = true;
+    state.userStopped = false;
     state.queueWaitReason = "";
     state.queueWaitPhase = "";
     state.queueWaitSince = 0;
@@ -3664,7 +3700,9 @@
         const current = state.queue[0];
         const outcome = await sendOne(current);
 
-        if (outcome.submitted) {
+        // An accepted submission remains awaiting-response until completion.
+        // Losing a lease or stopping while waiting must not consume that head.
+        if (outcome.submitted && outcome.completed) {
           if (outcome.completed) {
             window.__CQS_HANDOFF_PROMPT__?.onQueueItemCompleted(current.kind || "");
           }
@@ -3715,7 +3753,7 @@
         reportQueueStopped();
       } else {
         failed = true;
-        state.lastFailureCode = classifyQueueError(error, state.queueWaitReason, state.storageFault);
+        state.lastFailureCode = state.leaseInterrupted ? normalizeLeaseFailure(state.leaseFailure) : classifyQueueError(error, state.queueWaitReason, state.storageFault);
         captureQueueDiagnostic("queue-error", state.lastFailureCode);
         if (state.queue[0]) {
           if (!["awaiting-response", "uncertain"].includes(state.queue[0].status)) {
@@ -3738,14 +3776,31 @@
       state.abort = false;
       state.runTotal = 0;
       state.runDone = 0;
-      await storageSet(state, finalRunScope);
+      // Never commit stale in-memory queue state after losing ownership.
+      // The next run reads the authoritative snapshot again under a new lease.
+      if (!state.leaseInterrupted) await storageSet(state, finalRunScope);
+      const interrupted=state.leaseInterrupted;
+      const userStopped=state.userStopped;
       await releaseQueueLease(finalRunScope);
       state.running = false;
       if (state.activeRunScope === finalRunScope) state.activeRunScope = "";
+      let recover=false;
+      if (interrupted && !state.storageFault && state.scopeKey===finalRunScope && getScopeKeyForLocation()===finalRunScope && !state.scopeSwitching) {
+        const saved=await storageGet(finalRunScope);
+        if (saved && Array.isArray(saved.queue) && state.scopeKey===finalRunScope && getScopeKeyForLocation()===finalRunScope) {
+          applySavedQueueState(saved);
+          if (userStopped) state.pausedReason=state.queue.length?"stopped":"";
+          else if (!state.pausedReason && !state.rolloverId && !state.queue.some(item=>item.status==="uncertain")) {
+            state.leaseRetryAt=Date.now()+2000;
+            recover=state.queue.length>0;
+          }
+        }
+      }
       markManagerDirty();
       renderUi();
-      if (rolloverPrepared && !state.storageFault) navigateConversationRollover();
-      if (shouldRestartForRace && state.scopeKey === finalRunScope) setTimeout(requestAutoRun, 180);
+      if (rolloverPrepared && !state.storageFault && !interrupted) navigateConversationRollover();
+      if (recover) setTimeout(requestAutoRun,2200);
+      else if (shouldRestartForRace && !interrupted && state.scopeKey === finalRunScope) setTimeout(requestAutoRun, 180);
     }
   }
 
