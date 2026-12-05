@@ -504,7 +504,10 @@
             kind: item.kind === "handoff" || item.kind === "saved-prompt" || item.kind === "rollover" ? item.kind : "",
             promptId: item.kind === "saved-prompt" ? String(item.promptId || "") : "",
             status: item.status === "prepared" && item.submission?.prepared === true ? "prepared" : item.status === "awaiting-response" && item.submission ? "awaiting-response" : ["sending", "uncertain"].includes(item.status) ? "uncertain" : "pending",
-            submission: (item.status === "awaiting-response" || (item.status === "prepared" && item.submission?.prepared === true)) && item.submission ? item.submission : null,
+            // Preserve pre-click provenance for an ambiguous first handoff.
+            // Its uncertain status still forbids automatic replay.
+            submission: (item.status === "awaiting-response" || (item.status === "prepared" && item.submission?.prepared === true)
+              || (item.kind === "rollover" && ["sending","uncertain"].includes(item.status) && item.submission?.prepared === true)) && item.submission ? item.submission : null,
           }))
           .filter((item) => item.text.trim())
       : [];
@@ -2777,14 +2780,14 @@
         await retryConversationRollover();
         return;
       }
-      if (preparedRetryNeedsReview(state.queue[0])) {
+      if (preparedRetryNeedsReview(state.queue[0]) || (state.queue[0]?.status==="uncertain" && rolloverFirstPrompt(state.queue[0]))) {
         await retryStalePrepared();
         return;
       }
       const uncertain = state.queue.filter(item => item.status === "uncertain");
       if (uncertain.length) {
         if (!window.confirm(tr("請確認這些訊息尚未送出，再重新發送。", "Some messages may already have been sent. Confirm that you checked the conversation and want to retry them."))) return;
-        for (const item of uncertain) item.status = "pending";
+        for (const item of uncertain) { item.status = "pending"; item.submission=null; }
       }
       state.pausedReason = "";
       state.lastError = "";
@@ -3894,12 +3897,13 @@
       if (!saved || state.storageFault || state.scopeKey !== scope || getScopeKeyForLocation() !== scope) return;
       applySavedQueueState(saved);
       const item = state.queue[0];
-      if (!state.pausedReason || state.rolloverId || state.queue.some(entry => entry.status === "uncertain")
-        || !item || item.id !== initial.id || item.text !== initial.text || item.status !== "prepared") return;
-      if (preparedSubmissionAccepted(item)) {
+      if (!state.pausedReason || state.rolloverId || state.queue.some(entry => entry!==item && entry.status === "uncertain")
+        || !item || item.id !== initial.id || item.text !== initial.text || !["prepared","uncertain"].includes(item.status)) return;
+      if (item.status==="uncertain" && !rolloverFirstPrompt(item)) return;
+      if (preparedSubmissionAccepted(item) || (item.status==="uncertain" && acceptedPromptTextMatches(rolloverFirstPrompt(item),item.text))) {
         item.status = "awaiting-response";
         item.submission.prepared = false;
-      } else if (preparedRetryNeedsReview(item)) {
+      } else if (preparedRetryNeedsReview(item) || item.status==="uncertain") {
         const first=rolloverFirstPrompt(item);
         if (first) {
           // If formatting prevents exact comparison, the user can attest
@@ -3909,7 +3913,7 @@
           item.status="awaiting-response";
           item.submission.prepared=false;
         } else {
-        if (!preparedRetryCanRebase(item)) {
+        if (item.status==="uncertain" || !preparedRetryCanRebase(item)) {
           showToast("Cannot retry safely: wait for the current response, stay in the original chat, and preserve or remove any unrelated draft.");
           return;
         }
@@ -3984,8 +3988,9 @@
 
   function preparedSubmissionAccepted(item) {
     const snapshot=item?.submission;
-    if (item?.status!=="prepared" || snapshot?.prepared!==true || normalizeText(getComposerText())) return false;
+    if (!["prepared","uncertain"].includes(item?.status) || snapshot?.prepared!==true || normalizeText(getComposerText())) return false;
     if (item.kind==="rollover" && rolloverFirstPrompt(item) && acceptedPromptTextMatches(rolloverFirstPrompt(item),item.text)) return true;
+    if (item.status!=="prepared") return false;
     const current=getScopeKeyForLocation();
     const migrated=isDraftScope(snapshot.scopeKey) && isConversationScope(current)
       && sameProject(projectSegment(snapshot.path),projectFromConversationPath(location.pathname));
