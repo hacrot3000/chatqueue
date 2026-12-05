@@ -184,10 +184,26 @@
       const target = leases[toScopeKey];
       if (!existing || existing.tabId !== tabId || existing.token !== token) return { ok: false, reason: "lease-lost" };
       if (target && target.tabId !== tabId) return { ok: false, reason: "target-owned" };
+      const snapshot=message?.snapshot;
+      let queueMove=null;
+      if (snapshot!==undefined) {
+        if (fromScopeKey!=="draft-tab:"+tabId || !/^conversation:[A-Za-z0-9_-]{8,}$/.test(toScopeKey)
+          ||snapshot?.scopeKey!==toScopeKey||snapshot.queue?.[0]?.status!=="awaiting-response"||!snapshot.queue[0].submission?.acceptedUserKey) return {ok:false,reason:"invalid-context"};
+        const sourceKey="cqs_queue_sender_state_v5:"+encodeURIComponent(fromScopeKey);
+        const targetKey="cqs_queue_sender_state_v5:"+encodeURIComponent(toScopeKey);
+        const stored=await queueLeaseStorage.get([sourceKey,targetKey]);
+        const source=stored[sourceKey],destination=stored[targetKey];
+        if (!source||source.scopeKey!==fromScopeKey||JSON.stringify(source.queue)!==JSON.stringify(snapshot.queue)
+          ||source.newConversationMessage!==snapshot.newConversationMessage||source.queueStartAt!==snapshot.queueStartAt) return {ok:false,reason:"invalid-context"};
+        if (destination&&(destination.queue?.length||destination.newConversationMessage||destination.queueStartAt||destination.rolloverId||destination.rolloverDraft?.id)) return {ok:false,reason:"target-owned"};
+        queueMove={[sourceKey]:null,[targetKey]:snapshot};
+      }
       const expiresAt = now + QUEUE_LEASE_TTL_MS;
       delete leases[fromScopeKey];
       leases[toScopeKey] = { tabId, token, expiresAt };
-      await writeQueueLeaseState(leases);
+      if(queueMove) {
+        await queueLeaseStorage.set({...queueMove,[QUEUE_LEASE_STORAGE_KEY]:{version:2,updatedAt:Date.now(),blockedUntil:leaseMigrationBlockUntil,leases}});
+      } else await writeQueueLeaseState(leases);
       return { ok: true, expiresAt };
     });
   }

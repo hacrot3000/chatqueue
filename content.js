@@ -65,6 +65,9 @@
     scopeKey: "",
     scopePath: location.pathname,
     scopeSwitching: false,
+    leaseTransferInFlight: false,
+    draftMigrationStage: "idle",
+    runStopCause: "",
     runPromise: null,
     activeRunScope: "",
     leaseToken: "",
@@ -345,12 +348,12 @@
     state.leaseRetryTimer=null;
     let renewing=false;
     state.leaseRenewTimer=setInterval(async ()=>{
-      if (renewing || !state.leaseToken || !state.leaseScope) return;
+      if (renewing || state.leaseTransferInFlight || !state.leaseToken || !state.leaseScope) return;
       renewing=true;
       const token=state.leaseToken, scope=state.leaseScope;
       try {
         const renewed=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_RENEW",scopeKey:scope,token});
-        if (state.leaseToken!==token || state.leaseScope!==scope) return;
+        if (state.leaseTransferInFlight || state.leaseToken!==token || state.leaseScope!==scope) return;
         if (renewed.ok === true && Number.isFinite(renewed.expiresAt) && renewed.expiresAt>Date.now()) {
           state.leaseExpiresAt=Math.max(state.leaseExpiresAt,renewed.expiresAt);
           state.leaseRenewMisses=0;
@@ -391,16 +394,21 @@
     if (token) await sendLeaseMessage({type:"CQS_QUEUE_LEASE_RELEASE",scopeKey,token});
   }
 
-  async function transferQueueLease(fromScopeKey,toScopeKey) {
-    if (!state.leaseToken || state.leaseScope!==fromScopeKey) return;
+  async function transferQueueLease(fromScopeKey,toScopeKey,snapshot) {
+    if (!state.leaseToken || state.leaseScope!==fromScopeKey) {markLeaseInterrupted("lease-lost");return false;}
     const token=state.leaseToken;
-    const response=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_TRANSFER",fromScopeKey,toScopeKey,token});
-    if (response.ok!==true || !Number.isFinite(response.expiresAt) || response.expiresAt<=Date.now() || state.leaseToken!==token) {
-      markLeaseInterrupted(response.reason || "lease-lost");
-      return;
-    }
-    state.leaseScope=toScopeKey;
-    state.leaseExpiresAt=response.expiresAt;
+    state.leaseTransferInFlight=true;
+    try {
+      const response=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_TRANSFER",fromScopeKey,toScopeKey,token,snapshot});
+      if (response.ok!==true || !Number.isFinite(response.expiresAt) || response.expiresAt<=Date.now() || state.leaseToken!==token) {
+        markLeaseInterrupted(response.reason || "lease-lost");
+        return false;
+      }
+      state.leaseScope=toScopeKey;
+      state.leaseExpiresAt=response.expiresAt;
+      state.leaseRenewMisses=0;
+      return true;
+    } finally {state.leaseTransferInFlight=false;}
   }
 
   function normalizeRepeatRemaining(value) {
@@ -545,28 +553,61 @@
     }
   }
 
+  function draftSubmissionRouteMatches(snapshot,currentScope=getScopeKeyForLocation(),path=location.pathname) {
+    if (!isDraftScope(snapshot?.scopeKey)||!isConversationScope(currentScope)) return false;
+    const project=projectSegment(snapshot.path);
+    if (project) return sameProject(project,projectFromConversationPath(path));
+    // Ordinary, non-project new conversation.
+    return snapshot.path==="/" && /^\/c\/[A-Za-z0-9_-]{8,}\/?$/.test(path);
+  }
+
   async function migrateDraftScopeToConversation(oldScopeKey, newScopeKey) {
     await Promise.resolve(state.pendingPersist).catch(() => undefined);
-    if (state.storageFault) return;
-    const snapshot = serializeQueueState(state, newScopeKey);
-    // Commit the new scope and retire the draft in the same storage write.
-    if (firefoxApi?.storage?.local) {
-      try {
-        await firefoxApi.storage.local.set({[getScopedStorageKey(newScopeKey)]:snapshot,[getScopedStorageKey(oldScopeKey)]:null});
-      } catch (_) { storageFailure(); return; }
+    if (state.storageFault || state.scopeKey!==oldScopeKey || getScopeKeyForLocation()!==newScopeKey) return false;
+    const path=location.pathname;
+    const running=state.running && state.activeRunScope===oldScopeKey;
+    if (running) {
+      const head=state.queue[0];
+      const accepted=head?.status==="awaiting-response" && acceptedSubmissionKey(head);
+      if (!accepted || state.abort || state.leaseInterrupted) return false;
+      head.submission.acceptedUserKey=accepted;
+      // Persist the accepted identity under the old lease BEFORE taking a
+      // snapshot. No sender or response waiter may advance during transfer.
+      if (!(await storageSet(state,oldScopeKey))) {markLeaseInterrupted("lease-lost");return false;}
+      if (state.abort || state.storageFault || getScopeKeyForLocation()!==newScopeKey || location.pathname!==path || acceptedSubmissionKey(head)!==accepted) return false;
+      state.draftMigrationStage="transferring";
+      const snapshot=serializeQueueState(state,newScopeKey);
+      if (!(await transferQueueLease(oldScopeKey,newScopeKey,snapshot))) {
+        state.draftMigrationStage="transfer-failed";
+        return false;
+      }
     } else {
-      if (!(await storageWriteKey(getScopedStorageKey(newScopeKey),snapshot))) return;
-      if (!(await storageRemoveKey(getScopedStorageKey(oldScopeKey)))) return;
+      // Non-running draft migration still must not overwrite an existing
+      // conversation queue or copy an accepted prompt into an unrelated chat.
+      const target=await storageGet(newScopeKey);
+      if (!target||state.storageFault||getScopeKeyForLocation()!==newScopeKey||state.scopeKey!==oldScopeKey
+        ||target.queue?.length||target.newConversationMessage||target.queueStartAt||target.rolloverId||target.rolloverDraft?.id) return false;
+      if (state.queue[0]?.status==="awaiting-response"&&!acceptedSubmissionKey(state.queue[0])) return false;
+      const snapshot=serializeQueueState(state,newScopeKey);
+      if (firefoxApi?.storage?.local) {
+        try {
+          await firefoxApi.storage.local.set({[getScopedStorageKey(newScopeKey)]:snapshot,[getScopedStorageKey(oldScopeKey)]:null});
+        } catch (_) { storageFailure(); return false; }
+      } else {
+        if (!(await storageWriteKey(getScopedStorageKey(newScopeKey),snapshot))) return false;
+        if (!(await storageRemoveKey(getScopedStorageKey(oldScopeKey)))) return false;
+      }
     }
     state.rolloverDraft = null;
     state.scopeKey = newScopeKey;
-    state.scopePath = location.pathname;
-    await transferQueueLease(oldScopeKey, newScopeKey);
+    state.scopePath = path;
     if (state.activeRunScope === oldScopeKey) state.activeRunScope = newScopeKey;
+    state.draftMigrationStage="complete";
     resetResponseMonitor({ keepBusy: true, preserveCycle: true });
     markManagerDirty();
     renderUi();
     void refreshScheduledItems();
+    return true;
   }
 
   async function switchQueueScopeIfNeeded() {
@@ -577,6 +618,18 @@
       return;
     }
 
+    // The first Send may change the URL while its durable submission receipt
+    // is still being saved. Defer the observer until that receipt is ready.
+    const draftTransition=!state.rolloverJournal?.id&&isDraftScope(state.scopeKey)&&isConversationScope(nextScopeKey);
+    if (draftTransition && state.running && !state.abort && !state.leaseInterrupted) {
+      const head=state.queue[0];
+      if (head?.submission && draftSubmissionRouteMatches(head.submission,nextScopeKey)
+        && (["sending","uncertain","prepared"].includes(head.status)
+          || (head.status==="awaiting-response"&&!acceptedSubmissionKey(head)))) {
+        state.draftMigrationStage="waiting-accepted-prompt";
+        return;
+      }
+    }
     state.scopeSwitching = true;
     const previousScopeKey = state.scopeKey;
     const previousQueueCount = state.queue.length;
@@ -591,15 +644,20 @@
         });
       }
 
-      const draftBecameConversation = draftRouteBecameConversation
-        && (state.running || state.queue.length > 0 || rolloverDraftMatchesConversation(state.rolloverDraft));
+      const draftBecameConversation = draftRouteBecameConversation && !state.leaseInterrupted
+        && (state.running
+          ? !state.abort && state.queue[0]?.status==="awaiting-response" && Boolean(acceptedSubmissionKey(state.queue[0]))
+          : state.queue.length > 0 || rolloverDraftMatchesConversation(state.rolloverDraft));
 
       if (draftBecameConversation) {
-        await migrateDraftScopeToConversation(previousScopeKey, nextScopeKey);
-        return;
+        const moved=await migrateDraftScopeToConversation(previousScopeKey, nextScopeKey);
+        if (moved || state.running) return;
+        // If the target already contains data or the receipt cannot be
+        // verified, retain the old draft instead of overwriting the target.
       }
 
       if (state.running) {
+        if (!state.userStopped && !state.leaseInterrupted) state.runStopCause="state-changed";
         state.abort = true;
         try {
           await Promise.race([
@@ -4159,6 +4217,7 @@
 
   function throwIfAborted() {
     if (state.activeRunScope && getScopeKeyForLocation() !== state.activeRunScope) {
+      if (!state.userStopped) state.runStopCause="state-changed";
       state.abort = true;
       throw new QueueAbortError(tr("聊天室已切換，佇列已留在原聊天室。", "The conversation changed. The queue remains in the original conversation."));
     }
@@ -4178,7 +4237,7 @@
   }
 
   function safeFailureCode(value) {
-    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete|background-unavailable|runtime-disconnected|lease-storage-unavailable|lease-migration-wait|owned-by-another-tab|invalid-context|lease-lost|target-owned|lease-invalid-reply|lease-timeout|native-response-error|native-retry-exhausted|native-retry-click|reasoning-high-unavailable)$/.test(String(value || "")) ? String(value) : "";
+    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete|background-unavailable|runtime-disconnected|lease-storage-unavailable|lease-migration-wait|owned-by-another-tab|invalid-context|lease-lost|target-owned|lease-invalid-reply|lease-timeout|native-response-error|native-retry-exhausted|native-retry-click|reasoning-high-unavailable|scope-migration-wait)$/.test(String(value || "")) ? String(value) : "";
   }
 
   function classifyQueueError(error, reason, storageFault = false) {
@@ -4267,7 +4326,10 @@
         queue: { count: state.queue.length, remainingSends: queueRemainingSends(state.queue)===Infinity?"unlimited":queueRemainingSends(state.queue), running: state.running, pausedReason: state.pausedReason,
           startScheduled: state.queueStartAt > 0, startPending: queueStartPending(),
           status: state.queue[0]?.status || "", failureCode: safeFailureCode(state.lastFailureCode), scheduled: state.scheduledSendActive,
-          scopeMatches: state.scopeKey === getScopeKeyForLocation(), hasLease: Boolean(state.leaseToken),
+          scopeMatches: state.scopeKey === getScopeKeyForLocation(), scopeSwitching:state.scopeSwitching,
+          activeScopeMatches:state.activeRunScope===getScopeKeyForLocation(), leaseScopeMatches:state.leaseScope===getScopeKeyForLocation(),
+          draftMigrationStage:state.draftMigrationStage, runStopCause:safeFailureCode(state.runStopCause), leaseTransferInFlight:state.leaseTransferInFlight,
+          hasLease: Boolean(state.leaseToken),
           leaseFailure: state.leaseFailure ? normalizeLeaseFailure(state.leaseFailure) : "",
           leaseFailureCount: state.leaseFailureCount, leaseValid: Boolean(state.leaseToken && state.leaseExpiresAt>Date.now()),
           leaseInterrupted: state.leaseInterrupted, leaseRemainingMs: Math.max(0,state.leaseExpiresAt-Date.now()), userStopped: state.userStopped,
@@ -4432,8 +4494,7 @@
     const snapshot=item?.submission;
     if (!snapshot || normalizeText(getComposerText())) return "";
     const current=getScopeKeyForLocation();
-    if (snapshot.scopeKey!==current && !(isDraftScope(snapshot.scopeKey) && isConversationScope(current)
-      && sameProject(projectSegment(snapshot.path),projectFromConversationPath(location.pathname)))) return "";
+    if (snapshot.scopeKey!==current && !draftSubmissionRouteMatches(snapshot,current)) return "";
     if (snapshot.scopeKey===current && snapshot.path!==location.pathname) return "";
     const user=getLatestUserTurn(),key=getTurnIdentity(user,"user");
     const nativeKey=value=>String(value||"").match(/^(user:(?:id:.+|virtual:\d+:[0-9a-f]+)):\d+:[0-9a-f]+$/)?.[1] || "";
@@ -4726,6 +4787,34 @@
     throw new Error(tr("訊息沒有成功送出，已保留在佇列中。請確認 ChatGPT 送出按鈕可用後再重試。", "The message was not sent and remains in the queue. Make sure ChatGPT's send button is available, then retry."));
   }
 
+  // The URL can change immediately after the first accepted prompt, before
+  // the asynchronous scope observer commits the new queue/lease. Do not
+  // interpret that short interval as a user Stop or send another prompt.
+  async function waitForActiveResponseScope(submission) {
+    const source=state.activeRunScope;
+    if (!source||getScopeKeyForLocation()===source) return true;
+    const target=getScopeKeyForLocation();
+    if (!draftSubmissionRouteMatches(submission,target)||!isDraftScope(source)) {
+      if (!state.userStopped) state.runStopCause="state-changed";
+      state.abort=true;
+      return false;
+    }
+    state.draftMigrationStage="waiting-scope-transfer";
+    reportQueueWait("scope-migration-wait","after-send");
+    const start=Date.now();
+    while(Date.now()-start<20000) {
+      if(state.abort||state.userStopped||state.storageFault||state.leaseInterrupted||state.rolloverJournal?.id) return false;
+      if(getScopeKeyForLocation()!==target) break;
+      if(state.activeRunScope===target&&state.scopeKey===target&&state.leaseScope===target&&!state.scopeSwitching&&!state.leaseTransferInFlight) return true;
+      if(!state.scopeSwitching) void switchQueueScopeIfNeeded();
+      await wait(150);
+    }
+    state.draftMigrationStage="scope-transfer-unconfirmed";
+    state.runStopCause="state-changed";
+    state.abort=true;
+    return false;
+  }
+
   async function waitForResponseFinished(submission, timeoutMs = Infinity) {
     const start = Date.now();
     let stableIdleTicks = 0;
@@ -4733,7 +4822,9 @@
     let lastSignature = getLastAssistantSignature();
 
     while (Date.now() - start < timeoutMs) {
-      if (state.activeRunScope && getScopeKeyForLocation() !== state.activeRunScope) state.abort = true;
+      if (state.activeRunScope && getScopeKeyForLocation() !== state.activeRunScope) {
+        if (!(await waitForActiveResponseScope(submission))) return false;
+      }
       if (state.abort || state.rolloverJournal?.id) return false;
       if (state.storageFault) throw new Error("Extension storage unavailable; queue paused");
       throwIfConversationLimit();
@@ -4984,7 +5075,7 @@
   }
 
   function reportQueueStopped() {
-    const failure = state.storageFault ? "storage-unavailable" : state.leaseInterrupted && !state.userStopped ? normalizeLeaseFailure(state.leaseFailure) : "";
+    const failure = state.storageFault ? "storage-unavailable" : state.userStopped ? "" : state.leaseInterrupted ? normalizeLeaseFailure(state.leaseFailure) : state.runStopCause || "state-changed";
     state.pausedReason = state.queue.length ? (failure ? "error" : "stopped") : "";
     state.lastFailureCode = failure;
     state.lastError = failure
@@ -5063,6 +5154,8 @@
     }
 
     state.running = true;
+    state.runStopCause="";
+    state.draftMigrationStage="idle";
     state.userStopped = false;
     state.queueWaitReason = "";
     state.queueWaitPhase = "";
