@@ -410,10 +410,21 @@ async function runChecks(read, URLCtor = URL) {
   check("prepared native turn survives rendering changes with exact draft",preparedFixture({sig:remountedSignature}).ownsPreparedComposer(virtualPrepared));
   check("prepared render recovery rejects different native turn or user",!preparedFixture({sig:"assistant:virtual:24:123abc:45:fedcba"}).ownsPreparedComposer(virtualPrepared)&&!preparedFixture({sig:remountedSignature,key:"new"}).ownsPreparedComposer(virtualPrepared));
   check("prepared render recovery rejects changed draft and scope",!preparedFixture({sig:remountedSignature,draft:"user draft"}).ownsPreparedComposer(virtualPrepared)&&!preparedFixture({sig:remountedSignature,scope:"conversation:other"}).ownsPreparedComposer(virtualPrepared));
-  check("cleared draft cannot use relaxed render recovery",!preparedFixture({sig:remountedSignature,draft:""}).preparedViewMatches(virtualPrepared));
+  check("cleared draft can recover only with same native turn under explicit relaxed comparison",!preparedFixture({sig:remountedSignature,draft:""}).preparedViewMatches(virtualPrepared)&&preparedFixture({sig:remountedSignature,draft:""}).preparedViewMatches(virtualPrepared,true));
   const weakPrepared={...pi,submission:{...ps,assistantSignatureBefore:"assistant:text:24:abc123:40:abcdef"}};
   check("weak text fingerprint cannot authorize changed assistant view",!preparedFixture({sig:"assistant:text:24:abc123:45:fedcba"}).ownsPreparedComposer(weakPrepared));
   check("manual send reconciles only new accepted matching prompt",preparedFixture({draft:"",key:"new"}).preparedSubmissionAccepted(pi)&&!preparedFixture({draft:"",key:"old"}).preparedSubmissionAccepted(pi)&&!preparedFixture({draft:"",key:"new",body:"other"}).preparedSubmissionAccepted(pi)&&!preparedFixture({draft:"",key:"new",accepted:false}).preparedSubmissionAccepted(pi));
+  const staleCode=extract(content,"  function preparedViewMatches(","  function makeSubmissionSnapshot(");
+  const staleItem={...pi,submission:{...ps,userKeyBefore:"user:virtual:10:abcdef:5:abcdef"}};
+  function staleFixture({draft="",key="user:virtual:10:123abc:5:abcdef",scope=ps.scopeKey,path=ps.path,ready=true,body="other"}={}) {
+    const user={closest:()=>({}),getAttribute:()=>null,querySelector:()=>({innerText:body})};
+    return new Function("getScopeKeyForLocation","location","getTurnIdentity","getLatestUserTurn","getLastAssistantSignature","normalizeText","getComposerText","isDraftScope","isConversationScope","sameProject","projectSegment","projectFromConversationPath","getComposerInput","isConversationReadyToSubmit",staleCode+";return {preparedRetryNeedsReview,preparedRetryCanRebase,preparedSubmissionAccepted};")(()=>scope,{pathname:path},()=>key,()=>user,()=>"new assistant",v=>String(v||"").trim(),()=>draft,()=>false,()=>true,()=>false,()=>"",()=>"",()=>({}),()=>ready);
+  }
+  check("stale empty prepared draft can be reviewed on explicit Retry",staleFixture().preparedRetryCanRebase(staleItem));
+  check("stale matching filled draft can be reviewed",staleFixture({draft:"handoff"}).preparedRetryCanRebase(staleItem));
+  check("stale retry rejects unrelated draft, changed scope, path and busy page",!staleFixture({draft:"foreign"}).preparedRetryCanRebase(staleItem)&&!staleFixture({scope:"conversation:other"}).preparedRetryCanRebase(staleItem)&&!staleFixture({path:"/c/other"}).preparedRetryCanRebase(staleItem)&&!staleFixture({ready:false}).preparedRetryCanRebase(staleItem));
+  check("manual accepted matching prompt takes precedence over stale retry",staleFixture({body:"handoff"}).preparedSubmissionAccepted(staleItem)&&!staleFixture({body:"handoff"}).preparedRetryNeedsReview(staleItem));
+  check("same native user prompt with changed text hash is not a new submission",!staleFixture({body:"handoff",key:"user:virtual:10:abcdef:6:123abc"}).preparedSubmissionAccepted(staleItem));
   const busyCode=extract(content,"  function rolloverSourceBusy(","  function navigateConversationRollover(");
   const terminal={button:{},node:{closest:()=>({})}};
   function sourceBusy(stop,stream,dictation,busy,notice){return new Function("getNativeStopButton","getStreamingIndicator","getActiveDictationControl","getTranscriptionIndicator","hasBusyEvidence",busyCode+";return rolloverSourceBusy;")(()=>stop,()=>stream,()=>dictation,()=>false,()=>busy)(notice)}

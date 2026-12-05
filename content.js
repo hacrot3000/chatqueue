@@ -2764,6 +2764,10 @@
         await retryConversationRollover();
         return;
       }
+      if (preparedRetryNeedsReview(state.queue[0])) {
+        await retryStalePrepared();
+        return;
+      }
       const uncertain = state.queue.filter(item => item.status === "uncertain");
       if (uncertain.length) {
         if (!window.confirm(tr("請確認這些訊息尚未送出，再重新發送。", "Some messages may already have been sent. Confirm that you checked the conversation and want to retry them."))) return;
@@ -3635,6 +3639,8 @@
           preparedUserMatches: state.queue[0]?.submission?.userKeyBefore === getTurnIdentity(getLatestUserTurn(),"user"),
           preparedAssistantSignatureMatches: state.queue[0]?.submission?.assistantSignatureBefore === getLastAssistantSignature(),
           preparedAssistantTurnMatches: state.queue[0]?.status === "prepared" && preparedAssistantMatches(state.queue[0].submission,true),
+          preparedRetryNeedsReview: preparedRetryNeedsReview(state.queue[0]),
+          preparedManualSubmissionAccepted: preparedSubmissionAccepted(state.queue[0]),
           rolloverNavigationAttempts: state.rolloverNavigationAttempts,
           rolloverDraftRouteVerified: Boolean(state.rolloverJournal?.id && isVerifiedProjectDraft(location.pathname,state.rolloverJournal.project)),
           rolloverSameProject: Boolean(state.rolloverJournal?.id && sameProject(projectSegment(location.pathname),state.rolloverJournal.project)),
@@ -3769,6 +3775,85 @@
     return preparedViewMatches(item, true) && normalizeText(getComposerText())===normalizeText(item.text);
   }
 
+  // Explicit Retry can resolve a stale pre-click marker only in the original
+  // chat, under its live lease, after verifying the prompt was not sent.
+  function preparedRetryNeedsReview(item) {
+    return item?.status === "prepared" && item.submission?.prepared === true
+      && !preparedSubmissionAccepted(item) && !preparedViewMatches(item, true);
+  }
+
+  function preparedRetryCanRebase(item) {
+    const snapshot = item?.submission;
+    if (!preparedRetryNeedsReview(item) || !getComposerInput()
+      || snapshot.scopeKey !== getScopeKeyForLocation() || snapshot.path !== location.pathname
+      || !isConversationReadyToSubmit()) return false;
+    const draft = normalizeText(getComposerText());
+    return !draft || draft === normalizeText(item.text);
+  }
+
+  async function retryStalePrepared() {
+    const scope = state.scopeKey;
+    if (!getQueueResumeState(state).enabled || scope !== getScopeKeyForLocation()) return;
+    const initial = state.queue[0];
+    state.queueStartEditing = true;
+    let acquired = false;
+    try {
+      await state.pendingPersist;
+      if (scope !== getScopeKeyForLocation() || state.scopeKey !== scope) return;
+      const lease = await acquireQueueLease(scope);
+      if (!lease.ok) {
+        showToast("Queue is owned by another tab; retry there or wait for the lock.");
+        return;
+      }
+      acquired = true;
+      const saved = await storageGet(scope);
+      if (!saved || state.storageFault || state.scopeKey !== scope || getScopeKeyForLocation() !== scope) return;
+      applySavedQueueState(saved);
+      const item = state.queue[0];
+      if (!state.pausedReason || state.rolloverId || state.queue.some(entry => entry.status === "uncertain")
+        || !item || item.id !== initial.id || item.text !== initial.text || item.status !== "prepared") return;
+      if (preparedSubmissionAccepted(item)) {
+        item.status = "awaiting-response";
+        item.submission.prepared = false;
+      } else if (preparedRetryNeedsReview(item)) {
+        if (!preparedRetryCanRebase(item)) {
+          showToast("Cannot retry safely: wait for the current response, stay in the original chat, and preserve or remove any unrelated draft.");
+          return;
+        }
+        if (!window.confirm(tr("先確認此佇列訊息尚未送出。確定後將重新準備並繼續，現有佇列不會清除。", "The prepared message belongs to an older chat state. Check that it has NOT already been sent. Retry this message in the current chat? Your queue will be preserved."))) return;
+        if (!preparedRetryCanRebase(item)) return;
+        const snapshot = makeSubmissionSnapshot();
+        if (normalizeText(getComposerText())) {
+          snapshot.prepared = true;
+          item.submission = snapshot;
+        } else {
+          item.status = "pending";
+          item.submission = null;
+        }
+      }
+      state.pausedReason = "";
+      state.lastFailureCode = "";
+      state.lastError = "";
+      state.userStopped = false;
+      state.leaseRetryAt = 0;
+      state.leaseFailure = "";
+      state.leaseFailureCount = 0;
+      if (state.leaseRetryTimer) clearTimeout(state.leaseRetryTimer);
+      state.leaseRetryTimer = null;
+      const result = await sendLeaseMessage({type:"CQS_QUEUE_LEASE_SAVE",scopeKey:scope,token:state.leaseToken,snapshot:serializeQueueState(state,scope)});
+      if (!result.ok) {
+        applySavedQueueState(saved);
+        showToast("Retry was not saved; queue preserved.");
+      }
+    } finally {
+      if (acquired) await releaseQueueLease(scope);
+      state.queueStartEditing = false;
+      markManagerDirty();
+      renderUi();
+      requestAutoRun();
+    }
+  }
+
   function preparedSubmissionAccepted(item) {
     const snapshot=item?.submission;
     if (item?.status!=="prepared" || snapshot?.prepared!==true || normalizeText(getComposerText())) return false;
@@ -3781,8 +3866,14 @@
     if (!user || !(user.closest?.("[data-accepted-prompt-id]") || user.getAttribute?.("data-message-id")
       || user.querySelector?.("[data-message-id]"))) return false;
     const key=getTurnIdentity(user,"user");
-    const body=user.querySelector?.("[data-user-message-bubble],[data-markdown-text-style='user-message'],[data-message-author-role='user']") || user;
+    const body=user.querySelector?.("[data-markdown-text-style='user-message']")
+      || user.querySelector?.("[data-user-message-bubble]")
+      || user.querySelector?.("[data-message-author-role='user']") || user;
+    // A changed text hash on the SAME native prompt is not a new submission.
+    const nativeKey = (value) => String(value || "").match(/^(user:(?:id:.+|virtual:\d+:[0-9a-f]+)):\d+:[0-9a-f]+$/)?.[1] || "";
+    const beforeNative = nativeKey(snapshot.userKeyBefore);
     return Boolean(key && key!==snapshot.userKeyBefore
+      && !(beforeNative && beforeNative === nativeKey(key))
       && normalizeText(body.innerText || body.textContent || "")===normalizeText(item.text));
   }
 
@@ -4037,10 +4128,10 @@
       if (await adoptPreparedSubmission(item)) return {submitted:true,completed:await waitForResponseFinished(item.submission)};
       // A cleared pre-click draft may be reinserted only in its original
       // unchanged view, never after a new turn or a navigation.
-      if (!preparedViewMatches(item) || normalizeText(getComposerText())) throw new Error("Prepared composer changed before submission; review the original prompt before retrying");
+      if (!preparedViewMatches(item, true) || normalizeText(getComposerText())) throw new Error("Prepared composer changed before submission; review the original prompt before retrying");
       await ensureQueueLeaseBeforeSend(snapshot.scopeKey);
       throwIfAborted();
-      if (!preparedViewMatches(item) || normalizeText(getComposerText()) || !isConversationReadyToSubmit()) throw new Error("ChatGPT's work state changed before submission");
+      if (!preparedViewMatches(item, true) || normalizeText(getComposerText()) || !isConversationReadyToSubmit()) throw new Error("ChatGPT's work state changed before submission");
       setComposerText(item.text);
     }
     if (!alreadyPrepared) {
