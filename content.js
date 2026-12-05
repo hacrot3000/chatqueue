@@ -1043,16 +1043,18 @@
     return english.test(text) || chinese.test(text);
   }
 
-  function getActiveWorkIndicator() {
+  function getActiveWorkIndicator(retryingOwner=null) {
     const live = (element) => isCurrentResponseElement(element) && isVisible(element)
-      && !isTerminalWorkElement(element) && !isHistoricalWorkElement(element);
+      && !isTerminalWorkElement(element) && !isHistoricalWorkElement(element)
+      && !(retryingOwner && retryingOwner.contains(element) && element.matches("[data-response-starting]")
+        && !element.matches("[aria-busy='true'],[data-is-streaming='true'],[data-state='loading'],[data-status='running'],[data-status='pending']"));
     // This boolean attribute is present on the live ChatGPT activity header even
     // when aria-live="off", CSS class names are hashed, and Send is already available.
     const starting = [...document.querySelectorAll("[data-response-starting]")]
       .find((element) => element.getAttribute("data-response-starting") !== "false" && live(element));
     if (starting) return starting;
 
-    const turn = getLatestAssistantTurn();
+    const turn = retryingOwner || getLatestAssistantTurn();
     const explicitSelectors = [
       "[aria-busy='true']", "[data-state='loading']", "[data-state='pending']",
       "[data-status='running']", "[data-status='pending']",
@@ -1506,44 +1508,105 @@
     monitor.lastAssistantSignature = signature;
   }
 
-  const ERROR_RETRY_LABEL = /^(?:retry|try again|重試|重新嘗試|再試一次|再试一次|重试|重新尝试)$/i;
-  const ERROR_TEXT = /something went wrong|an error occurred|error generating|network error|error in message stream|unable to (?:generate|load)|出了點問題|出了点问题|發生錯誤|发生错误|出現錯誤|出现错误|網路錯誤|网络错误|無法產生|无法生成|生成.{0,6}(?:失敗|失败)/i;
+  const ERROR_RETRY_LABEL = /^(?:retry(?: response| generation)?|try again|retry generating|重試|重新嘗試|再試一次|再试一次|重试|重新尝试|thử lại)$/i;
+  const ERROR_TEXT = /something went wrong|an error occurred|error (?:generating|in message stream)|network (?:error|connection|problem)|connection (?:lost|interrupted|failed)|failed to (?:fetch|generate|load|connect)|unable to (?:generate|load|connect)|response (?:was )?interrupted|stream (?:error|interrupted)|出了點問題|出了点问题|發生錯誤|发生错误|出現錯誤|出现错误|網路錯誤|网络错误|無法產生|无法生成|生成.{0,6}(?:失敗|失败)|lỗi mạng|mất kết nối/i;
+  const NATIVE_RETRY_ID = /^(?:retry-button|retry-response-button|retry-generation-button|retry-error-button|error-retry-button|retry-turn-action-button)$/i;
   const AUTO_RETRY_MIN_GAP_MS = 4000;
   const AUTO_RETRY_MAX_PER_TURN = 5;
-  const autoRetry = { lastAt: 0, turnKey: "", count: 0 };
+  const autoRetry = {lastAt:0,turnKey:"",count:0,observedKey:"",observedAt:0,exhausted:false};
 
-  function findErrorRetryButton() {
-    let buttons = [];
-    try { buttons = [...document.querySelectorAll("button")]; } catch (_) {}
-    for (let i = buttons.length - 1; i >= 0; i -= 1) {
-      const button = buttons[i];
-      if (isCqsUi(button) || !isVisible(button) || button.disabled || button.getAttribute("aria-disabled") === "true") continue;
-      if (button.closest("form, [role='menu'], [role='dialog'], nav, aside")) continue;
-      const label = normalizeText(button.innerText || button.textContent || "");
-      if (!label || label.length > 12 || !ERROR_RETRY_LABEL.test(label)) continue;
-      const container = button.closest("[data-testid^='conversation-turn-'], article, [data-turn]") || button.parentElement?.parentElement;
-      const nearby = normalizeText(container?.innerText || "");
-      if (nearby.length <= 600 && ERROR_TEXT.test(nearby)) return button;
-      const near = normalizeText(button.parentElement?.innerText || "");
-      if (ERROR_TEXT.test(near)) return button;
+  function retryButtonLabel(button) {
+    return [button.getAttribute("aria-label"),button.getAttribute("title"),button.innerText,button.textContent]
+      .some(value=>ERROR_RETRY_LABEL.test(normalizeText(value)));
+  }
+
+  // Native turn ownership is essential: an old error or a Retry button in
+  // rendered prose, a dialog, a tool approval, or another chat must not click.
+  function findErrorRetryEvidence() {
+    const user=getLatestUserTurn();
+    if (!user || !isConversationViewCurrent()) return null;
+    const userKey=getTurnIdentity(user,"user");
+    if (!userKey) return null;
+    const modern=user.closest("[data-talvt-turn-state]");
+    const transcript=modern?.closest("[data-rail-chat-transcript]");
+    if (modern && (!transcript || [...transcript.querySelectorAll("[data-talvt-turn-state]")].filter(n=>isVisible(n)&&!isCqsUi(n)).at(-1)!==modern)) return null;
+    const assistant=getLatestAssistantTurn();
+    const legacy=assistant?.closest("[data-testid^='conversation-turn-'],article,[data-turn='assistant']") || assistant;
+    const owner=modern || legacy;
+    if (!owner || !isVisible(owner) || isCqsUi(owner)) return null;
+    for (const button of [...owner.querySelectorAll("button,[role='button']")].reverse()) {
+      if (isCqsUi(button) || !isVisible(button) || button.disabled || button.isConnected===false || button.getAttribute("aria-disabled")==="true") continue;
+      if (button.closest("form,[role='menu'],[role='dialog'],[role='alertdialog'],nav,aside,pre,code,[data-testid*='code-block'],[data-accepted-prompt-id],[data-markdown-text-style],.markdown,[data-dil-response]")) continue;
+      if (modern && button.closest("[data-talvt-turn-state]")!==modern) continue;
+      if (!modern && !isCurrentResponseElement(button)) continue;
+      const nativeId=NATIVE_RETRY_ID.test(button.getAttribute("data-testid")||"");
+      if (!nativeId && !retryButtonLabel(button)) continue;
+      // Require an actual local error, or an explicit native retry test ID
+      // on a failed/incomplete native turn. Never use the entire answer text.
+      let errorNode=null;
+      for (let node=button.parentElement,depth=0;node && node!==owner && depth<5;node=node.parentElement,depth++) {
+        if (node.querySelector("[data-accepted-prompt-id],[data-final-response],pre,code,[data-markdown-text-style]")) break;
+        const text=normalizeText(node.innerText||node.textContent||"");
+        if (text.length<=600 && ERROR_TEXT.test(text)) {errorNode=node;break;}
+        if (node.matches("[data-status='failed'],[data-state='error'],[data-status='error']")) {errorNode=node;break;}
+      }
+      const failed=modern && /^(?:failed|error|interrupted)$/.test(modern.getAttribute("data-talvt-turn-state")||"");
+      if (!errorNode && !(nativeId && failed)) continue;
+      return {button,owner,userKey,modern,errorNode};
     }
     return null;
   }
 
+  function findErrorRetryButton() {return findErrorRetryEvidence()?.button || null;}
+
+  function nativeRetryOwnsQueue(evidence) {
+    if (!state.initialized || !state.running || state.abort || state.userStopped || state.pausedReason || state.storageFault || state.scopeSwitching || state.rolloverId || state.rolloverRecovering || state.leaseInterrupted) return false;
+    if (!state.activeRunScope || state.scopeKey!==state.activeRunScope || state.activeRunScope!==getScopeKeyForLocation()
+      || state.leaseScope!==state.activeRunScope || !state.leaseToken || state.leaseExpiresAt<=Date.now()) return false;
+    const head=state.queue[0];
+    if (head?.status!=="awaiting-response" || !head.submission || normalizeText(getComposerText())) return false;
+    if (head.submission.acceptedUserKey) return evidence.userKey===head.submission.acceptedUserKey;
+    // Older receipts may not have acceptedUserKey. Match the submitted text
+    // and a new strong native user identity rather than a virtualized count.
+    return acceptedSubmissionKey(head)===evidence.userKey;
+  }
+
+  function nativeRetryHardBlocked(evidence) {
+    if (getNativeStopButton() || getStreamingIndicator() || getActiveDictationControl() || getTranscriptionIndicator()) return true;
+    if (isWorkComposer(getComposerInput())) return true;
+    // Only a response-starting marker in the same failed turn may be stale.
+    // Any other live work remains a blocker, including a concurrent tool.
+    return Boolean(getActiveWorkIndicator(evidence.owner));
+  }
+
   function autoRetryOnError() {
-    if (state.autoRetryDisabled || state.rolloverId || findConversationLimitNotice()) return false;
-    const now = Date.now();
-    if (now - autoRetry.lastAt < AUTO_RETRY_MIN_GAP_MS) return false;
-    if (hasBusyEvidence()) return false;
-    const button = findErrorRetryButton();
-    if (!button) return false;
-    const key = `${location.pathname}:${getConversationCounts().user}`;
-    if (autoRetry.turnKey !== key) { autoRetry.turnKey = key; autoRetry.count = 0; }
-    if (autoRetry.count >= AUTO_RETRY_MAX_PER_TURN) return false;
-    autoRetry.count += 1;
-    autoRetry.lastAt = now;
-    button.click();
-    showToast(tr("偵測到 ChatGPT 錯誤，已自動按下重試（{n}/{max}）", "ChatGPT error detected. Retry clicked automatically ({n}/{max}).", { n: autoRetry.count, max: AUTO_RETRY_MAX_PER_TURN }), { duration: 2600 });
+    if (state.autoRetryDisabled || findConversationLimitNotice()) return false;
+    const evidence=findErrorRetryEvidence();
+    if (!evidence || !nativeRetryOwnsQueue(evidence) || nativeRetryHardBlocked(evidence)) {
+      autoRetry.observedKey="";autoRetry.observedAt=0;
+      return false;
+    }
+    const now=Date.now(),key=state.scopeKey+":"+evidence.userKey;
+    if (autoRetry.turnKey!==key) {autoRetry.turnKey=key;autoRetry.count=0;autoRetry.exhausted=false;}
+    if (autoRetry.observedKey!==key) {autoRetry.observedKey=key;autoRetry.observedAt=now;return false;}
+    // Require the error to remain present and idle over multiple polls.
+    if (now-autoRetry.observedAt<2500 || now-autoRetry.lastAt<Math.min(60000,AUTO_RETRY_MIN_GAP_MS*2**Math.max(0,autoRetry.count-1))) return false;
+    if (autoRetry.count>=AUTO_RETRY_MAX_PER_TURN) {
+      if (!autoRetry.exhausted) {
+        autoRetry.exhausted=true;
+        captureQueueDiagnostic("native-retry-exhausted","native-retry-exhausted","after-send");
+        showToast("ChatGPT Retry limit reached. Queue preserved; retry the response manually.",{duration:7200});
+      }
+      return false;
+    }
+    const current=findErrorRetryEvidence();
+    if (!current || current.button!==evidence.button || current.userKey!==evidence.userKey || !nativeRetryOwnsQueue(current) || nativeRetryHardBlocked(current)) return false;
+    autoRetry.count++;
+    autoRetry.lastAt=now;
+    autoRetry.observedKey="";autoRetry.observedAt=0;
+    current.button.click();
+    captureQueueDiagnostic("native-retry-click","native-retry-click","after-send");
+    showToast(tr("偵測到 ChatGPT 錯誤，已自動按下重試（{n}/{max}）","ChatGPT response error: Retry clicked ({n}/{max}). Queue preserved.",{n:autoRetry.count,max:AUTO_RETRY_MAX_PER_TURN}),{duration:2600});
     return true;
   }
 
@@ -2802,6 +2865,7 @@
         return;
       }
       if (state.queue[0]?.status==="awaiting-response") {
+        autoRetry.count=0;autoRetry.exhausted=false;autoRetry.observedKey="";autoRetry.observedAt=0;
         await retryAwaitingResponse();
         return;
       }
@@ -3649,7 +3713,7 @@
   }
 
   function safeFailureCode(value) {
-    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete|background-unavailable|runtime-disconnected|lease-storage-unavailable|lease-migration-wait|owned-by-another-tab|invalid-context|lease-lost|target-owned|lease-invalid-reply|lease-timeout)$/.test(String(value || "")) ? String(value) : "";
+    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete|background-unavailable|runtime-disconnected|lease-storage-unavailable|lease-migration-wait|owned-by-another-tab|invalid-context|lease-lost|target-owned|lease-invalid-reply|lease-timeout|native-response-error|native-retry-exhausted|native-retry-click)$/.test(String(value || "")) ? String(value) : "";
   }
 
   function classifyQueueError(error, reason, storageFault = false) {
@@ -3658,6 +3722,7 @@
     if (/dead object|deadobject|context invalid|extension context|disconnected port|invalidated/i.test(message)) return "extension-context-invalid";
     if (storageFault) return "storage-unavailable";
     if (/queue lease lost/i.test(message)) return "lease-lost";
+    if (/Native response Retry exhausted/i.test(message)) return "native-retry-exhausted";
     if (/completion could not be confirmed/i.test(message)) return safeFailureCode(reason) || "completion-timeout";
     if (/unqueued text|unsent text|already.*composer/i.test(message)) return "composer-draft";
     if (/composer could not be found/i.test(message)) return "composer-timeout";
@@ -3669,6 +3734,7 @@
 
   function getConversationWaitReason() {
     if (findConversationLimitNotice()) return "conversation-length-limit";
+    if (findErrorRetryButton()) return autoRetry.exhausted ? "native-retry-exhausted" : "native-response-error";
     const composerReason = getComposerWaitReason();
     if (composerReason) return composerReason;
     if (!isConversationViewCurrent()) return "conversation-view-not-current";
@@ -3695,9 +3761,10 @@
     stop: "button[aria-label*='Stop'],button[data-testid*='stop']",
     status: "[role='status'],[aria-live='polite'],[aria-live='assertive']",
     alerts: "[role='alert']",
+    retryControls: "button[aria-label*='Retry' i],button[aria-label*='Try again' i],button[title*='Retry' i],button[data-testid*='retry' i],[role='button'][aria-label*='Retry' i]",
     workControls: "[data-request-input-activity-root] [role='dialog'],[data-request-input-activity-root] [role='alertdialog'],[data-request-input-activity-root] [aria-busy='true'],[data-request-input-activity-root] [data-status='running']"
   });
-  const diagnosticSafeValues = /^(?:true|false|open|closed|idle|loading|pending|running|in_progress|completed|complete|done|failed|cancelled|canceled|user|assistant|system|tool|user-message|assistant-message|exclude|include|group|status|alert|button|textbox|progressbar|article|main|polite|assertive|off|on|default|single-line|multi-line|Copy|Copy message|Copy response|Copy code|Good response|Bad response|Thumbs up|Thumbs down|Start Voice|Dictate|Stop generating|Stop response|Send prompt|Send message|Ask ChatGPT|Work with ChatGPT|multiline|composer-submit-button|composer-send-button|send-button|stop-button|composer-stop-button|copy-turn-action-button|copy-response-button|good-response-turn-action-button|bad-response-turn-action-button)$/i;
+  const diagnosticSafeValues = /^(?:true|false|open|closed|idle|loading|pending|running|in_progress|completed|complete|done|failed|cancelled|canceled|user|assistant|system|tool|user-message|assistant-message|exclude|include|group|status|alert|button|textbox|progressbar|article|main|polite|assertive|off|on|default|single-line|multi-line|Retry|Try again|Retry response|Retry generation|retry-button|retry-response-button|retry-generation-button|retry-error-button|error-retry-button|retry-turn-action-button|Copy|Copy message|Copy response|Copy code|Good response|Bad response|Thumbs up|Thumbs down|Start Voice|Dictate|Stop generating|Stop response|Send prompt|Send message|Ask ChatGPT|Work with ChatGPT|multiline|composer-submit-button|composer-send-button|send-button|stop-button|composer-stop-button|copy-turn-action-button|copy-response-button|good-response-turn-action-button|bad-response-turn-action-button)$/i;
   function diagnosticNode(node) {
     if (!node) return null;
     const attrs = {};
@@ -3763,7 +3830,9 @@
           draftPresent: Boolean(normalizeText(getComposerText())), send: diagnosticAncestry(getSendButton(true)),
           voice: diagnosticAncestry(getIdleVoiceButton()), stop: diagnosticAncestry(getNativeStopButton()),
           streaming: diagnosticAncestry(getStreamingIndicator()), activeWork: diagnosticAncestry(getActiveWorkIndicator()),
-          completion: diagnosticAncestry(getAssistantCompletionControl()), latestRole: getLatestConversationRole(),
+          completion: diagnosticAncestry(getAssistantCompletionControl()), nativeRetry: diagnosticAncestry(findErrorRetryButton()),
+          nativeRetryAttempts:autoRetry.count, nativeRetryExhausted:autoRetry.exhausted,
+          latestRole: getLatestConversationRole(),
           counts: getConversationCounts(), currentView: isConversationViewCurrent(),
           latestUser: diagnosticAncestry(getLatestUserTurn()), latestAssistant: diagnosticAncestry(getLatestAssistantTurn()) },
         monitor: { active: monitor.active, pendingUser: monitor.pendingUser, assistantSeen: monitor.assistantSeen,
@@ -4229,6 +4298,10 @@
       }
 
       const reason = getConversationWaitReason();
+      if (reason==="native-response-error" || reason==="native-retry-exhausted") {
+        autoRetryOnError();
+        if (autoRetry.exhausted) throw new Error("Native response Retry exhausted; submitted message preserved.");
+      }
       reportQueueWait(reason || (!assistantProgressSeen ? "assistant-progress-not-observed" : !getAssistantCompletionControl() ? "completion-control-missing" : ""), "after-send");
       if (assistantProgressSeen && !reason && getAssistantCompletionControl()) {
         stableIdleTicks += 1;

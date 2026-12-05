@@ -516,6 +516,28 @@ async function runChecks(read, URLCtor = URL) {
   repeats.consumeCompletedRepeat(repeated,"row");
   check("confirmed retry consumes exactly one of 993 repetitions, not whole row",repeated.length===2&&repeated[0].repeatRemaining===992&&repeated[0].status==="pending"&&repeated[0].submission===null&&repeated[1].repeatRemaining===3);
   check("awaiting Retry uses queue lease and preserves pending repetitions",content.includes("await retryAwaitingResponse();")&&content.includes("consumeCompletedRepeat(state.queue,item.id);")&&content.includes("Counted one completed send. All remaining repetitions are preserved."));
+
+  const retrySource=extract(content,"  const ERROR_RETRY_LABEL","  function getComposerContainer(");
+  const retryUser={closest:s=>s.includes("talvt")?retryOwner:null};
+  const retryButton={disabled:false,isConnected:true,innerText:"",textContent:"",getAttribute:k=>k==="aria-label"?"Retry":null,closest:s=>s==="[data-talvt-turn-state]"?retryOwner:null,click:()=>retryClicks++};
+  const retryError={parentElement:null,innerText:"Network error. Try again.",querySelector:()=>null,matches:()=>false};
+  const retryOwner={parentElement:null,closest:()=>retryTranscript,querySelectorAll:()=>[retryButton],getAttribute:()=>"in_progress"};
+  const retryTranscript={querySelectorAll:()=>[retryOwner]};
+  retryButton.parentElement=retryError;retryError.parentElement=retryOwner;
+  let retryClicks=0,retryNow=10000,retryBusy=false,retryStop=false,retryActiveOwner=null,retryOtherTurn=false;
+  const retryState={initialized:true,running:true,scopeKey:"conversation:fixture",activeRunScope:"conversation:fixture",leaseScope:"conversation:fixture",leaseToken:"token",leaseExpiresAt:999999,queue:[{status:"awaiting-response",submission:{acceptedUserKey:"user:id:fixture"}}]};
+  const retryCtx={state:retryState,normalizeText:v=>String(v||"").trim(),getLatestUserTurn:()=>retryUser,isConversationViewCurrent:()=>true,getTurnIdentity:()=>"user:id:fixture",isVisible:()=>true,isCqsUi:()=>false,getLatestAssistantTurn:()=>null,getScopeKeyForLocation:()=>"conversation:fixture",getComposerText:()=>"",getNativeStopButton:()=>retryStop,getStreamingIndicator:()=>false,getActiveDictationControl:()=>false,getTranscriptionIndicator:()=>false,isWorkComposer:()=>false,getComposerInput:()=>({}),getActiveWorkIndicator:owner=>{retryActiveOwner=owner;return retryBusy},findConversationLimitNotice:()=>false,Date:{now:()=>retryNow},captureQueueDiagnostic:()=>{},showToast:()=>{},tr:(_z,en)=>en};
+  const retryFn=new Function(...Object.keys(retryCtx),retrySource+";return {findErrorRetryEvidence,nativeRetryOwnsQueue,autoRetryOnError,autoRetry};")(...Object.values(retryCtx));
+  check("native Retry uses accessible label and nearby network error on current virtual turn",retryFn.findErrorRetryEvidence()?.button===retryButton);
+  check("native Retry requires stable observation",!retryFn.autoRetryOnError()&&retryClicks===0);
+  retryNow+=3000;check("native network Retry clicks once without consuming queue head",retryFn.autoRetryOnError()&&retryClicks===1&&retryState.queue[0].status==="awaiting-response"&&retryActiveOwner===retryOwner);
+  retryNow+=10000;retryBusy=true;check("independent active work blocks native Retry",!retryFn.autoRetryOnError()&&retryClicks===1);
+  retryBusy=false;retryStop=true;check("native stop blocks Retry",!retryFn.autoRetryOnError());retryStop=false;
+  retryState.leaseExpiresAt=0;check("expired queue lease blocks native Retry",!retryFn.autoRetryOnError());retryState.leaseExpiresAt=999999;
+  retryState.queue[0].submission.acceptedUserKey="another";check("wrong accepted prompt blocks native Retry",!retryFn.autoRetryOnError());retryState.queue[0].submission.acceptedUserKey="user:id:fixture";
+  retryError.innerText="Retry";check("generic retry without error is ignored",!retryFn.findErrorRetryEvidence());retryError.innerText="Network error";
+  retryTranscript.querySelectorAll=()=>[retryOwner,{}];check("historical Retry button cannot be clicked",!retryFn.findErrorRetryEvidence());retryTranscript.querySelectorAll=()=>[retryOwner];
+  retryFn.autoRetry.count=5;retryNow+=100000;retryFn.autoRetryOnError();retryNow+=3000;check("retry exhaustion preserves submitted row",!retryFn.autoRetryOnError()&&retryFn.autoRetry.exhausted&&retryClicks===1);
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;
