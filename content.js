@@ -451,6 +451,7 @@
               assistantCountBefore: Number(submission.assistantCountBefore) || 0,
               userKeyBefore: typeof submission.userKeyBefore === "string" ? submission.userKeyBefore : null,
               knownUserKeyBefore: typeof submission.knownUserKeyBefore === "string" ? submission.knownUserKeyBefore : null,
+              acceptedUserKey: typeof submission.acceptedUserKey === "string" ? submission.acceptedUserKey : "",
               assistantSignatureBefore: String(submission.assistantSignatureBefore || ""),
               scopeKey: String(submission.scopeKey || normalizedScopeKey),
               submittedAt: Number(submission.submittedAt) || 0,
@@ -890,7 +891,17 @@
   function getLatestAssistantTurn() {
     const turns = getConversationTurns();
     const userIndex = turns.findLastIndex((turn) => turn.role === "user");
-    return turns.slice(userIndex + 1).filter((turn) => turn.role === "assistant").at(-1)?.node || null;
+    const latest=turns.slice(userIndex + 1).filter(turn=>turn.role==="assistant").at(-1)?.node || null;
+    // The newest mounted markdown may be a reasoning/activity fragment even
+    // after the native final response has appeared. Prefer the visible final
+    // in that same native turn; terminal state is still required below.
+    const stateNode=latest?.closest?.("[data-talvt-turn-state]");
+    if (stateNode) {
+      const final=[...stateNode.querySelectorAll("[data-final-response][data-chatgpt-assistant-response]")]
+        .filter(n=>isVisible(n) && !isCqsUi(n)).at(-1);
+      if (final) return final;
+    }
+    return latest;
   }
 
   // In the virtualized transcript, require the current native turn's
@@ -2780,6 +2791,10 @@
         await retryConversationRollover();
         return;
       }
+      if (state.queue[0]?.status==="awaiting-response") {
+        await retryAwaitingResponse();
+        return;
+      }
       if (preparedRetryNeedsReview(state.queue[0]) || (state.queue[0]?.status==="uncertain" && rolloverFirstPrompt(state.queue[0]))) {
         await retryStalePrepared();
         return;
@@ -3438,6 +3453,8 @@
   }
 
   function rememberRolloverAcceptance(item) {
+    const accepted=acceptedSubmissionKey(item);
+    if (accepted) item.submission.acceptedUserKey=accepted;
     if (item?.kind!=="rollover" || !state.rolloverDraft?.id || !isDraftScope(state.scopeKey)) return;
     const user=getLatestUserTurn();
     const key=getTurnIdentity(user,"user");
@@ -3862,6 +3879,74 @@
     return preparedViewMatches(item, true) && normalizeText(getComposerText())===normalizeText(item.text);
   }
 
+  // A stable native accepted prompt, not a cleared composer or changed count,
+  // identifies a particular repetition across re-render and Retry.
+  function acceptedSubmissionKey(item) {
+    const snapshot=item?.submission;
+    if (!snapshot || normalizeText(getComposerText())) return "";
+    const current=getScopeKeyForLocation();
+    if (snapshot.scopeKey!==current && !(isDraftScope(snapshot.scopeKey) && isConversationScope(current)
+      && sameProject(projectSegment(snapshot.path),projectFromConversationPath(location.pathname)))) return "";
+    if (snapshot.scopeKey===current && snapshot.path!==location.pathname) return "";
+    const user=getLatestUserTurn(),key=getTurnIdentity(user,"user");
+    const nativeKey=value=>String(value||"").match(/^(user:(?:id:.+|virtual:\d+:[0-9a-f]+)):\d+:[0-9a-f]+$/)?.[1] || "";
+    const actual=nativeKey(key);
+    if (!actual || actual===nativeKey(snapshot.userKeyBefore) || actual===nativeKey(snapshot.knownUserKeyBefore)
+      || !acceptedPromptTextMatches(user,item.text)) return "";
+    if (snapshot.acceptedUserKey && snapshot.acceptedUserKey!==key) return "";
+    return key;
+  }
+
+  function retryAwaitingDecision(item,ready,key) {
+    if (item?.status!=="awaiting-response" || !item.submission) return "blocked";
+    if (!ready) return "wait";
+    if (key && item.submission.acceptedUserKey===key) return "resume";
+    // Legacy receipts lack accepted identity. Only explicit user confirmation
+    // may retire one completed attempt; never reset to pending/replay it.
+    return "confirm-one";
+  }
+
+  async function retryAwaitingResponse() {
+    const scope=state.scopeKey,initial=state.queue[0];
+    if (!getQueueResumeState(state).enabled || scope!==getScopeKeyForLocation() || initial?.status!=="awaiting-response") return;
+    state.queueStartEditing=true;
+    let acquired=false;
+    try {
+      await state.pendingPersist;
+      if (scope!==getScopeKeyForLocation() || state.scopeKey!==scope || state.storageFault) return;
+      const lease=await acquireQueueLease(scope);
+      if (!lease.ok) {showToast("Queue lock unavailable; messages preserved.");return;}
+      acquired=true;
+      const saved=await storageGet(scope);
+      if (!saved || state.storageFault || state.scopeKey!==scope || getScopeKeyForLocation()!==scope) return;
+      applySavedQueueState(saved);
+      const item=state.queue[0];
+      if (!state.pausedReason || state.rolloverId || item?.id!==initial.id || item.text!==initial.text || item.status!=="awaiting-response" || !item.submission) return;
+      const ready=()=>!normalizeText(getComposerText()) && isConversationReadyToSubmit() && Boolean(getAssistantCompletionControl());
+      const decision=retryAwaitingDecision(item,ready(),acceptedSubmissionKey(item));
+      if (decision==="blocked") return;
+      if (decision==="confirm-one") {
+        // An old receipt may point to a response no longer mounted. The user
+        // may explicitly confirm exactly one completed repetition, not delete
+        // the entire repeat row. Never bypass native readiness checks.
+        if (!window.confirm("The first queued message is marked as already sent, but its original response identity cannot be verified. If you have checked that this exact attempt finished, choose OK to count ONE completed send and keep all remaining repetitions. Cancel preserves the entire queue.")) return;
+        if (scope!==getScopeKeyForLocation() || !ready() || state.leaseScope!==scope || state.leaseExpiresAt<=Date.now()) return;
+        consumeCompletedRepeat(state.queue,item.id);
+      }
+      state.pausedReason="";state.lastFailureCode="";state.lastError="";state.userStopped=false;
+      state.leaseFailure="";state.leaseFailureCount=0;state.leaseRetryAt=0;
+      if (state.leaseRetryTimer) clearTimeout(state.leaseRetryTimer);
+      state.leaseRetryTimer=null;
+      const result=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_SAVE",scopeKey:scope,token:state.leaseToken,snapshot:serializeQueueState(state,scope)});
+      if (!result.ok) {applySavedQueueState(saved);showToast("Retry was not saved; queue preserved.");return;}
+      if (decision==="confirm-one") showToast("Counted one completed send. All remaining repetitions are preserved.");
+      else if (decision==="wait") showToast("Waiting for the submitted response to finish. No message will be sent again.");
+    } finally {
+      if (acquired) await releaseQueueLease(scope);
+      state.queueStartEditing=false;markManagerDirty();renderUi();requestAutoRun();
+    }
+  }
+
   // Explicit Retry can resolve a stale pre-click marker only in the original
   // chat, under its live lease, after verifying the prompt was not sent.
   function preparedRetryNeedsReview(item) {
@@ -3903,6 +3988,7 @@
       if (preparedSubmissionAccepted(item) || (item.status==="uncertain" && acceptedPromptTextMatches(rolloverFirstPrompt(item),item.text))) {
         item.status = "awaiting-response";
         item.submission.prepared = false;
+        rememberRolloverAcceptance(item);
       } else if (preparedRetryNeedsReview(item) || item.status==="uncertain") {
         const first=rolloverFirstPrompt(item);
         if (first) {
@@ -3912,6 +3998,7 @@
           if (rolloverFirstPrompt(item)!==first) return;
           item.status="awaiting-response";
           item.submission.prepared=false;
+          rememberRolloverAcceptance(item);
         } else {
         if (item.status==="uncertain" || !preparedRetryCanRebase(item)) {
           showToast("Cannot retry safely: wait for the current response, stay in the original chat, and preserve or remove any unrelated draft.");
@@ -4121,7 +4208,11 @@
       const newWorkCompleted = Boolean(work && hasUserIdentity
         && getTurnIdentity(work.user, "user") !== userKeyBefore
         && getTurnIdentity(work.user, "user") === state.responseMonitor.lastUserKey);
-      if (newUserObserved && (assistantAdded || differsFromBefore || signatureChanged || newWorkCompleted)) assistantProgressSeen = true;
+      const acceptedCurrent=Boolean(submission?.acceptedUserKey && submission.acceptedUserKey===getTurnIdentity(getLatestUserTurn(),"user")
+        && submission.acceptedUserKey===state.responseMonitor.lastUserKey);
+      if (submission?.acceptedUserKey && !acceptedCurrent) assistantProgressSeen=false;
+      else if ((newUserObserved && (assistantAdded || differsFromBefore || signatureChanged || newWorkCompleted))
+        || (acceptedCurrent && getAssistantCompletionControl())) assistantProgressSeen = true;
       if (signature !== lastSignature) {
         lastSignature = signature;
         stableIdleTicks = 0;

@@ -19,3 +19,6 @@ This packages the active files into dist/chatgpt-queue-sender-<version>-local.xp
 
 ## Validation
 Syntax check and source review; live Firefox integration and exact new turn wrappers still require verification using the exported report.
+
+## 0.9.33: Retry of an already-submitted repetition
+The supplied 0.9.29 capture shows `awaiting-response`, 993 remaining sends, valid lease, no stop/streaming signal, and a native `in_progress` turn with no completion control. The later capture shows an active new response and 902 remaining sends; neither capture proves the earlier response was terminal. Prefer the visible final response in the same native turn over late activity fragments; still require native completion and idle safeguards. Persist a strong accepted user identity when available and use it on resumed response waits. Explicit Retry for an awaiting-response head reads the queue under its lease. While not ready, resume waiting without sending again. If ready but the old receipt cannot be positively tied to the current response, offer explicit confirmation of exactly one completed repetition; never delete the entire row or replay the submitted attempt. Live Firefox verification is required.

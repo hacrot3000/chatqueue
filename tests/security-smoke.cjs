@@ -496,6 +496,16 @@ async function runChecks(read, URLCtor = URL) {
   const sendOutcome=await sendFixture(item);
   check("handoff send uses live remounted button once",sendOutcome.completed&&insertions===1&&clicks===1&&staleClicks===0);
   check("handoff writes prepared then sending then awaiting-response",writes.some(x=>x.status==="prepared"&&x.prepared)&&writes.some(x=>x.status==="sending")&&writes.at(-1).status==="awaiting-response");
+
+  const awaitingDecision=new Function(extract(content,"  function retryAwaitingDecision(","  async function retryAwaitingResponse(")+";return retryAwaitingDecision;")();
+  const receipt={id:"row",text:"continue",repeatRemaining:993,status:"awaiting-response",submission:{acceptedUserKey:"user:id:current:8:fixture"}};
+  check("Retry never resends a submitted head while native response is incomplete",awaitingDecision(receipt,false,receipt.submission.acceptedUserKey)==="wait");
+  check("Retry resumes positively identified accepted response without deleting row",awaitingDecision(receipt,true,receipt.submission.acceptedUserKey)==="resume");
+  check("legacy or mismatched receipt requires explicit one-attempt review",awaitingDecision({...receipt,submission:{}},true,"")==="confirm-one"&&awaitingDecision(receipt,true,"different")==="confirm-one");
+  const repeated=[{...receipt,submission:{...receipt.submission}},{id:"later",text:"later",repeatRemaining:3,status:"pending"}];
+  repeats.consumeCompletedRepeat(repeated,"row");
+  check("confirmed retry consumes exactly one of 993 repetitions, not whole row",repeated.length===2&&repeated[0].repeatRemaining===992&&repeated[0].status==="pending"&&repeated[0].submission===null&&repeated[1].repeatRemaining===3);
+  check("awaiting Retry uses queue lease and preserves pending repetitions",content.includes("await retryAwaitingResponse();")&&content.includes("consumeCompletedRepeat(state.queue,item.id);")&&content.includes("Counted one completed send. All remaining repetitions are preserved."));
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;
