@@ -562,8 +562,9 @@ async function runChecks(read, URLCtor = URL) {
   const effortPicker={id:"picker",isConnected:true,getAttribute:k=>k==="data-selected-reasoning-effort"?effort:k==="aria-expanded"?String(effortOpen):k==="aria-controls"?"fixture-menu":null,dispatchEvent:()=>{effortOpen=true},click:()=>{effortOpen=true}};
   const effortRoot={querySelectorAll:()=>effortPresent?[effortPicker]:[]};
   const effortState={};
-  const effortContext={state:effortState,location:{get pathname(){return effortPath;}},getScopeKeyForLocation:()=>effortPath,document:{querySelectorAll:()=>effortOpen?[effortMenu]:[],querySelector:()=>null},getComposerInput:()=>({closest:()=>effortRoot}),getComposerRoot:()=>effortRoot,isVisible:()=>true,isCqsUi:()=>false,isDisabled:n=>n===effortPicker&&effortDisabled,isWorkComposer:()=>false,getTurnIdentity:()=>"user:fixture",getLatestUserTurn:()=>({}),normalizeText:v=>String(v||"").replace(/\s+/g," ").trim(),getComposerText:()=>effortDraft,getNativeStopButton:()=>false,getStreamingIndicator:()=>false,getActiveWorkIndicator:()=>effortBusy,getActiveDictationControl:()=>false,getTranscriptionIndicator:()=>false,findConversationLimitNotice:()=>false,PointerEvent:class{},KeyboardEvent:class{},Date:{now:()=>effortNow},wait:async ms=>{effortNow+=ms}};
-  const effortFn=new Function(...Object.keys(effortContext),effortSource+";return {ensureHighReasoningEffort,reasoningReady,findHighReasoningOption,reasoningEffortStatus,requireHighReasoningEffort};")(...Object.values(effortContext));
+  const effortReports=[];
+  const effortContext={captureQueueDiagnostic:(...args)=>effortReports.push(args),console:{warn:()=>{}},state:effortState,location:{get pathname(){return effortPath;}},getScopeKeyForLocation:()=>effortPath,document:{querySelectorAll:()=>effortOpen?[effortMenu]:[],querySelector:()=>null},getComposerInput:()=>({closest:()=>effortRoot}),getComposerRoot:()=>effortRoot,isVisible:()=>true,isCqsUi:()=>false,isDisabled:n=>n===effortPicker&&effortDisabled,isWorkComposer:()=>false,getTurnIdentity:()=>"user:fixture",getLatestUserTurn:()=>({}),normalizeText:v=>String(v||"").replace(/\s+/g," ").trim(),getComposerText:()=>effortDraft,getNativeStopButton:()=>false,getStreamingIndicator:()=>false,getActiveWorkIndicator:()=>effortBusy,getActiveDictationControl:()=>false,getTranscriptionIndicator:()=>false,findConversationLimitNotice:()=>false,PointerEvent:class{},KeyboardEvent:class{},Date:{now:()=>effortNow},wait:async ms=>{effortNow+=ms}};
+  const effortFn=new Function(...Object.keys(effortContext),effortSource+";return {ensureHighReasoningEffort,reasoningReady,findHighReasoningOption,reasoningEffortStatus,requireHighReasoningEffort,reasoningPreference,effortDebugHtml};")(...Object.values(effortContext));
   check("native High only, never Extra High",effortFn.findHighReasoningOption(effortMenu)===highOption);
   check("Medium is changed to High through native menu and verified",await effortFn.ensureHighReasoningEffort()&&effortClick===1&&effortFn.reasoningReady());
   check("already High does not open the menu",await effortFn.ensureHighReasoningEffort()&&effortClick===1&&!effortOpen);
@@ -589,6 +590,17 @@ async function runChecks(read, URLCtor = URL) {
   wrap.getAttribute=k=>k==="aria-disabled"?"true":null;
   check("disabled span ancestor rejected",!effortFn.findHighReasoningOption(effortMenu));
   wrap.getAttribute=()=>null;
+
+  check("reasoning failure captured automatically before menu cleanup",effortReports.length>0&&effortFn.reasoningPreference.lastFailure.snapshots.some(s=>s.stage==="menu-open"));
+  const debugText={nodeType:3,nodeValue:"secret@example.com"};
+  const debugHigh={nodeType:3,nodeValue:"High"};
+  const debugNode={nodeType:1,tagName:"SPAN",attributes:[{name:"id",value:"secret-id"},{name:"aria-label",value:"High"},{name:"data-user-id",value:"private-account"},{name:"onclick",value:"secret-function"},{name:"href",value:"https://private.example"}],childNodes:[debugText,debugHigh]};
+  const debug=effortFn.effortDebugHtml(debugNode);
+  check("effort HTML retains known High label and structural attributes",debug.html.includes('aria-label="High"')&&debug.html.includes("High")&&debug.html.includes('id="local-1"'));
+  check("effort HTML redacts arbitrary text identifiers and excludes URLs handlers",!["secret@example.com","secret-id","private-account","secret-function","private.example"].some(v=>debug.html.includes(v)));
+  const debugInput={nodeType:1,tagName:"INPUT",attributes:[{name:"value",value:"secret-draft"}],matches:()=>true,childNodes:[]};
+  check("effort capture excludes composer input",effortFn.effortDebugHtml(debugInput).html==="<redacted-element/>");
+  check("effort failure embedded in standard diagnostics",content.includes("reasoningSelectionFailure:reasoningPreference.lastFailure"));
   check("queued and scheduled sends verify High before final native click",content.includes("await requireHighReasoningEffort();")&&content.includes('if (!reasoningReady()) throw new Error("High reasoning effort'));
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));

@@ -1635,7 +1635,7 @@
   // User preference: use the native High reasoning effort, not a DOM
   // attribute rewrite or an internal API. Never select a different model.
   const REASONING_PICKER="[data-composer-model-picker] button[data-composer-navigation-target='reasoning'][data-selected-reasoning-effort]";
-  const reasoningPreference={seen:false,pending:null,lastIdleAttempt:0,stage:"idle"};
+  const reasoningPreference={seen:false,pending:null,lastIdleAttempt:0,stage:"idle",lastFailure:null};
   function getReasoningPicker() {
     const input=getComposerInput(),root=getComposerRoot();
     const form=input?.closest("form");
@@ -1695,7 +1695,8 @@
   }
   function findHighReasoningOption(menu) {
     if (!menu) return null;
-    const choices=[...menu.querySelectorAll(EFFORT_ROW)].filter(n=>effortOptionEnabled(n,menu)&&exactHighLabel(n));
+    const matches=[...menu.querySelectorAll(EFFORT_ROW)].filter(n=>effortOptionEnabled(n,menu)&&exactHighLabel(n));
+    const choices=matches.filter(n=>!matches.some(other=>other!==n&&n.contains?.(other)));
     if (choices.length===1) {
       // Prefer the actual nested label: pointer/click bubbles to the native
       // row, even when its handler is delegated to the containing span.
@@ -1733,6 +1734,71 @@
     if (node.isConnected!==false) node.dispatchEvent?.(new PointerEvent("pointerup",{...opts,buttons:0}));
     if (node.isConnected!==false&&isVisible(node)&&reasoningEffortStatus()!=="high") node.click();
   }
+  // Capture only native picker/menu structure while the popup exists. Never
+  // serialize page HTML, composer drafts, conversation text, cookies or URLs.
+  const EFFORT_DEBUG_VALUES=/^(?:high|extra[ -]high|medium|low|instant|standard|extended|thinking|think|reasoning|reasoning effort|thinking effort|select chatgpt model|select thinking effort|select reasoning effort|model|effort|true|false|open|closed|checked|unchecked|indeterminate|selected|unselected|active|inactive|horizontal|vertical|menu|menuitem|menuitemradio|listbox|option|radio|button|group|presentation|none|dialog|tooltip|separator|default|radio-group|top|bottom|left|right|start|end|center|inline|expanded|collapsed|-?\d{1,2})$/i;
+  function effortDebugValue(value) {
+    const text=normalizeText(value);
+    return !text?"":EFFORT_DEBUG_VALUES.test(text)?text:"[redacted]";
+  }
+  function effortDebugHtml(root) {
+    let budget=320,cut=false;
+    const escape=v=>String(v).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+    // Preserve relationships via synthetic local IDs, never original IDs.
+    const ids=new Map();
+    const idFor=v=>{if(!ids.has(v)) ids.set(v,"local-"+(ids.size+1));return ids.get(v);};
+    function visit(node,depth) {
+      if (!node||budget--<=0||depth>22) {cut=true;return "";}
+      if (node.nodeType===3) return escape(effortDebugValue(node.nodeValue));
+      if (node.nodeType!==1) return "";
+      const tag=String(node.tagName||"").toLowerCase();
+      if (!/^(?:div|span|button|ul|ol|li|label|section|p|small|strong|b|em|i|svg|path|use|hr|h[1-6]|input|a)$/.test(tag)) return "<redacted-element/>";
+      if (node.matches?.("input,textarea,[contenteditable='true'],[data-composer-markdown],[data-rail-chat-transcript],[data-dil-response],[data-markdown-text-style]")) return "<redacted-element/>";
+      const attrs=[];
+      for(const attr of [...(node.attributes||[])].slice(0,64)) {
+        const name=attr.name.toLowerCase(),value=attr.value;
+        if (/^(?:id|aria-controls|aria-labelledby|aria-describedby|aria-activedescendant)$/.test(name)) {
+          attrs.push(name+'="'+escape(String(value).split(/\s+/).filter(Boolean).map(idFor).join(" "))+'"');
+        } else if (/^(?:aria-[a-z-]+|data-[a-z0-9_-]+|role|tabindex|disabled|hidden|inert|type)$/.test(name)) {
+          attrs.push(name+'="'+escape(effortDebugValue(value))+'"');
+        } else if (name==="class") {
+          const safe=String(value).split(/\s+/).filter(s=>/^(?:flex|grid|contents|relative|absolute|fixed|hidden|truncate|sr-only|cursor-pointer|cursor-interaction|items-center|justify-between|select-none|min-w-0|pointer-events-none|pointer-events-auto)$/.test(s));
+          if(safe.length) attrs.push('class="'+safe.join(" ")+'"');
+        }
+      }
+      attrs.push('data-cqs-debug-visible="'+Boolean(isVisible(node))+'"');
+      if(tag==="svg"||tag==="path"||tag==="use") return "<"+tag+" "+attrs.join(" ")+"/>";
+      const children=[...(node.childNodes||[])].map(n=>visit(n,depth+1)).join("");
+      return "<"+tag+" "+attrs.join(" ")+">"+children+"</"+tag+">";
+    }
+    const html=visit(root,0);
+    return {html:html.slice(0,28000),truncated:cut||html.length>28000};
+  }
+  function effortDebugSnapshot(picker,menu,before,stage) {
+    try {
+      const popups=visibleReasoningMenus().filter(n=>!before.includes(n));
+      const roots=[...new Set([menu,...popups].filter(Boolean))].slice(0,4);
+      const candidates=menu?[...new Set([...menu.querySelectorAll(EFFORT_ROW),...menu.querySelectorAll("span")])].filter(n=>{
+        const val=normalizeText(n.textContent);
+        return exactHighLabel(n)||/^(?:extra[ -]high|medium|low|instant)$/i.test(val);
+      }):[];
+      return {stage,atMs:Date.now(),effort:effortDebugValue(picker?.getAttribute("data-selected-reasoning-effort")),
+        expanded:picker?.getAttribute("aria-expanded")==="true",popupCount:popups.length,
+        picker:picker?effortDebugHtml(picker):null,popups:roots.map(n=>({owned:n===menu,...effortDebugHtml(n)})),
+        candidates:candidates.slice(0,32).map(n=>({tag:String(n.tagName||"unknown"),label:effortDebugValue(n.textContent),
+          ariaLabel:effortDebugValue(n.getAttribute("aria-label")),role:effortDebugValue(n.getAttribute("role")),
+          visible:isVisible(n),enabled:effortOptionEnabled(n,menu),exactHigh:exactHighLabel(n),
+          leaf:n.childElementCount===0,semanticRow:n.matches?.(EFFORT_ROW)===true})),candidateCount:candidates.length};
+    } catch (_) {return {stage,captureFailed:true};}
+  }
+  function recordEffortFailure(trace) {
+    reasoningPreference.lastFailure={schema:"cqs.reasoning.diagnostics.v1",stage:reasoningPreference.stage,snapshots:trace};
+    // Also save failures from idle drafts with no active queue. Existing
+    // Export diagnostics actions retrieve this same redacted report.
+    try {captureQueueDiagnostic("reasoning-selection-failed","reasoning-high-unavailable","reasoning-selection");} catch (_) {}
+    console.warn("[CQS] reasoning selection failed: "+reasoningPreference.stage);
+  }
+
   async function selectHighReasoningEffort() {
     const scope=getScopeKeyForLocation(),path=location.pathname;
     const userKey=getTurnIdentity(getLatestUserTurn(),"user"),draft=normalizeText(getComposerText());
@@ -1747,6 +1813,8 @@
     const before=visibleReasoningMenus();
     if (before.length || document.querySelector("[role='dialog'][aria-modal='true'],[role='alertdialog']")) return false;
     reasoningPreference.stage="opening";
+    const trace=[effortDebugSnapshot(picker,null,before,"before-open")];
+    let lastMenu=null,completed=false;
     try {
       // Radix menu triggers may open on pointerdown rather than click.
       picker.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true,cancelable:true,button:0,buttons:1,pointerId:1,pointerType:"mouse",isPrimary:true}));
@@ -1759,9 +1827,14 @@
         const menu=ownedReasoningMenu(picker,before);
         if (menu) {
           reasoningPreference.stage="finding-high";
+          if (lastMenu!==menu) {
+            lastMenu=menu;
+            if(trace.length<3) trace.push(effortDebugSnapshot(picker,menu,before,"menu-open"));
+          }
           const high=findHighReasoningOption(menu);
           if (high) {
             reasoningPreference.stage="activating-high";
+            trace.push(effortDebugSnapshot(picker,menu,before,"before-click"));
             activateHighLabel(high);
             const verified=Date.now();
             while (Date.now()-verified<3000) {
@@ -1770,6 +1843,7 @@
                 await wait(180);
                 const ok=valid()&&reasoningEffortStatus()==="high";
                 reasoningPreference.stage=ok?"verified-high":"verification-failed";
+                completed=ok;
                 return ok;
               }
               await wait(120);
@@ -1783,6 +1857,14 @@
       reasoningPreference.stage=reasoningPreference.stage==="finding-high"?"high-option-not-found":"popup-not-found";
       return false;
     } finally {
+      if(!completed && reasoningEffortStatus()!=="high") {
+        if(reasoningPreference.stage==="opening"||reasoningPreference.stage==="finding-high"||reasoningPreference.stage==="activating-high") reasoningPreference.stage="interrupted";
+        // Snapshot BEFORE Escape removes the popup. Keep the last failure
+        // even after a later successful selection or manual export.
+        const currentMenu=ownedReasoningMenu(picker,before);
+        trace.push(effortDebugSnapshot(picker,currentMenu,before,reasoningPreference.stage));
+        recordEffortFailure(trace.slice(0,5));
+      }
       // Close only the menu opened by this operation; never dismiss a user's
       // dialog or another conversation's menu after a navigation.
       if (valid() && getReasoningPicker()===picker && ownedReasoningMenu(picker,before)) {
@@ -4106,6 +4188,7 @@
           completion: diagnosticAncestry(getAssistantCompletionControl()), nativeRetry: diagnosticAncestry(findErrorRetryButton()),
           nativeRetryAttempts:autoRetry.count, nativeRetryExhausted:autoRetry.exhausted,
           reasoningEffort:reasoningEffortStatus(), reasoningSelectionStage:reasoningPreference.stage,
+          reasoningSelectionFailure:reasoningPreference.lastFailure,
           latestRole: getLatestConversationRole(),
           counts: getConversationCounts(), currentView: isConversationViewCurrent(),
           latestUser: diagnosticAncestry(getLatestUserTurn()), latestAssistant: diagnosticAncestry(getLatestAssistantTurn()) },
@@ -4123,7 +4206,7 @@
       return report;
     } catch (_) {
       // A DOM probe or invalidated context must not erase the reason for failure.
-      const report = { schema: "cqs.queue.diagnostics.v1", capturedAt: new Date().toISOString(), trigger, reason: safeFailureCode(reason) || "queue-error", phase: phase || "unknown", partial: true };
+      const report = { schema: "cqs.queue.diagnostics.v1", capturedAt: new Date().toISOString(), trigger, reason: safeFailureCode(reason) || "queue-error", phase: phase || "unknown", partial: true, reasoningSelectionFailure:reasoningPreference.lastFailure };
       state.lastQueueDiagnostic = report;
       try { Promise.resolve((firefoxApi || chromeApi).storage.local.set({ [QUEUE_DIAGNOSTIC_KEY]: report })).catch(() => {}); } catch (_) {}
       console.warn("[CQS] diagnostic partial: " + report.reason);
