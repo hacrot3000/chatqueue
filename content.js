@@ -31,6 +31,8 @@
     rolloverId: "",
     rolloverJournal: null,
     rolloverRecovering: false,
+    rolloverBlock: "",
+    rolloverNavigationAt: 0,
     queueStartEditing: false,
     maxQueue: QUEUE_SETTINGS.defaultLimit,
     running: false,
@@ -2334,7 +2336,7 @@
       if (state.storageFault) {
         setTextIfChanged(preview, "Extension storage failed — copy unsaved messages before reload");
       } else if (state.rolloverId) {
-        setTextIfChanged(preview, "Conversation limit: waiting for verified new project chat");
+        setTextIfChanged(preview, "Conversation limit: waiting for verified new project chat" + (state.rolloverBlock ? " [" + state.rolloverBlock + "]" : ""));
       } else if (state.queue.some(item => item.status === "uncertain")) {
         setTextIfChanged(preview, "Submission uncertain — verify the conversation before retrying");
       } else if (state.pausedReason === "error") {
@@ -2800,20 +2802,40 @@
   }
 
   function findConversationLimitNotice() {
+    // A native banner may be inside an assistant response shell or outside
+    // main/transcript. Never accept text inside actual message Markdown.
+    const excluded = "pre,code,textarea,nav,aside,[contenteditable='true'],[data-accepted-prompt-id],[data-markdown-text-style],[data-message-author-role='user'],[data-message-role='user'],[data-author-role='user'],[data-turn='user']";
+    const assistant = "[data-chatgpt-assistant-response],[data-message-author-role='assistant'],[data-message-role='assistant'],[data-author-role='assistant']";
     const roots = document.querySelectorAll("[data-rail-chat-transcript],main,[role='main'],[role='alert']");
-    for (const root of roots) {
+    let textOnly = null;
+    const seen = new Set();
+    // Also inspect portal banners. Outside the main roots require the
+    // exact native button paired with the exact notice in a small row.
+    for (const root of [...roots, document.body].filter(Boolean)) {
       for (const node of root.querySelectorAll("div,span,p")) {
-        if (node.children.length || node.textContent.trim() !== LENGTH_NOTICE) continue;
-        if (!isVisible(node) || isCqsUi(node) || node.closest("pre,code,textarea,nav,aside,[contenteditable='true'],[data-accepted-prompt-id],[data-markdown-text-style],[data-chatgpt-assistant-response],[data-message-author-role],[data-message-role],[data-author-role]")) continue;
-        let button = null;
-        for (let row = node.parentElement, depth = 0; row && depth < 5 && row !== root; row = row.parentElement, depth++) {
-          const matches = [...row.querySelectorAll("button")].filter(b => b.textContent.trim() === "Start new chat" && isVisible(b) && !isCqsUi(b) && !b.disabled && b.getAttribute("aria-disabled") !== "true");
-          if (matches.length === 1) { button = matches[0]; break; }
+        if (seen.has(node) || node.children.length || node.textContent.trim() !== LENGTH_NOTICE) continue;
+        seen.add(node);
+        if (!isVisible(node) || isCqsUi(node) || node.closest(excluded)) continue;
+        const shell = node.closest(assistant);
+        for (let row = node.parentElement, depth = 0; row && depth < 6 && row !== root; row = row.parentElement, depth++) {
+          if (row === document.body || row === document.documentElement || row.matches?.("main,[role='main'],[data-rail-chat-transcript],[data-talvt-turn-state]")) break;
+          // Do not match a generic new-chat button elsewhere in the page.
+          if (shell && !shell.contains(row)) break;
+          const matches = [...row.querySelectorAll("button")].filter(btn => btn.textContent.trim() === "Start new chat" && isVisible(btn) && !isCqsUi(btn) && !btn.closest(excluded) && !btn.disabled && btn.getAttribute("aria-disabled") !== "true");
+          if (matches.length === 1) {
+            const button = matches[0];
+            // Restrict the common ancestor to exactly the banner and action;
+            // this excludes an unrelated button in a larger transcript row.
+            if (row.textContent.replace(/\s+/g," ").trim() === LENGTH_NOTICE + " Start new chat"
+              || row.textContent.replace(/\s+/g," ").trim() === LENGTH_NOTICE + "Start new chat") return {node,button};
+          }
         }
-        return { node, button };
+        // Text-only warnings inside a response shell or outside native chat
+        // roots need additional evidence; otherwise quoted text could trigger.
+        if (!shell && root !== document.body && !textOnly) textOnly = {node,button:null};
       }
     }
-    return null;
+    return textOnly;
   }
   function throwIfConversationLimit() {
     if (findConversationLimitNotice()) throw new ConversationLimitError();
@@ -2858,7 +2880,7 @@
     cancel.hidden = !state.rolloverId;
     cancel.disabled = state.running || state.rolloverRecovering || state.storageFault;
     setTextIfChanged(manager.querySelector("[data-cqs-rollover-status]"), state.rolloverId
-      ? "Transfer pending: open a fresh chat in the same verified project, or cancel."
+      ? "Transfer pending: open a fresh chat in the same verified project, or cancel." + (state.rolloverBlock ? " [" + state.rolloverBlock + "]" : "")
       : state.newConversationMessage ? "Enabled for this queue; only conversation length errors trigger continuation." : "Disabled. Save a handoff message to enable.");
   }
 
@@ -2910,11 +2932,26 @@
     }
   }
 
+  function blockRollover(reason) {
+    if (state.rolloverBlock !== reason) {
+      state.rolloverBlock = reason;
+      captureQueueDiagnostic("rollover-blocked","rollover-blocked","rollover");
+      console.info("[CQS] rollover blocked: " + reason);
+    }
+    return false;
+  }
+
   async function prepareConversationRollover(scope) {
     const project = projectFromConversationPath(location.pathname);
-    if (!project || state.tabId < 0 || !state.newConversationMessage.trim() || state.abort || state.storageFault
-      || state.rolloverId || state.queue.some(item => item.kind === "rollover")
-      || getScopeKeyForLocation() !== scope || hasBusyEvidence() || normalizeText(getComposerText())) return false;
+    if (!project) return blockRollover("source-project-unverified");
+    if (state.tabId < 0) return blockRollover("tab-unavailable");
+    if (!state.newConversationMessage.trim()) return blockRollover("handoff-missing");
+    if (state.abort || state.storageFault || getScopeKeyForLocation() !== scope) return blockRollover("source-state-changed");
+    if (state.rolloverId) return blockRollover("transfer-already-pending");
+    if (state.queue.some(item => item.kind === "rollover")) return blockRollover("handoff-already-pending");
+    if (hasBusyEvidence()) return blockRollover("source-busy");
+    if (normalizeText(getComposerText())) return blockRollover("source-draft");
+    state.rolloverBlock = "";
     const id = uid();
     const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now()};
     state.rolloverId = id;
@@ -2959,39 +2996,42 @@
     const journal = state.rolloverJournal;
     if (!journal?.id || journal.id !== state.rolloverId || location.pathname !== journal.sourcePath || normalizeText(getComposerText()) || hasBusyEvidence()) return;
     const notice = findConversationLimitNotice();
-    if (!notice) return;
-    if (notice.button) { notice.button.click(); return; }
+    if (!notice) return blockRollover("notice-missing");
+    if (notice.button) { state.rolloverNavigationAt=Date.now(); state.rolloverBlock=""; notice.button.click(); return; }
     // Only use a same-origin project link actually present on the page.
     const links = [...document.querySelectorAll("a[href]")].filter(a => {
       try { const u=new URL(a.href); return u.origin===location.origin && isVerifiedProjectDraft(u.pathname,journal.project) && isVisible(a) && !isCqsUi(a); } catch (_) { return false; }
     });
-    if (links.length) { links[0].click(); return; }
+    if (links.length) { state.rolloverNavigationAt=Date.now(); state.rolloverBlock=""; links[0].click(); return; }
+    blockRollover("project-link-missing");
     showToast("Open a new chat in the same project. The original queue is safely paused.", {duration:8000});
   }
 
   async function recoverConversationRollover(targetScope) {
     const journal = state.rolloverJournal;
-    if (!journal?.id || state.rolloverRecovering || state.storageFault || !firefoxApi?.storage?.local
-      || Date.now()-journal.createdAt > 10*60*1000 || !isDraftScope(targetScope)
-      || targetScope !== getScopeKeyForLocation() || !isVerifiedProjectDraft(location.pathname,journal.project)
+    if (!journal?.id || state.rolloverRecovering || state.storageFault || !firefoxApi?.storage?.local) return false;
+    if (Date.now()-journal.createdAt > 10*60*1000) return blockRollover("transfer-expired");
+    if (!isDraftScope(targetScope) || targetScope !== getScopeKeyForLocation()) return false;
+    if (!isVerifiedProjectDraft(location.pathname,journal.project)
       || projectFromConversationPath(journal.sourcePath)!==journal.project
-      || journal.scope!=="conversation:"+getConversationId(journal.sourcePath)
-      || !getComposerInput() || normalizeText(getComposerText()) || hasBusyEvidence()
-      || getConversationTurns().length) return false;
+      || journal.scope!=="conversation:"+getConversationId(journal.sourcePath)) return blockRollover("target-project-unverified");
+    if (!getComposerInput()) return blockRollover("target-composer-missing");
+    if (normalizeText(getComposerText()) || hasBusyEvidence() || getConversationTurns().length) return blockRollover("target-not-empty");
     state.rolloverRecovering = true;
     const locks = [];
     try {
       for (const scope of [journal.scope,targetScope]) {
-        const lease = await sendExtensionMessage({type:"CQS_QUEUE_LEASE_ACQUIRE",scopeKey:scope});
-        if (!lease?.ok || !lease.token) return false;
-        locks.push({scopeKey:scope,token:lease.token});
+        const lease = await sendLeaseMessage({type:"CQS_QUEUE_LEASE_ACQUIRE",scopeKey:scope});
+        if (!lease?.ok || !lease.token || !Number.isFinite(lease.expiresAt) || lease.expiresAt<=Date.now()) return blockRollover("transfer-lock-unavailable");
+        locks.push({scopeKey:scope,token:lease.token,expiresAt:lease.expiresAt});
       }
       const saved = await storageGet(journal.scope), target = await storageGet(targetScope);
       if (!saved || !target || target.queue?.length || target.queueStartAt || target.rolloverId || target.newConversationMessage
         || targetScope!==getScopeKeyForLocation() || !isVerifiedProjectDraft(location.pathname,journal.project)
-        || normalizeText(getComposerText()) || getConversationTurns().length || hasBusyEvidence()) return false;
+        || normalizeText(getComposerText()) || getConversationTurns().length || hasBusyEvidence()) return blockRollover("target-state-changed");
       const plan = planRollover(saved,journal.id,targetScope);
-      if (!plan) return false;
+      if (!plan) return blockRollover("source-plan-invalid");
+      if (locks.some(lock=>lock.expiresAt<=Date.now()+1000)) return blockRollover("transfer-lock-expiring");
       plan.target.savedPath=location.pathname;
       // One extension-storage write: transfer plus source update plus journal
       // completion. No website storage, network or duplicate active queue.
@@ -3001,6 +3041,7 @@
         [rolloverJournalKey()]:null,
       });
       state.rolloverJournal=null;
+      state.rolloverBlock="";
       if (state.scopeKey===targetScope) {
         applySavedQueueState(plan.target);
         resetResponseMonitor({keepBusy:true});
@@ -3012,7 +3053,7 @@
       storageFailure();
       return false;
     } finally {
-      for (const lock of locks) await sendExtensionMessage({type:"CQS_QUEUE_LEASE_RELEASE",...lock});
+      for (const {scopeKey,token} of locks) await sendLeaseMessage({type:"CQS_QUEUE_LEASE_RELEASE",scopeKey,token});
       state.rolloverRecovering=false;
     }
   }
@@ -3020,6 +3061,12 @@
   async function checkRolloverRecovery() {
     if (!state.initialized || state.scopeSwitching || state.running || state.runPromise || !state.rolloverJournal?.id) return;
     if (state.scopeKey !== getScopeKeyForLocation()) return;
+    if (state.rolloverId && state.rolloverJournal.id===state.rolloverId && location.pathname===state.rolloverJournal.sourcePath) {
+      // A text-only warning can gain its native button later. Retry navigation
+      // only once per loaded page, or after an explicit user retry.
+      if (!state.rolloverNavigationAt && findConversationLimitNotice()?.button) navigateConversationRollover();
+      return;
+    }
     if (await recoverConversationRollover(state.scopeKey)) requestAutoRun();
   }
 
@@ -3126,6 +3173,7 @@
       }
       const input = getComposerInput();
       const root = getComposerRoot();
+      const limitNotice = findConversationLimitNotice();
       const report = {
         schema: "cqs.queue.diagnostics.v1", capturedAt: new Date().toISOString(),
         version: (firefoxApi || chromeApi)?.runtime?.getManifest?.().version || "unknown",
@@ -3136,11 +3184,13 @@
           status: state.queue[0]?.status || "", failureCode: safeFailureCode(state.lastFailureCode), scheduled: state.scheduledSendActive,
           scopeMatches: state.scopeKey === getScopeKeyForLocation(), hasLease: Boolean(state.leaseToken),
           leaseFailure: state.leaseFailure ? normalizeLeaseFailure(state.leaseFailure) : "",
-          leaseFailureCount: state.leaseFailureCount, leaseValid: Boolean(state.leaseToken && state.leaseExpiresAt>Date.now()) },
+          leaseFailureCount: state.leaseFailureCount, leaseValid: Boolean(state.leaseToken && state.leaseExpiresAt>Date.now()),
+          handoffConfigured: Boolean(state.newConversationMessage.trim()), transferPending: Boolean(state.rolloverId || state.rolloverJournal?.id), rolloverBlock: state.rolloverBlock },
         page: { conversation: Boolean(getConversationId()), visibility: document.visibilityState,
           readyState: document.readyState, focused: document.hasFocus() },
         signals: { composer: diagnosticAncestry(input), composerRoot: diagnosticAncestry(root),
           workMode: isWorkComposer(input), workTerminal: Boolean(getCurrentWorkCompletion()),
+          lengthNotice: Boolean(limitNotice), lengthButton: Boolean(limitNotice?.button), projectRouteVerified: Boolean(projectFromConversationPath(location.pathname)),
           draftPresent: Boolean(normalizeText(getComposerText())), send: diagnosticAncestry(getSendButton(true)),
           voice: diagnosticAncestry(getIdleVoiceButton()), stop: diagnosticAncestry(getNativeStopButton()),
           streaming: diagnosticAncestry(getStreamingIndicator()), activeWork: diagnosticAncestry(getActiveWorkIndicator()),
@@ -3654,7 +3704,7 @@
           state.queue[0].submission = null;
         }
         rolloverPrepared = await prepareConversationRollover(state.activeRunScope || runScope);
-        if (!rolloverPrepared) showToast("Conversation length limit reached. Queue preserved; set a continuation message and retry or open the correct project manually.", {duration: 8000});
+        if (!rolloverPrepared) showToast("Conversation limit: queue preserved [" + (state.rolloverBlock || "rollover-blocked") + "].", {duration: 8000});
       } else if (error instanceof QueueAbortError) {
         stopped = true;
         if (state.queue[0] && !["uncertain", "awaiting-response"].includes(state.queue[0].status)) {

@@ -167,18 +167,31 @@ async function runChecks(read, URLCtor = URL) {
   check("rollover uses migrated conversation scope after draft creation",content.includes("prepareConversationRollover(state.activeRunScope || runScope)"));
   const limitSource=extract(content,"  const LENGTH_NOTICE", "  function projectFromConversationPath(");
   const noticeText="You've reached the maximum length for this conversation, but you can keep talking by starting a new chat.";
-  function detectLimit({text=noticeText,visible=true,excluded=false,button=true}={}) {
-    const btn={textContent:"Start new chat",disabled:false,getAttribute:()=>null};
-    const root={querySelectorAll:()=>[leaf]};
-    const row={parentElement:root,querySelectorAll:()=>button?[btn]:[]};
-    const leaf={textContent:text,children:[],parentElement:row,closest:()=>excluded?{}:null};
-    return new Function("document","isVisible","isCqsUi",limitSource+";return findConversationLimitNotice;")({querySelectorAll:()=>[root]},n=>n===leaf?visible:true,()=>false)();
+  function detectLimit({text=noticeText,visible=true,excluded=false,button=true,shell=false,portal=false,earlier=false,unrelated=false}={}) {
+    const btn={textContent:"Start new chat",disabled:false,getAttribute:()=>null,closest:()=>null};
+    const leaf={textContent:text,children:[],closest:s=>excluded?{}:shell&&s.includes("[data-chatgpt-assistant-response]")?row:null};
+    const row={textContent:text+(button?(unrelated?" unrelated ":" ")+"Start new chat":""),contains:n=>n===row||n===leaf||n===btn,querySelectorAll:()=>button?[btn]:[]};
+    const first={textContent:noticeText,children:[],closest:()=>null};
+    const root={querySelectorAll:()=>portal?[]:earlier?[first,leaf]:[leaf]};
+    const body={querySelectorAll:()=>[leaf]};
+    row.parentElement=portal?body:root;
+    leaf.parentElement=row;
+    first.parentElement=root;
+    return new Function("document","isVisible","isCqsUi",limitSource+";return findConversationLimitNotice;")({querySelectorAll:()=>[root],body},n=>n===leaf?visible:true,()=>false)();
   }
   check("exact length notice plus native button recognized",Boolean(detectLimit()?.button));
   check("exact text-only length notice recognized",detectLimit({button:false})?.button===null);
   check("rate limit or generic error does not trigger rollover",detectLimit({text:"You've reached your usage limit"})===null);
   check("quoted conversation warning in user or assistant content ignored",detectLimit({excluded:true})===null);
   check("hidden length notice ignored",detectLimit({visible:false})===null);
+  check("native paired banner inside assistant shell is recognized",Boolean(detectLimit({shell:true})?.button));
+  check("assistant shell text alone cannot authorize transfer",detectLimit({shell:true,button:false})===null);
+  check("native portal banner outside main is recognized",Boolean(detectLimit({portal:true})?.button));
+  check("portal text without button cannot authorize transfer",detectLimit({portal:true,button:false})===null);
+  check("paired banner preferred over preceding text-only warning",Boolean(detectLimit({earlier:true})?.button));
+  check("unrelated new-chat button is not paired",detectLimit({shell:true,unrelated:true})===null);
+  check("rollover diagnostics report notice and project without prompt",content.includes("lengthNotice: Boolean(limitNotice)")&&content.includes("handoffConfigured: Boolean(state.newConversationMessage.trim())")&&content.includes("rolloverBlock: state.rolloverBlock"));
+  check("rollover transfer checks real lease expiry",content.includes('locks.some(lock=>lock.expiresAt<=Date.now()+1000)'));
   // Work report: native accepted-prompt turn is complete; no assistant body.
   const workSource=extract(content,"  function isWorkComposer(","  function getAssistantCompletionControl(");
   function workFixture({label="Work with ChatGPT",status="complete",newer=false,approval=false,wrongTimeline=false,hidden=false}={}) {
