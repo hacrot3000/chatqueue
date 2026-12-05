@@ -1635,7 +1635,7 @@
   // User preference: use the native High reasoning effort, not a DOM
   // attribute rewrite or an internal API. Never select a different model.
   const REASONING_PICKER="[data-composer-model-picker] button[data-composer-navigation-target='reasoning'][data-selected-reasoning-effort]";
-  const reasoningPreference={seen:false,pending:null,lastIdleAttempt:0};
+  const reasoningPreference={seen:false,pending:null,lastIdleAttempt:0,stage:"idle"};
   function getReasoningPicker() {
     const input=getComposerInput(),root=getComposerRoot();
     const form=input?.closest("form");
@@ -1656,33 +1656,82 @@
   function reasoningReady() {
     return ["high","unsupported"].includes(reasoningEffortStatus());
   }
+  const REASONING_POPUPS="[role='menu'],[role='listbox'],[data-radix-popper-content-wrapper] > [data-state='open']";
   function visibleReasoningMenus() {
-    return [...document.querySelectorAll("[role='menu']")].filter(n=>isVisible(n)&&!isCqsUi(n));
+    return [...document.querySelectorAll(REASONING_POPUPS)].filter(n=>isVisible(n)&&!isCqsUi(n)
+      && !n.closest?.("[data-rail-chat-transcript],[data-dil-response],[data-markdown-text-style]"));
   }
   function ownedReasoningMenu(picker,before) {
     if (!picker || picker.getAttribute("aria-expanded")!=="true") return null;
     const menus=visibleReasoningMenus().filter(n=>!before.includes(n));
     const controls=picker.getAttribute("aria-controls"),id=picker.id;
     const linked=menus.filter(n=>(controls&&n.id===controls)||(id&&String(n.getAttribute("aria-labelledby")||"").split(/\s+/).includes(id)));
-    return linked.length===1?linked[0]:linked.length===0&&menus.length===1?menus[0]:null;
+    if (linked.length===1) return linked[0];
+    if (linked.length>1) return null;
+    const explicit=controls&&document.getElementById?.(controls);
+    if (explicit && !before.includes(explicit) && isVisible(explicit) && !isCqsUi(explicit)
+      && !explicit.closest("[data-rail-chat-transcript],[data-dil-response],[data-markdown-text-style]")
+      && explicit!==picker && !explicit.contains(picker)) return explicit;
+    // Some Radix popovers expose both an outer wrapper and a menu.
+    const outer=menus.filter(n=>!menus.some(other=>other!==n&&other.contains?.(n)));
+    return outer.length===1?outer[0]:null;
+  }
+  const EFFORT_ROW="[role='menuitemradio'],[role='menuitem'],[role='option'],[role='radio'],button,[role='button'],[data-reasoning-effort],[tabindex]";
+  function effortOptionEnabled(node,menu) {
+    if (!node||!isVisible(node)||isCqsUi(node)||node.isConnected===false) return false;
+    for (let n=node;n&&n!==menu;n=n.parentElement) {
+      if (isDisabled(n)||n.getAttribute("data-disabled")!==null||n.getAttribute("aria-disabled")==="true"||n.getAttribute("inert")!==null) return false;
+    }
+    return true;
+  }
+  function exactHighLabel(node) {
+    const value=node.getAttribute("data-reasoning-effort");
+    if (value!==null) return value==="high";
+    const label=normalizeText(node.getAttribute("aria-label"));
+    if (/^high$/i.test(label)) return true;
+    if (/^(?:extra[ -]high|medium|low|instant)$/i.test(label)) return false;
+    const line=String(node.innerText||"").split(/\r?\n/).map(normalizeText).find(Boolean);
+    return /^high$/i.test(line||"")||/^high$/i.test(normalizeText(node.textContent));
   }
   function findHighReasoningOption(menu) {
     if (!menu) return null;
-    const choices=[...menu.querySelectorAll("[role='menuitemradio'],[role='menuitem'],[role='option']")].filter(n=>{
-      if (!isVisible(n)||isCqsUi(n)||isDisabled(n)||n.isConnected===false||n.getAttribute("data-disabled")!==null||n.closest("[role='menu']")!==menu) return false;
-      // The item may have a description. Only its explicit effort value,
-      // accessible label, or first label line/leaf can identify High.
-      const effort=n.getAttribute("data-reasoning-effort");
-      if (effort!==null) return effort==="high";
-      const label=normalizeText(n.getAttribute("aria-label"));
-      if (label) return /^high$/i.test(label);
-      const line=String(n.innerText||"").split(/\r?\n/).map(normalizeText).find(Boolean);
-      if (line && /^high$/i.test(line)) return true;
-      if (/^high$/i.test(normalizeText(n.textContent))) return true;
-      const leaf=[...n.querySelectorAll("span,div")].find(x=>x.childElementCount===0&&normalizeText(x.textContent));
-      return Boolean(leaf&&/^high$/i.test(normalizeText(leaf.textContent)));
+    const choices=[...menu.querySelectorAll(EFFORT_ROW)].filter(n=>effortOptionEnabled(n,menu)&&exactHighLabel(n));
+    if (choices.length===1) {
+      // Prefer the actual nested label: pointer/click bubbles to the native
+      // row, even when its handler is delegated to the containing span.
+      const labels=[...choices[0].querySelectorAll("span")].filter(n=>n.childElementCount===0&&exactHighLabel(n)&&effortOptionEnabled(n,menu));
+      return labels.length===1?labels[0]:choices[0];
+    }
+    if (choices.length>1) return null;
+    // New ChatGPT UI may render plain nested spans without menuitem roles.
+    // Search only inside the newly opened reasoning popup, never the page
+    // or the closed trigger itself. Require a single exact High leaf.
+    const labels=[...menu.querySelectorAll("span")].filter(n=>{
+      if (n.childElementCount!==0||!/^high$/i.test(normalizeText(n.textContent))||!effortOptionEnabled(n,menu)) return false;
+      const row=n.closest(EFFORT_ROW);
+      if (row && row!==menu && menu.contains(row)) {
+        const explicit=row.getAttribute("data-reasoning-effort");
+        const label=normalizeText(row.getAttribute("aria-label"));
+        const text=normalizeText(row.textContent);
+        if ((explicit!==null&&explicit!=="high")||/^(?:extra[ -]high|medium|low|instant)\b/i.test(label)||/^extra[ -]high\b/i.test(text)) return false;
+      }
+      // Reject split labels such as <span>Extra</span><span>High</span>.
+      for (let p=n.parentElement;p&&p!==menu;p=p.parentElement) {
+        if (/^extra[ -]?high$/i.test(normalizeText(p.textContent))) return false;
+        if (p===row) break;
+      }
+      return true;
     });
-    return choices.length===1?choices[0]:null;
+    return labels.length===1?labels[0]:null;
+  }
+  function activateHighLabel(node) {
+    // Native events must bubble from the span, not from the entire popup.
+    // Dispatch pointer events for pointer-driven menus; click only if the
+    // target still exists (pointerup may already select and close the menu).
+    const opts={bubbles:true,cancelable:true,button:0,pointerId:1,pointerType:"mouse",isPrimary:true};
+    node.dispatchEvent?.(new PointerEvent("pointerdown",{...opts,buttons:1}));
+    if (node.isConnected!==false) node.dispatchEvent?.(new PointerEvent("pointerup",{...opts,buttons:0}));
+    if (node.isConnected!==false&&isVisible(node)&&reasoningEffortStatus()!=="high") node.click();
   }
   async function selectHighReasoningEffort() {
     const scope=getScopeKeyForLocation(),path=location.pathname;
@@ -1697,7 +1746,7 @@
     if (!valid()||isDisabled(picker)||picker.getAttribute("aria-expanded")==="true") return false;
     const before=visibleReasoningMenus();
     if (before.length || document.querySelector("[role='dialog'][aria-modal='true'],[role='alertdialog']")) return false;
-    let opened=false;
+    reasoningPreference.stage="opening";
     try {
       // Radix menu triggers may open on pointerdown rather than click.
       picker.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true,cancelable:true,button:0,buttons:1,pointerId:1,pointerType:"mouse",isPrimary:true}));
@@ -1709,24 +1758,29 @@
         if (!valid()||getReasoningPicker()!==picker) return reasoningReady();
         const menu=ownedReasoningMenu(picker,before);
         if (menu) {
-          opened=true;
+          reasoningPreference.stage="finding-high";
           const high=findHighReasoningOption(menu);
           if (high) {
-            high.click();
+            reasoningPreference.stage="activating-high";
+            activateHighLabel(high);
             const verified=Date.now();
             while (Date.now()-verified<3000) {
               if (!valid()) return false;
               if (reasoningEffortStatus()==="high") {
                 await wait(180);
-                return valid()&&reasoningEffortStatus()==="high";
+                const ok=valid()&&reasoningEffortStatus()==="high";
+                reasoningPreference.stage=ok?"verified-high":"verification-failed";
+                return ok;
               }
               await wait(120);
             }
+            reasoningPreference.stage="verification-failed";
             return false;
           }
         }
         await wait(120);
       }
+      reasoningPreference.stage=reasoningPreference.stage==="finding-high"?"high-option-not-found":"popup-not-found";
       return false;
     } finally {
       // Close only the menu opened by this operation; never dismiss a user's
@@ -4051,7 +4105,7 @@
           streaming: diagnosticAncestry(getStreamingIndicator()), activeWork: diagnosticAncestry(getActiveWorkIndicator()),
           completion: diagnosticAncestry(getAssistantCompletionControl()), nativeRetry: diagnosticAncestry(findErrorRetryButton()),
           nativeRetryAttempts:autoRetry.count, nativeRetryExhausted:autoRetry.exhausted,
-          reasoningEffort:reasoningEffortStatus(),
+          reasoningEffort:reasoningEffortStatus(), reasoningSelectionStage:reasoningPreference.stage,
           latestRole: getLatestConversationRole(),
           counts: getConversationCounts(), currentView: isConversationViewCurrent(),
           latestUser: diagnosticAncestry(getLatestUserTurn()), latestAssistant: diagnosticAncestry(getLatestAssistantTurn()) },

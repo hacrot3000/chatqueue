@@ -28,3 +28,6 @@ The eor1.json capture from 0.9.33 reports 980 remaining sends, awaiting-response
 
 ## 0.9.36: High reasoning effort
 User supplied native composer selector with data-selected-reasoning-effort=high. Native menu selection is verified before automated submission. Diagnostics report high/not-high/unavailable/unsupported and failure reasoning-high-unavailable. The supplied HTML contains the closed picker only, not the opened menu; menu interaction requires live Firefox verification. No new permissions.
+
+## 0.9.39: Span-based reasoning effort selection
+User reported the native picker opens but High is not selected. The previous detector required semantic menuitem roles; it now recognizes an exact High leaf span within the owned native popup, including listbox and Radix popover variants. Pointer/click events bubble from the label; duplicate/disabled labels and split Extra High are rejected. Final native High verification remains mandatory. Selection diagnostics record stage without arbitrary DOM text. The open menu markup and live Firefox behavior are still unverified.

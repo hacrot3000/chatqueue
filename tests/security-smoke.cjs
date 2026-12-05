@@ -558,7 +558,7 @@ async function runChecks(read, URLCtor = URL) {
   const option=(label,disabled=false)=>({innerText:label,textContent:label,childElementCount:0,isConnected:true,getAttribute:k=>k==="data-disabled"&&disabled?"":null,closest:()=>effortMenu,querySelectorAll:()=>[],click:()=>{effortClick++;effort="high";effortOpen=false;}});
   const mediumOption=option("Medium"),highOption=option("High"),extraOption=option("Extra High");
   let effortOptions=[mediumOption,highOption,extraOption];
-  const effortMenu={id:"fixture-menu",getAttribute:()=>null,querySelectorAll:()=>effortOptions,dispatchEvent:()=>{effortOpen=false;}};
+  const effortMenu={id:"fixture-menu",getAttribute:()=>null,querySelectorAll:s=>s==="span"?[]:effortOptions,dispatchEvent:()=>{effortOpen=false;}};
   const effortPicker={id:"picker",isConnected:true,getAttribute:k=>k==="data-selected-reasoning-effort"?effort:k==="aria-expanded"?String(effortOpen):k==="aria-controls"?"fixture-menu":null,dispatchEvent:()=>{effortOpen=true},click:()=>{effortOpen=true}};
   const effortRoot={querySelectorAll:()=>effortPresent?[effortPicker]:[]};
   const effortState={};
@@ -572,6 +572,23 @@ async function runChecks(read, URLCtor = URL) {
   effortOptions=[option("High",true),extraOption];check("disabled High never clicked",!await effortFn.ensureHighReasoningEffort()&&effortClick===1);
   effortPresent=false;check("remounted or missing known picker is not considered ready",effortFn.reasoningEffortStatus()==="unavailable"&&!effortFn.reasoningReady());effortPresent=true;
   effortOptions=[highOption];effortDisabled=true;let effortFailed=false;try{await effortFn.requireHighReasoningEffort()}catch(e){effortFailed=/High reasoning effort/.test(e.message)}check("unverified High prevents automated send",effortFailed);effortDisabled=false;
+
+  effort="medium";effortOpen=false;effortOptions=[];
+  const span=(label,children=[])=>({textContent:label,innerText:label,childElementCount:children.length,isConnected:true,getAttribute:()=>null,closest:()=>null,querySelectorAll:()=>children,click:()=>{effortClick++;effort="high";effortOpen=false;}});
+  const spanHigh=span("High"),spanMedium=span("Medium"),spanExtra=span("Extra High");
+  const wrap=span("High",[spanHigh]);spanHigh.parentElement=wrap;wrap.parentElement=effortMenu;
+  effortMenu.querySelectorAll=s=>s==="span"?[wrap,spanHigh,spanMedium,spanExtra]:[];
+  check("nested plain High span found without menuitem role",effortFn.findHighReasoningOption(effortMenu)===spanHigh);
+  check("plain span activation verifies native High",await effortFn.ensureHighReasoningEffort()&&effortClick===2&&effortFn.reasoningReady());
+  const splitHigh=span("High"),splitParent=span("Extra High",[splitHigh]);splitHigh.parentElement=splitParent;splitParent.parentElement=effortMenu;
+  effortMenu.querySelectorAll=s=>s==="span"?[splitParent,splitHigh]:[];
+  check("split Extra High label rejected",!effortFn.findHighReasoningOption(effortMenu));
+  effortMenu.querySelectorAll=s=>s==="span"?[spanHigh,span("High")]:[];
+  check("ambiguous duplicate High spans rejected",!effortFn.findHighReasoningOption(effortMenu));
+  effortMenu.querySelectorAll=s=>s==="span"?[spanHigh]:[];
+  wrap.getAttribute=k=>k==="aria-disabled"?"true":null;
+  check("disabled span ancestor rejected",!effortFn.findHighReasoningOption(effortMenu));
+  wrap.getAttribute=()=>null;
   check("queued and scheduled sends verify High before final native click",content.includes("await requireHighReasoningEffort();")&&content.includes('if (!reasoningReady()) throw new Error("High reasoning effort'));
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
