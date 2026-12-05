@@ -28,8 +28,11 @@
 
   let settings = { ...DEFAULT_SETTINGS };
   let audioContext = null;
-  let savedQueueLimit = QUEUE_SETTINGS.defaultLimit;
-  let savingQueueLimit = false;
+  let savedQueueLimit = null;
+  let queueLimitLoaded = false;
+  let queueLimitRevision = 0;
+  let pendingLimit = null;
+  let dirtyLimit = false;
 
   function setStatus(message, kind = "") {
     elements.status.textContent = message;
@@ -62,43 +65,67 @@
   }
 
   async function loadQueueLimit() {
-    const input = elements.maxQueue;
-    input.min = String(QUEUE_SETTINGS.minLimit);
-    input.max = String(QUEUE_SETTINGS.maxLimit);
+    const revision=++queueLimitRevision;
+    const input=elements.maxQueue;
+    input.min=String(QUEUE_SETTINGS.minLimit);
+    input.max=String(QUEUE_SETTINGS.maxLimit);
     try {
-      const result = await api.storage.local.get(QUEUE_SETTINGS.key);
-      savedQueueLimit = QUEUE_SETTINGS.normalizeLimit(result?.[QUEUE_SETTINGS.key]);
-      input.value = String(savedQueueLimit);
-      input.disabled = false;
-      elements.saveQueueLimit.disabled = false;
+      const result=await QUEUE_SETTINGS.getStoredValues(api);
+      if (revision!==queueLimitRevision) return;
+      const resolved=QUEUE_SETTINGS.readLimit(result,savedQueueLimit);
+      if (!QUEUE_SETTINGS.isValidLimit(resolved.limit) || resolved.source==="memory") throw new Error("Queue configuration missing or invalid");
+      savedQueueLimit=resolved.limit;
+      if (!dirtyLimit) input.value=String(savedQueueLimit);
+      queueLimitLoaded=true;
+      input.disabled=false;
+      elements.saveQueueLimit.disabled=false;
     } catch (_) {
-      setStatus(tr("無法讀取佇列上限。", "Could not load the queue limit."), "error");
+      if (revision!==queueLimitRevision) return;
+      // Never display the default as if it had been successfully read.
+      if (!queueLimitLoaded) input.value="";
+      setStatus(tr("無法讀取佇列上限。", "Could not load the saved queue limit. Reopen the popup to retry."),"error");
     }
   }
 
-  elements.queueLimitForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if (savingQueueLimit) return;
-    const limit = elements.maxQueue.valueAsNumber;
-    if (!QUEUE_SETTINGS.isValidLimit(limit)) {
-      elements.maxQueue.reportValidity();
-      return;
-    }
-    savingQueueLimit = true;
-    elements.maxQueue.disabled = true;
-    elements.saveQueueLimit.disabled = true;
+  async function persistQueueLimit(limit, force=false) {
+    if (!queueLimitLoaded || !QUEUE_SETTINGS.isValidLimit(limit)) return;
+    if (!force && (pendingLimit===limit || (pendingLimit===null && savedQueueLimit===limit))) return;
+    const revision=++queueLimitRevision;
+    pendingLimit=limit;
     try {
-      await api.storage.local.set({ [QUEUE_SETTINGS.key]: limit });
-      savedQueueLimit = limit;
-      setStatus(tr("每個聊天室的佇列上限已設為 {max}。", "Queue limit saved: {max} messages per conversation.", { max: limit }), "ok");
+      // Start the actual storage request during the user's input event.
+      // No debounce timer or later navigation is required to save it.
+      await api.storage.local.set(QUEUE_SETTINGS.limitWrite(limit));
+      const result=await QUEUE_SETTINGS.getStoredValues(api);
+      if (revision!==queueLimitRevision) return;
+      if (QUEUE_SETTINGS.readLimit(result).limit!==limit || result?.[QUEUE_SETTINGS.key]!==limit
+        || result?.[QUEUE_SETTINGS.recordKey]?.limit!==limit) throw new Error("Queue limit write verification failed");
+      savedQueueLimit=limit;
+      dirtyLimit=false;
+      setStatus(tr("每個聊天室的佇列上限已設為 {max}。", "Queue limit saved: {max} messages per conversation.", {max:limit}),"ok");
     } catch (_) {
-      elements.maxQueue.value = String(savedQueueLimit);
-      setStatus(tr("無法儲存佇列上限。", "Could not save the queue limit."), "error");
+      if (revision!==queueLimitRevision) return;
+      setStatus(tr("無法儲存佇列上限。", "Could not save the queue limit. Press Save to retry."),"error");
     } finally {
-      savingQueueLimit = false;
-      elements.maxQueue.disabled = false;
-      elements.saveQueueLimit.disabled = false;
+      if (revision===queueLimitRevision) pendingLimit=null;
     }
+  }
+
+  elements.maxQueue.addEventListener("input",()=>{
+    dirtyLimit=true;
+    const limit=elements.maxQueue.valueAsNumber;
+    if (QUEUE_SETTINGS.isValidLimit(limit)) void persistQueueLimit(limit);
+    else setStatus(tr("請輸入 1 至 500。","Enter a whole number from 1 to 500."),"error");
+  });
+  elements.queueLimitForm.addEventListener("submit",event=>{
+    event.preventDefault();
+    const limit=elements.maxQueue.valueAsNumber;
+    if (!QUEUE_SETTINGS.isValidLimit(limit)) {elements.maxQueue.reportValidity();return;}
+    void persistQueueLimit(limit,true);
+  });
+  api.storage.onChanged?.addListener((changes,area)=>{
+    if (area==="local" && QUEUE_SETTINGS.keys.some(key=>Object.prototype.hasOwnProperty.call(changes,key))
+      && pendingLimit===null && !dirtyLimit) void loadQueueLimit();
   });
 
   async function saveSettings() {

@@ -66,10 +66,10 @@
       <form class="setting-row queue-limit-row" id="queueLimitForm">
         <label class="setting-copy" for="maxQueue">
           <strong data-cqs-zh="佇列訊息上限" data-cqs-en="Maximum queue messages">佇列訊息上限</strong>
-          <small data-cqs-zh="每個聊天室的上限；降低上限不會刪除已加入的訊息。" data-cqs-en="Per conversation. Lowering the limit keeps existing messages.">每個聊天室的上限；降低上限不會刪除已加入的訊息。</small>
+          <small data-cqs-zh="每個聊天室的上限；降低上限不會刪除已加入的訊息。" data-cqs-en="Saved automatically for all conversations. Lowering the limit keeps existing messages.">自動儲存並適用於所有聊天室；降低上限不會刪除已加入的訊息。</small>
         </label>
         <div class="queue-limit-controls">
-          <input id="maxQueue" type="number" inputmode="numeric" min="1" max="500" step="1" value="10" required disabled>
+          <input id="maxQueue" type="number" inputmode="numeric" min="1" max="500" step="1" placeholder="…" autocomplete="off" required disabled>
           <button type="submit" id="saveQueueLimit" data-cqs-zh="儲存" data-cqs-en="Save" disabled>儲存</button>
         </div>
       </form>

@@ -78,7 +78,17 @@ async function runChecks(read, URLCtor = URL) {
   state.maxQueue=36;
   check("increasing limit allows new messages immediately",add(["extra"]).length===1&&state.queue.length===36);
   check("configured limit reflected in error and enforced",add(["full"]).length===0&&state.lastError.includes("36"));
-  check("queue setting stored separately and live changes observed",content.includes("changes?.[QUEUE_SETTINGS.key]")&&content.includes("maxQueue: state.maxQueue")&&load("popup/popup.js").includes("api.storage.local.set({ [QUEUE_SETTINGS.key]: limit })"));
+  check("queue setting stored separately and live changes observed",content.includes("QUEUE_SETTINGS.keys.some")&&content.includes("maxQueue: state.maxQueue")&&load("popup/popup.js").includes("api.storage.local.set(QUEUE_SETTINGS.limitWrite(limit))"));
+  check("legacy saved limit is still readable",limits.readLimit({[limits.key]:123}).limit===123);
+  const limitPair=limits.limitWrite(321);
+  check("durable global setting survives a default legacy mirror",limits.readLimit({...limitPair,[limits.key]:10}).limit===321);
+  check("durable global setting survives missing mirror",limits.readLimit({[limits.recordKey]:limitPair[limits.recordKey]}).limit===321);
+  check("explicit reset to 10 overrides an older custom configuration",limits.readLimit({...limitPair,...limits.limitWrite(10)}).limit===10);
+  check("temporarily missing configuration retains a known live limit",limits.readLimit({},321).limit===321&&limits.readLimit({},321).source==="memory");
+  check("true fresh installation defaults to 10 but malformed storage is not a default",limits.readLimit({}).limit===10&&limits.readLimit({[limits.key]:"bad"}).limit===null);
+  check("popup input has no misleading initial default and autosaves valid edits",!load("popup/popup.html").includes('value="10" required disabled')&&load("popup/popup.js").includes('elements.maxQueue.addEventListener("input"'));
+  check("rollover refresh does not overwrite global config",content.includes("await refreshQueueLimit();")&&!content.includes("storageWriteKey(QUEUE_SETTINGS.key"));
+  check("read stored settings in a single operation",await limits.getStoredValues({storage:{local:{get:async keys=>{if(keys.length!==2)throw Error("bad keys");return limitPair;}}}})===limitPair);
   check("queue input independent of notification settings",load("popup/popup.html").indexOf('id="queueLimitForm"') > load("popup/popup.html").indexOf('id="onlyWhenHidden"')&&load("popup/popup.js").includes("elements.queueLimitForm.addEventListener"));
   const stale = { removed:false, remove(){this.removed=true;} };
   const owned = new WeakSet();

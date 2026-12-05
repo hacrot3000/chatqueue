@@ -41,6 +41,7 @@
     rolloverBlankPath: "",
     rolloverBlankSince: 0,
     queueLimitRevision: 0,
+    queueLimitLoaded: false,
     queueStartEditing: false,
     maxQueue: QUEUE_SETTINGS.defaultLimit,
     running: false,
@@ -521,9 +522,18 @@
   }
 
   async function refreshQueueLimit() {
-    const revision = state.queueLimitRevision;
-    const saved = await storageReadKey(QUEUE_SETTINGS.key);
-    if (saved !== null && revision === state.queueLimitRevision) state.maxQueue = QUEUE_SETTINGS.normalizeLimit(saved);
+    const revision=++state.queueLimitRevision;
+    try {
+      const values=await QUEUE_SETTINGS.getStoredValues(firefoxApi || chromeApi,!firefoxApi);
+      if (revision!==state.queueLimitRevision) return;
+      const resolved=QUEUE_SETTINGS.readLimit(values,state.queueLimitLoaded?state.maxQueue:null);
+      if (!QUEUE_SETTINGS.isValidLimit(resolved.limit)) return;
+      state.maxQueue=resolved.limit;
+      state.queueLimitLoaded=true;
+    } catch (_) {
+      // A transient settings read must not reset a known limit or stop a
+      // queue that already owns its conversation lease.
+    }
   }
 
   async function migrateDraftScopeToConversation(oldScopeKey, newScopeKey) {
@@ -4719,13 +4729,12 @@
       await recoverConversationRollover(state.scopeKey);
     }
 
-    const [saved, notificationSettings, savedLimit] = await Promise.all([
+    const [saved, notificationSettings] = await Promise.all([
       storageGet(state.scopeKey),
       notificationSettingsGet(),
-      storageReadKey(QUEUE_SETTINGS.key),
+      refreshQueueLimit(),
     ]);
     state.notificationSettings = notificationSettings;
-    state.maxQueue = QUEUE_SETTINGS.normalizeLimit(savedLimit);
     if (saved) applySavedQueueState(saved);
     state.initialized = true;
 
@@ -4740,11 +4749,9 @@
     const handleStorageChange = (changes, areaName) => {
       if (areaName !== "local") return;
 
-      if (changes?.[QUEUE_SETTINGS.key]) {
-        state.queueLimitRevision++;
-        state.maxQueue = QUEUE_SETTINGS.normalizeLimit(changes[QUEUE_SETTINGS.key].newValue);
-        markManagerDirty();
-        renderUi();
+      if (QUEUE_SETTINGS.keys.some(key=>Object.prototype.hasOwnProperty.call(changes||{},key))) {
+        // Re-read the pair together; a partial/deletion event is not a reset.
+        void refreshQueueLimit().then(()=>{markManagerDirty();renderUi();});
       }
 
       if (changes?.[SCHEDULE_STORAGE_KEY]) {
