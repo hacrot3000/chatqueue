@@ -3515,6 +3515,12 @@
           lengthNativeAlert: Boolean(limitNotice?.node?.closest("aside[role='alert']")),
           preparedHead: state.queue[0]?.status==="prepared",
           preparedComposerMatches: ownsPreparedComposer(state.queue[0]),
+          preparedTextMatches: state.queue[0]?.status === "prepared" && normalizeText(getComposerText()) === normalizeText(state.queue[0].text),
+          preparedScopeMatches: state.queue[0]?.submission?.scopeKey === getScopeKeyForLocation(),
+          preparedPathMatches: state.queue[0]?.submission?.path === location.pathname,
+          preparedUserMatches: state.queue[0]?.submission?.userKeyBefore === getTurnIdentity(getLatestUserTurn(),"user"),
+          preparedAssistantSignatureMatches: state.queue[0]?.submission?.assistantSignatureBefore === getLastAssistantSignature(),
+          preparedAssistantTurnMatches: state.queue[0]?.status === "prepared" && preparedAssistantMatches(state.queue[0].submission,true),
           rolloverNavigationAttempts: state.rolloverNavigationAttempts,
           rolloverDraftRouteVerified: Boolean(state.rolloverJournal?.id && isVerifiedProjectDraft(location.pathname,state.rolloverJournal.project)),
           rolloverSameProject: Boolean(state.rolloverJournal?.id && sameProject(projectSegment(location.pathname),state.rolloverJournal.project)),
@@ -3593,6 +3599,9 @@
       throwIfAborted();
       throwIfConversationLimit();
       if (normalizeText(getComposerText()) && !ownsPreparedComposer(preparedItem)) {
+        if (preparedItem?.status === "prepared" && normalizeText(getComposerText()) === normalizeText(preparedItem.text)) {
+          throw new Error("Prepared composer view state changed before submission; the draft and queue were preserved.");
+        }
         throw new Error(tr("偵測到 ChatGPT 輸入框已有未加入的文字。為避免覆蓋，佇列已暫停；請先將該文字加入佇列或清空輸入框後重試。", "Unqueued text is already in the ChatGPT composer. The queue was paused to avoid overwriting it. Queue or clear that text, then retry."));
       }
       responseMonitorTick();
@@ -3619,17 +3628,31 @@
     throw new Error(tr("尚未確認 ChatGPT 已完成回覆，佇列已暫停。請確認回覆完成後再繼續。", "ChatGPT response completion could not be confirmed. The queue is paused; confirm the response is finished before continuing."));
   }
 
-  // A pre-click snapshot belongs only to its queue, scope and unchanged view.
-  function preparedViewMatches(item) {
+  // A prepared draft is owned only in its original scope and user turn.
+  // A native assistant turn can re-render when the composer receives focus
+  // (innerText includes layout-dependent whitespace and presentation changes).
+  function preparedViewMatches(item, allowAssistantRenderChange = false) {
     const snapshot=item?.submission;
     return Boolean(item?.status==="prepared" && snapshot?.prepared===true
       && snapshot.scopeKey===getScopeKeyForLocation() && snapshot.path===location.pathname
       && getTurnIdentity(getLatestUserTurn(),"user")===snapshot.userKeyBefore
-      && getLastAssistantSignature()===snapshot.assistantSignatureBefore);
+      && preparedAssistantMatches(snapshot, allowAssistantRenderChange));
+  }
+
+  function preparedAssistantMatches(snapshot, allowRenderChange = false) {
+    const before = snapshot?.assistantSignatureBefore;
+    const current = getLastAssistantSignature();
+    if (current === before) return true;
+    if (!allowRenderChange || typeof before !== "string") return false;
+    // Only native message IDs or virtual turn keys are strong identities.
+    // Never relax text-derived identities, positional IDs, or missing turns.
+    const nativeKey = (signature) => signature.match(/^(assistant:(?:id:.+|virtual:\d+:[0-9a-f]+)):\d+:[0-9a-f]+$/)?.[1] || "";
+    const key = nativeKey(before);
+    return Boolean(key && key === nativeKey(current));
   }
 
   function ownsPreparedComposer(item) {
-    return preparedViewMatches(item) && normalizeText(getComposerText())===normalizeText(item.text);
+    return preparedViewMatches(item, true) && normalizeText(getComposerText())===normalizeText(item.text);
   }
 
   function preparedSubmissionAccepted(item) {
@@ -3671,8 +3694,9 @@
     if (state.storageFault) throw new Error("Extension storage unavailable; submission blocked");
     throwIfAborted();
     if (getScopeKeyForLocation() !== snapshot.scopeKey
+      || location.pathname !== snapshot.path
       || getTurnIdentity(getLatestUserTurn(), "user") !== snapshot.userKeyBefore
-      || getLastAssistantSignature() !== snapshot.assistantSignatureBefore
+      || !preparedAssistantMatches(snapshot, snapshot.prepared === true)
       || !isConversationReadyToSubmit()) {
       throw new Error(tr("ChatGPT 的工作狀態已改變，尚未送出這則訊息。佇列已暫停，請等目前回覆完成後再繼續。", "ChatGPT's work state changed before submission. This message was not sent. The queue is paused; wait for the current response to finish before continuing."));
     }
@@ -3926,7 +3950,11 @@
     await waitFor(()=>{
       throwIfConversationLimit();
       if (preparedSubmissionAccepted(item)) return true;
-      if (!ownsPreparedComposer(item)) throw new Error("Prepared composer changed before submission");
+      if (!preparedViewMatches(item, true)) throw new Error("Prepared composer view state changed before submission");
+      // A native editor may temporarily unmount or clear during re-render.
+      // Do not overwrite/reinsert here, and do not click without the exact draft.
+      if (!getComposerInput() || !normalizeText(getComposerText())) return false;
+      if (!ownsPreparedComposer(item)) throw new Error("Unqueued text is already in the ChatGPT composer; the prepared draft was changed");
       return isConversationReadyToSubmit() && getSendButton(true);
     },15000,"The send button did not become available",250);
     if (await adoptPreparedSubmission(item)) return {submitted:true,completed:await waitForResponseFinished(item.submission)};

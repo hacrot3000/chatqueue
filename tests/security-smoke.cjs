@@ -389,6 +389,14 @@ async function runChecks(read, URLCtor = URL) {
   }
   check("only exact persisted prepared draft is owned",preparedFixture().ownsPreparedComposer(pi)&&!preparedFixture({draft:"user draft"}).ownsPreparedComposer(pi)&&!preparedFixture().ownsPreparedComposer({...pi,status:"pending"}));
   check("changed path or turn prevents prepared send",!preparedFixture({path:"/c/another"}).ownsPreparedComposer(pi)&&!preparedFixture({key:"new"}).ownsPreparedComposer(pi));
+  const virtualPrepared={...pi,submission:{...ps,assistantSignatureBefore:"assistant:virtual:24:abc123:40:abcdef"}};
+  const remountedSignature="assistant:virtual:24:abc123:45:fedcba";
+  check("prepared native turn survives rendering changes with exact draft",preparedFixture({sig:remountedSignature}).ownsPreparedComposer(virtualPrepared));
+  check("prepared render recovery rejects different native turn or user",!preparedFixture({sig:"assistant:virtual:24:123abc:45:fedcba"}).ownsPreparedComposer(virtualPrepared)&&!preparedFixture({sig:remountedSignature,key:"new"}).ownsPreparedComposer(virtualPrepared));
+  check("prepared render recovery rejects changed draft and scope",!preparedFixture({sig:remountedSignature,draft:"user draft"}).ownsPreparedComposer(virtualPrepared)&&!preparedFixture({sig:remountedSignature,scope:"conversation:other"}).ownsPreparedComposer(virtualPrepared));
+  check("cleared draft cannot use relaxed render recovery",!preparedFixture({sig:remountedSignature,draft:""}).preparedViewMatches(virtualPrepared));
+  const weakPrepared={...pi,submission:{...ps,assistantSignatureBefore:"assistant:text:24:abc123:40:abcdef"}};
+  check("weak text fingerprint cannot authorize changed assistant view",!preparedFixture({sig:"assistant:text:24:abc123:45:fedcba"}).ownsPreparedComposer(weakPrepared));
   check("manual send reconciles only new accepted matching prompt",preparedFixture({draft:"",key:"new"}).preparedSubmissionAccepted(pi)&&!preparedFixture({draft:"",key:"old"}).preparedSubmissionAccepted(pi)&&!preparedFixture({draft:"",key:"new",body:"other"}).preparedSubmissionAccepted(pi)&&!preparedFixture({draft:"",key:"new",accepted:false}).preparedSubmissionAccepted(pi));
   const busyCode=extract(content,"  function rolloverSourceBusy(","  function navigateConversationRollover(");
   const terminal={button:{},node:{closest:()=>({})}};
