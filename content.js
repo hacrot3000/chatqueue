@@ -2970,7 +2970,10 @@
   function findConversationLimitNotice() {
     // A native banner may be inside an assistant response shell or outside
     // main/transcript. Never accept text inside actual message Markdown.
-    const excluded = "pre,code,textarea,nav,aside,[contenteditable='true'],[data-accepted-prompt-id],[data-markdown-text-style],[data-message-author-role='user'],[data-message-role='user'],[data-author-role='user'],[data-turn='user']";
+    // Actual 0.9.23 diagnostic: ChatGPT renders this native error inside
+    // <aside role="alert">, a sibling of the in_progress turn. Exclude
+    // ordinary sidebars, not native alerts. Keep message content excluded.
+    const excluded = "pre,code,textarea,nav,aside:not([role='alert']),[contenteditable='true'],[data-accepted-prompt-id],[data-user-message-bubble],[data-markdown-text-style],[data-markdown-text-tone='user-message'],[data-dil-response],[data-message-author-role='user'],[data-message-role='user'],[data-author-role='user'],[data-turn='user']";
     const assistant = "[data-chatgpt-assistant-response],[data-message-author-role='assistant'],[data-message-role='assistant'],[data-author-role='assistant']";
     const roots = document.querySelectorAll("[data-rail-chat-transcript],main,[role='main'],[role='alert']");
     let textOnly = null;
@@ -2983,7 +2986,7 @@
         seen.add(node);
         if (!isVisible(node) || isCqsUi(node) || node.closest(excluded)) continue;
         const shell = node.closest(assistant);
-        for (let row = node.parentElement, depth = 0; row && depth < 6 && row !== root; row = row.parentElement, depth++) {
+        for (let row = node.parentElement, depth = 0; row && depth < 6 && (row !== root || row.matches?.("[role='alert']")); row = row.parentElement, depth++) {
           if (row === document.body || row === document.documentElement || row.matches?.("main,[role='main'],[data-rail-chat-transcript],[data-talvt-turn-state]")) break;
           // Do not match a generic new-chat button elsewhere in the page.
           if (shell && !shell.contains(row)) break;
@@ -2995,6 +2998,8 @@
             if (row.textContent.replace(/\s+/g," ").trim() === LENGTH_NOTICE + " Start new chat"
               || row.textContent.replace(/\s+/g," ").trim() === LENGTH_NOTICE + "Start new chat") return {node,button};
           }
+          // A native alert must not borrow a new-chat button from outside it.
+          if (row.matches?.("[role='alert']")) break;
         }
         // Text-only warnings inside a response shell or outside native chat
         // roots need additional evidence; otherwise quoted text could trigger.
@@ -3317,9 +3322,10 @@
     work: "[aria-busy='true'],[data-response-starting],[data-is-streaming='true'],[data-status='running'],[data-state='loading'],[role='progressbar'],.result-streaming",
     stop: "button[aria-label*='Stop'],button[data-testid*='stop']",
     status: "[role='status'],[aria-live='polite'],[aria-live='assertive']",
+    alerts: "[role='alert']",
     workControls: "[data-request-input-activity-root] [role='dialog'],[data-request-input-activity-root] [role='alertdialog'],[data-request-input-activity-root] [aria-busy='true'],[data-request-input-activity-root] [data-status='running']"
   });
-  const diagnosticSafeValues = /^(?:true|false|open|closed|idle|loading|pending|running|completed|complete|done|failed|cancelled|canceled|user|assistant|system|tool|user-message|assistant-message|exclude|include|group|status|alert|button|textbox|progressbar|article|main|polite|assertive|off|on|default|single-line|multi-line|Copy|Copy message|Copy response|Copy code|Good response|Bad response|Thumbs up|Thumbs down|Start Voice|Dictate|Stop generating|Stop response|Send prompt|Send message|Ask ChatGPT|Work with ChatGPT|multiline|composer-submit-button|composer-send-button|send-button|stop-button|composer-stop-button|copy-turn-action-button|copy-response-button|good-response-turn-action-button|bad-response-turn-action-button)$/i;
+  const diagnosticSafeValues = /^(?:true|false|open|closed|idle|loading|pending|running|in_progress|completed|complete|done|failed|cancelled|canceled|user|assistant|system|tool|user-message|assistant-message|exclude|include|group|status|alert|button|textbox|progressbar|article|main|polite|assertive|off|on|default|single-line|multi-line|Copy|Copy message|Copy response|Copy code|Good response|Bad response|Thumbs up|Thumbs down|Start Voice|Dictate|Stop generating|Stop response|Send prompt|Send message|Ask ChatGPT|Work with ChatGPT|multiline|composer-submit-button|composer-send-button|send-button|stop-button|composer-stop-button|copy-turn-action-button|copy-response-button|good-response-turn-action-button|bad-response-turn-action-button)$/i;
   function diagnosticNode(node) {
     if (!node) return null;
     const attrs = {};
@@ -3365,7 +3371,9 @@
           readyState: document.readyState, focused: document.hasFocus() },
         signals: { composer: diagnosticAncestry(input), composerRoot: diagnosticAncestry(root),
           workMode: isWorkComposer(input), workTerminal: Boolean(getCurrentWorkCompletion()),
-          lengthNotice: Boolean(limitNotice), lengthButton: Boolean(limitNotice?.button), projectRouteVerified: Boolean(projectFromConversationPath(location.pathname)),
+          lengthNotice: Boolean(limitNotice), lengthButton: Boolean(limitNotice?.button),
+          lengthNativeAlert: Boolean(limitNotice?.node?.closest("aside[role='alert']")),
+          projectRouteVerified: Boolean(projectFromConversationPath(location.pathname)),
           draftPresent: Boolean(normalizeText(getComposerText())), send: diagnosticAncestry(getSendButton(true)),
           voice: diagnosticAncestry(getIdleVoiceButton()), stop: diagnosticAncestry(getNativeStopButton()),
           streaming: diagnosticAncestry(getStreamingIndicator()), activeWork: diagnosticAncestry(getActiveWorkIndicator()),

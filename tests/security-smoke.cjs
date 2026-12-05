@@ -194,6 +194,68 @@ async function runChecks(read, URLCtor = URL) {
   check("unrelated new-chat button is not paired",detectLimit({shell:true,unrelated:true})===null);
   check("rollover diagnostics report notice and project without prompt",content.includes("lengthNotice: Boolean(limitNotice)")&&content.includes("handoffConfigured: Boolean(state.newConversationMessage.trim())")&&content.includes("rolloverBlock: state.rolloverBlock"));
   check("rollover transfer checks real lease expiry",content.includes('locks.some(lock=>lock.expiresAt<=Date.now()+1000)'));
+  // Sanitized structure from the actual 2026-12-05 maximum-length HTML:
+  // sibling in_progress turn, native aside[role=alert], three nested text
+  // wrappers, and an action row. No conversation text or identifiers.
+  function actualAlertFixture({role="alert",quoted=false,disabled=false,compact=false,hidden=false,button=true,sidebar=false}={}) {
+    // Tag-aware fixture: unlike the older flat mock, closest() really
+    // traverses the ancestor chain and honors aside:not([role='alert']).
+    function element(tag,attrs={},children=[],value="") {
+      const node={tag,attrs,children,parentElement:null,disabled:attrs.disabled===true,visible:!attrs.hidden,
+        get textContent(){return value+children.map(c=>c.textContent).join("");},
+        getAttribute(k){return Object.hasOwn(attrs,k)?String(attrs[k]):null;},
+        matches(selectors){return selectors.split(",").some(raw=>{
+          let sel=raw.trim();
+          const not=sel.match(/:not\(([^)]+)\)$/);
+          if(not){if(this.matches(not[1]))return false;sel=sel.slice(0,not.index);}
+          const name=sel.match(/^[a-z][a-z0-9-]*/i);
+          if(name&&name[0]!==tag)return false;
+          if(name)sel=sel.slice(name[0].length);
+          const parts=[...sel.matchAll(/\[([\w-]+)(?:='([^']*)')?\]/g)];
+          if(sel.replace(/\[([\w-]+)(?:='([^']*)')?\]/g,""))return false;
+          return Boolean(name||parts.length)&&parts.every(([,k,v])=>Object.hasOwn(attrs,k)&&(v===undefined||String(attrs[k])===v));
+        });},
+        closest(s){for(let n=this;n;n=n.parentElement)if(n.matches(s))return n;return null;},
+        querySelectorAll(s){return children.flatMap(c=>[...(c.matches(s)?[c]:[]),...c.querySelectorAll(s)]);},
+        contains(other){for(let n=other;n;n=n.parentElement)if(n===this)return true;return false;},
+        clicks:0,click(){this.clicks++;}
+      };
+      children.forEach(c=>c.parentElement=node);return node;
+    }
+    const leaf=element("div",{},[],noticeText);
+    const action=element("button",{type:"button",disabled},[],"Start new chat");
+    const rowChildren=[element("div",{},[element("div",{},[leaf])]),...(button?[element("div",{},[action])]:[])];
+    const alert=element("aside",{role,hidden},compact?[leaf,...(button?[action]:[])]:[element("div",{},[element("div",{},rowChildren)])]);
+    const turn=element("div",{"data-talvt-turn-state":"in_progress"},[element("div",{"data-chatgpt-assistant-response":"","data-final-response":""})]);
+    const wrapper=element("div",quoted?{"data-markdown-text-style":"assistant-message"}:{},[turn,alert]);
+    const main=element("main",{},[sidebar?element("aside",{},[wrapper]):wrapper]);
+    const body=element("body",{},[main]);
+    const doc={body,querySelectorAll:s=>body.querySelectorAll(s)};
+    const visible=n=>{for(let x=n;x;x=x.parentElement)if(!x.visible)return false;return true;};
+    const funcs=new Function("document","isVisible","isCqsUi",limitSource+";return {findConversationLimitNotice,throwIfConversationLimit,ConversationLimitError};")(doc,visible,()=>false);
+    return {doc,action,leaf,alert,turn,funcs};
+  }
+  const actualAlert=actualAlertFixture();
+  check("actual native aside alert with sibling in_progress turn is detected",actualAlert.funcs.findConversationLimitNotice()?.button===actualAlert.action);
+  check("compact native aside alert is detected",Boolean(actualAlertFixture({compact:true}).funcs.findConversationLimitNotice()?.button));
+  check("actual native aside text-only alert is detected",actualAlertFixture({button:false}).funcs.findConversationLimitNotice()?.button===null);
+  check("ordinary aside is still excluded",actualAlertFixture({role:"complementary"}).funcs.findConversationLimitNotice()===null);
+  check("alert nested within ordinary sidebar is excluded",actualAlertFixture({sidebar:true}).funcs.findConversationLimitNotice()===null);
+  check("alert quoted within assistant markdown is excluded",actualAlertFixture({quoted:true}).funcs.findConversationLimitNotice()===null);
+  check("hidden native alert cannot authorize navigation",actualAlertFixture({hidden:true}).funcs.findConversationLimitNotice()===null);
+  check("disabled native Start new chat cannot be clicked",actualAlertFixture({disabled:true}).funcs.findConversationLimitNotice()?.button===null);
+  let caughtNative=false;
+  try {actualAlert.funcs.throwIfConversationLimit();} catch(error) {caughtNative=error instanceof actualAlert.funcs.ConversationLimitError;}
+  check("actual alert throws length exception rather than waiting for completion",caughtNative);
+  const waitFinish=new Function("state","getScopeKeyForLocation","getLastAssistantSignature","throwIfConversationLimit",extract(content,"  async function waitForResponseFinished(","  async function sendScheduledText(")+";return waitForResponseFinished;")({activeRunScope:"conversation:fixture",abort:false},()=>"conversation:fixture",()=>"",actualAlert.funcs.throwIfConversationLimit);
+  let escapedWait=false;
+  try {await waitFinish({},1000);} catch(error) {escapedWait=error instanceof actualAlert.funcs.ConversationLimitError;}
+  check("after-send wait exits immediately on actual native alert",escapedWait);
+  const navState={rolloverId:"fixture",rolloverJournal:{id:"fixture",sourcePath:"/g/g-p-test/c/abcdefgh"},rolloverNavigationAt:0,rolloverBlock:""};
+  const nav=new Function("state","location","normalizeText","getComposerText","hasBusyEvidence","findConversationLimitNotice",extract(content,"  function navigateConversationRollover(","  async function recoverConversationRollover(")+";return navigateConversationRollover;")(navState,{pathname:navState.rolloverJournal.sourcePath},v=>v,()=>"",()=>false,actualAlert.funcs.findConversationLimitNotice);
+  nav();
+  check("persisted transfer journal leads to actual native Start new chat click",actualAlert.action.clicks===1&&navState.rolloverNavigationAt>0);
+  check("diagnostics include native alert type without message text",content.includes('lengthNativeAlert: Boolean(limitNotice?.node?.closest("aside[role=\'alert\']"))')&&content.includes('alerts: "[role=\'alert\']"'));
   // Work report: native accepted-prompt turn is complete; no assistant body.
   const workSource=extract(content,"  function isWorkComposer(","  function getAssistantCompletionControl(");
   function workFixture({label="Work with ChatGPT",status="complete",newer=false,approval=false,wrongTimeline=false,hidden=false}={}) {
