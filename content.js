@@ -591,7 +591,9 @@
       renderUi();
       void refreshScheduledItems();
 
-      if (previousQueueCount > 0) {
+      if (previousQueueCount > 0 && state.rolloverJournal?.id) {
+        showToast("Queue transfer pending. Original queue preserved; use Recover queue if needed.",{duration:5200});
+      } else if (previousQueueCount > 0) {
         showToast(tr("原佇列已保留在原本的 ChatGPT 聊天室，不會在目前聊天室送出。", "The original queue was kept in its ChatGPT conversation and will not send in the current conversation."), { duration: 5200 });
       }
       if (state.queue.length && !state.pausedReason) setTimeout(requestAutoRun, 650);
@@ -2018,6 +2020,7 @@
       <div class="cqs-preview-actions" aria-label="${tr("佇列操作", "Queue actions")}">
         <button type="button" data-cqs-action="continue" hidden>${tr("繼續", "Resume")}</button>
         <button type="button" data-cqs-action="stop" aria-label="${tr("停止佇列發送", "Stop queue sending")}" hidden>${tr("停止", "Stop")}</button>
+        <button type="button" data-cqs-action="recover-rollover" hidden>Recover queue</button>
         <button type="button" data-cqs-action="open-manager">${tr("管理", "Manage")}</button>
       </div>
     `;
@@ -2084,6 +2087,8 @@
           <div class="cqs-queue-start-buttons">
             <button type="button" data-cqs-action="save-rollover-message">${tr("儲存", "Save")}</button>
             <button type="button" data-cqs-action="cancel-rollover" hidden>${tr("取消轉移", "Cancel transfer")}</button>
+            <button type="button" data-cqs-action="recover-rollover" hidden>Recover queue</button>
+            <button type="button" data-cqs-action="return-rollover-source" hidden>Original chat</button>
           </div>
           <div class="cqs-queue-start-status" data-cqs-rollover-status></div>
         </div>
@@ -2467,7 +2472,8 @@
 
     const hasQueue = state.queue.length > 0;
     const hasScheduled = state.scheduleItems.length > 0;
-    const hasPending = hasQueue || hasScheduled || state.queueStartAt > 0;
+    const transferPending=Boolean(state.rolloverJournal?.id || state.rolloverId);
+    const hasPending = hasQueue || hasScheduled || state.queueStartAt > 0 || transferPending;
     bar.classList.toggle("cqs-empty", !hasPending);
     bar.classList.toggle("cqs-running", state.running);
     bar.hidden = !hasPending;
@@ -2507,6 +2513,8 @@
           ? tr("等待自動接續：{preview}", "Waiting to continue automatically: {preview}", { preview: shorten(state.queue[0]?.text || "") })
           : tr("已加入，會自動接續：{preview}", "Queued and will continue automatically: {preview}", { preview: shorten(state.queue[0]?.text || "") }));
       }
+    } else if (transferPending) {
+      setTextIfChanged(preview,"Original queue preserved — recover pending handoff" + (state.rolloverBlock?" ["+state.rolloverBlock+"]":""));
     } else if (state.queueStartAt > 0) {
       setTextIfChanged(preview, tr("預定 {time} 開始，等待加入訊息", "Queue starts at {time}; add messages", { time: formatScheduledDisplay(state.queueStartAt) }));
     } else if (hasScheduled) {
@@ -2552,6 +2560,12 @@
       if (remainingSends>state.queue.length) setTextIfChanged(managerCount,managerCount.textContent+" · "+remainingSends+" sends remaining");
     }
 
+    for (const root of [bar,manager]) {
+      for (const btn of root.querySelectorAll("[data-cqs-action='recover-rollover'],[data-cqs-action='return-rollover-source']")) {
+        btn.hidden=!state.rolloverJournal?.id;
+        btn.disabled=state.running||Boolean(state.runPromise)||state.scopeSwitching||state.queueStartEditing||state.rolloverRecovering||state.scheduledSendActive||state.storageFault;
+      }
+    }
     renderQueueStart(manager);
     renderRolloverSettings(manager);
     manager.hidden = !state.managerOpen;
@@ -2600,6 +2614,10 @@
     if (!actionEl) return;
     const action = actionEl.dataset.cqsAction;
 
+    if (action === "recover-rollover" || action === "return-rollover-source") {
+      await openRolloverProject(true,action==="return-rollover-source");
+      return;
+    }
     if (action === "save-rollover-message" || action === "cancel-rollover") {
       await changeRolloverSettings(action, actionEl.closest("#cqs-manager"));
       return;
@@ -2769,12 +2787,12 @@
   }
 
   function requestAutoRun() {
-    if (state.userStopped || state.rolloverId || state.rolloverRecovering || state.storageFault || state.pausedReason || state.autoRunArmed || state.runPromise || state.queue.some(item => item.status === "uncertain") || !state.queue.length || state.running || state.scheduledSendActive || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
+    if ((state.rolloverJournal?.id && isDraftScope(state.scopeKey)) || state.userStopped || state.rolloverId || state.rolloverRecovering || state.storageFault || state.pausedReason || state.autoRunArmed || state.runPromise || state.queue.some(item => item.status === "uncertain") || !state.queue.length || state.running || state.scheduledSendActive || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
     if (state.leaseRetryAt > Date.now()) return;
     state.autoRunArmed = true;
     renderUi();
     setTimeout(() => {
-      if (state.autoRunArmed && !state.userStopped && !state.rolloverId && !state.rolloverRecovering && !state.pausedReason && !state.running && !state.runPromise && state.queue.length && !state.scopeSwitching && !state.queueStartEditing && !queueStartPending()) {
+      if (state.autoRunArmed && !(state.rolloverJournal?.id && isDraftScope(state.scopeKey)) && !state.userStopped && !state.rolloverId && !state.rolloverRecovering && !state.pausedReason && !state.running && !state.runPromise && state.queue.length && !state.scopeSwitching && !state.queueStartEditing && !queueStartPending()) {
         state.autoRunArmed = false;
         const promise = startQueue();
         state.runPromise = promise;
@@ -2796,6 +2814,7 @@
 
   function queueScopeReadyForInput() {
     return state.initialized
+      && !(state.rolloverJournal?.id && isDraftScope(state.scopeKey))
       && !state.rolloverId && !state.rolloverRecovering
       && !state.storageFault
       && !state.scopeSwitching
@@ -3012,13 +3031,48 @@
     if (findConversationLimitNotice()) throw new ConversationLimitError();
   }
 
+  function projectSegment(path) {
+    return /^\/g\/(g-p-[A-Za-z0-9_-]+)(?:\/|$)/.exec(String(path||""))?.[1] || "";
+  }
+
+  function canonicalProjectId(segment) {
+    // ChatGPT project links may append a display-name slug to the ID.
+    // Normalize only a complete 32-hex ID or UUID, never arbitrary prefixes.
+    const m=/^(g-p-(?:[a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}))(?:-[A-Za-z0-9_-]+)?$/i.exec(String(segment||""));
+    return m ? m[1].toLowerCase() : String(segment||"");
+  }
+
+  function sameProject(a,b) {
+    return Boolean(a && b && canonicalProjectId(a)===canonicalProjectId(b));
+  }
+
   function projectFromConversationPath(path) {
     const m = /^\/g\/(g-p-[A-Za-z0-9_-]+)(?:\/[^/]+)?\/c\/([A-Za-z0-9_-]{8,})\/?$/.exec(String(path || ""));
     return m ? m[1] : "";
   }
 
   function isVerifiedProjectDraft(path, project) {
-    return Boolean(project && ["/g/" + project, "/g/" + project + "/", "/g/" + project + "/project", "/g/" + project + "/project/"].includes(path));
+    const m=/^\/g\/(g-p-[A-Za-z0-9_-]+)(?:\/project)?\/?$/.exec(String(path||""));
+    return Boolean(m && sameProject(m[1],project));
+  }
+
+  function validRolloverJournal(journal) {
+    if (!journal?.id || !Number.isFinite(journal.createdAt)) return false;
+    const m=/^\/g\/(g-p-[A-Za-z0-9_-]+)(?:\/[^/]+)?\/c\/([A-Za-z0-9_-]{8,})\/?$/.exec(String(journal.sourcePath||""));
+    return Boolean(m && sameProject(m[1],journal.project) && journal.scope==="conversation:"+m[2]);
+  }
+
+  function rolloverProjectPath(journal) {
+    return validRolloverJournal(journal) ? "/g/"+projectSegment(journal.sourcePath)+"/project" : "";
+  }
+
+  function canFallbackToProject(journal,path,now=Date.now()) {
+    const segment=projectSegment(path);
+    return Boolean(validRolloverJournal(journal) && journal.navigationIntent===true && !journal.fallbackAt
+      && now-journal.createdAt>=0 && now-journal.createdAt<=10*60*1000
+      && path!==journal.sourcePath && !/\/c\/[A-Za-z0-9_-]{8,}(?:\/|$)/.test(path)
+      && !isVerifiedProjectDraft(path,journal.project)
+      && (sameProject(segment,journal.project) || (!segment && path==="/")));
   }
 
   function rolloverJournalKey() { return "cqs_rollover_tab_v1:" + state.tabId; }
@@ -3058,8 +3112,8 @@
     const cancel = manager.querySelector("[data-cqs-action='cancel-rollover']");
     cancel.hidden = !state.rolloverId;
     cancel.disabled = state.running || state.rolloverRecovering || state.storageFault;
-    setTextIfChanged(manager.querySelector("[data-cqs-rollover-status]"), state.rolloverId
-      ? "Transfer pending: open a fresh chat in the same verified project, or cancel." + (state.rolloverBlock ? " [" + state.rolloverBlock + "]" : "")
+    setTextIfChanged(manager.querySelector("[data-cqs-rollover-status]"), (state.rolloverId || state.rolloverJournal?.id)
+      ? "Original queue preserved; Recover queue opens the verified project. Original chat returns to the source." + (state.rolloverBlock ? " [" + state.rolloverBlock + "]" : "")
       : state.newConversationMessage ? "Enabled for this queue; only conversation length errors trigger continuation." : "Disabled. Save a handoff message to enable.");
   }
 
@@ -3126,13 +3180,13 @@
     if (state.tabId < 0) return blockRollover("tab-unavailable");
     if (!state.newConversationMessage.trim()) return blockRollover("handoff-missing");
     if (state.abort || state.storageFault || getScopeKeyForLocation() !== scope) return blockRollover("source-state-changed");
-    if (state.rolloverId) return blockRollover("transfer-already-pending");
+    if (state.rolloverId || state.rolloverJournal?.id) return blockRollover("transfer-already-pending");
     if (state.queue.some(item => item.kind === "rollover")) return blockRollover("handoff-already-pending");
     if (hasBusyEvidence()) return blockRollover("source-busy");
     if (normalizeText(getComposerText())) return blockRollover("source-draft");
     state.rolloverBlock = "";
     const id = uid();
-    const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now()};
+    const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now(), navigationIntent:true};
     state.rolloverId = id;
     if (!(await storageSet(state,scope))) return false;
     if (!(await storageWriteKey(rolloverJournalKey(),journal))) return false;
@@ -3189,11 +3243,11 @@
   async function recoverConversationRollover(targetScope) {
     const journal = state.rolloverJournal;
     if (!journal?.id || state.rolloverRecovering || state.storageFault || !firefoxApi?.storage?.local) return false;
+    if (!validRolloverJournal(journal)) return blockRollover("invalid-transfer-journal");
     if (Date.now()-journal.createdAt > 10*60*1000) return blockRollover("transfer-expired");
     if (!isDraftScope(targetScope) || targetScope !== getScopeKeyForLocation()) return false;
     if (!isVerifiedProjectDraft(location.pathname,journal.project)
-      || projectFromConversationPath(journal.sourcePath)!==journal.project
-      || journal.scope!=="conversation:"+getConversationId(journal.sourcePath)) return blockRollover("target-project-unverified");
+      || !validRolloverJournal(journal)) return blockRollover("target-project-unverified");
     if (!getComposerInput()) return blockRollover("target-composer-missing");
     if (normalizeText(getComposerText()) || hasBusyEvidence() || getConversationTurns().length) return blockRollover("target-not-empty");
     state.rolloverRecovering = true;
@@ -3238,7 +3292,7 @@
   }
 
   async function checkRolloverRecovery() {
-    if (!state.initialized || state.scopeSwitching || state.running || state.runPromise || !state.rolloverJournal?.id) return;
+    if (!state.initialized || state.scopeSwitching || state.running || state.runPromise || state.queueStartEditing || state.scheduledSendActive || state.rolloverRecovering || !state.rolloverJournal?.id) return;
     if (state.scopeKey !== getScopeKeyForLocation()) return;
     if (state.rolloverId && state.rolloverJournal.id===state.rolloverId && location.pathname===state.rolloverJournal.sourcePath) {
       // A text-only warning can gain its native button later. Retry navigation
@@ -3246,7 +3300,64 @@
       if (!state.rolloverNavigationAt && findConversationLimitNotice()?.button) navigateConversationRollover();
       return;
     }
-    if (await recoverConversationRollover(state.scopeKey)) requestAutoRun();
+    if (await recoverConversationRollover(state.scopeKey)) {requestAutoRun();return;}
+    // A SPA transition may expose the new URL before unmounting the old
+    // transcript. Wait for a genuinely empty composer and draft. If the
+    // native control landed on a generic home/same-project intermediate
+    // route, use the verified original project's landing page exactly once.
+    if (canFallbackToProject(state.rolloverJournal,location.pathname) && isDraftScope(state.scopeKey)
+      && !state.queue.length && !state.queueStartAt && !state.newConversationMessage && !state.scheduleItems.length
+      && rolloverDraftReady()) {
+      await openRolloverProject(false);
+    }
+  }
+
+  function rolloverDraftReady() {
+    return Boolean(getComposerInput() && !normalizeText(getComposerText()) && !hasBusyEvidence()
+      && !getActiveDictationControl() && !getTranscriptionIndicator() && !getConversationTurns().length);
+  }
+
+  // Explicit recovery also works for legacy/expired journals. Never merge
+  // into an existing conversation or overwrite a destination draft queue.
+  async function openRolloverProject(manual,returnToSource=false) {
+    if (state.storageFault || state.running || state.runPromise || state.scopeSwitching || state.queueStartEditing
+      || state.rolloverRecovering || state.scheduledSendActive || !validRolloverJournal(state.rolloverJournal)
+      || getScopeKeyForLocation()!==state.scopeKey || normalizeText(getComposerText()) || hasBusyEvidence()
+      || getActiveDictationControl() || getTranscriptionIndicator()) {
+      if (manual) showToast("Stop the current queue and wait for ChatGPT to become idle before recovering.");
+      return;
+    }
+    const journal=state.rolloverJournal, scope=state.scopeKey, path=location.pathname;
+    if (isDraftScope(scope) && (state.queue.length || state.queueStartAt || state.newConversationMessage || state.scheduleItems.length)) {
+      if (manual) showToast("This draft already has queue data. Finish or preserve it in a conversation before recovering the original queue.");
+      return;
+    }
+    state.rolloverRecovering=true;
+    try {
+      await state.pendingPersist;
+      const stored=await storageReadKey(rolloverJournalKey());
+      const source=await storageGet(journal.scope);
+      if (!validRolloverJournal(stored) || stored.id!==journal.id || !source || source.rolloverId!==journal.id
+        || source.pausedReason!=="error" || !Array.isArray(source.queue) || !String(source.newConversationMessage||"").trim()) {
+        blockRollover("source-plan-invalid");return;
+      }
+      if (getScopeKeyForLocation()!==scope || location.pathname!==path || state.running || state.storageFault
+        || normalizeText(getComposerText()) || hasBusyEvidence() || getActiveDictationControl() || getTranscriptionIndicator()) return;
+      if (!manual && (!canFallbackToProject(stored,path) || !rolloverDraftReady())) return;
+      if (manual && !returnToSource && isVerifiedProjectDraft(path,stored.project) && rolloverDraftReady()) {
+        const refreshed={...stored,createdAt:Date.now(),navigationIntent:true,fallbackAt:0};
+        if (await storageWriteKey(rolloverJournalKey(),refreshed)) state.rolloverJournal=refreshed;
+        return;
+      }
+      const next={...stored,...(manual?{createdAt:Date.now(),navigationIntent:true}:{}),fallbackAt:Date.now()};
+      if (!(await storageWriteKey(rolloverJournalKey(),next))) return;
+      state.rolloverJournal=next;
+      location.assign(returnToSource?stored.sourcePath:rolloverProjectPath(stored));
+    } finally {
+      state.rolloverRecovering=false;
+      renderUi();
+      if (manual && !returnToSource && isVerifiedProjectDraft(location.pathname,journal.project)) setTimeout(checkRolloverRecovery,300);
+    }
   }
 
   class QueueAbortError extends Error {
@@ -3373,6 +3484,9 @@
           workMode: isWorkComposer(input), workTerminal: Boolean(getCurrentWorkCompletion()),
           lengthNotice: Boolean(limitNotice), lengthButton: Boolean(limitNotice?.button),
           lengthNativeAlert: Boolean(limitNotice?.node?.closest("aside[role='alert']")),
+          rolloverDraftRouteVerified: Boolean(state.rolloverJournal?.id && isVerifiedProjectDraft(location.pathname,state.rolloverJournal.project)),
+          rolloverSameProject: Boolean(state.rolloverJournal?.id && sameProject(projectSegment(location.pathname),state.rolloverJournal.project)),
+          rolloverGenericHome: location.pathname==="/",
           projectRouteVerified: Boolean(projectFromConversationPath(location.pathname)),
           draftPresent: Boolean(normalizeText(getComposerText())), send: diagnosticAncestry(getSendButton(true)),
           voice: diagnosticAncestry(getIdleVoiceButton()), stop: diagnosticAncestry(getNativeStopButton()),
@@ -3620,7 +3734,7 @@
     if (getScopeKeyForLocation() !== scopeKey || state.scopeKey !== scopeKey) {
       return { ok: false, message: tr("目標分頁已切換到其他聊天室，為避免誤送已取消本次發送。", "The target tab switched to another conversation, so the scheduled send was canceled to prevent a mis-send.") };
     }
-    if (state.running || state.scheduledSendActive || state.rolloverId || state.rolloverRecovering) {
+    if (state.running || state.scheduledSendActive || state.rolloverId || state.rolloverRecovering || (state.rolloverJournal?.id && isDraftScope(scopeKey))) {
       return { ok: false, message: tr("目標聊天室目前正在執行其他佇列或定時發送。", "The target conversation is already running another queue or scheduled send.") };
     }
 
@@ -3631,7 +3745,7 @@
       await waitFor(() => getComposerInput(), 10000, tr("找不到 ChatGPT 輸入框。", "The ChatGPT composer could not be found."), 200);
       await waitUntilReadyBeforeSend(15000);
 
-      if (state.running || state.rolloverId || state.rolloverRecovering || getScopeKeyForLocation() !== scopeKey) {
+      if (state.running || state.rolloverId || state.rolloverRecovering || (state.rolloverJournal?.id && isDraftScope(scopeKey)) || getScopeKeyForLocation() !== scopeKey) {
         return { ok: false, message: tr("聊天室狀態在發送前發生變化，為避免誤送已取消。", "The conversation state changed before sending, so the scheduled send was canceled.") };
       }
 
@@ -3753,7 +3867,7 @@
   }
 
   async function startQueue() {
-    if (state.userStopped || state.rolloverId || state.rolloverRecovering || state.storageFault || state.pausedReason || state.running || state.scheduledSendActive || state.queue.length === 0 || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
+    if ((state.rolloverJournal?.id && isDraftScope(state.scopeKey)) || state.userStopped || state.rolloverId || state.rolloverRecovering || state.storageFault || state.pausedReason || state.running || state.scheduledSendActive || state.queue.length === 0 || state.scopeSwitching || state.queueStartEditing || queueStartPending()) return;
 
     const runScope = state.scopeKey;
     if (!runScope || getScopeKeyForLocation() !== runScope) {

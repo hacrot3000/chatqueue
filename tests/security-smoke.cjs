@@ -153,7 +153,7 @@ async function runChecks(read, URLCtor = URL) {
   check("cancel schedule pauses instead of sending immediately",content.includes('action === "cancel-queue-start"')&&content.includes('if (state.queue.length && !state.pausedReason) state.pausedReason = "stopped";'));
 
   const rolloverHelpers=extract(content,"  function projectFromConversationPath(","  function renderRolloverSettings(");
-  const rollover=new Function("normalizeRepeatRemaining",rolloverHelpers+";return {projectFromConversationPath,isVerifiedProjectDraft,planRollover};")(repeats.normalizeRepeatRemaining);
+  const rollover=new Function("normalizeRepeatRemaining",rolloverHelpers+";return {projectFromConversationPath,isVerifiedProjectDraft,planRollover,validRolloverJournal,rolloverProjectPath,canFallbackToProject};")(repeats.normalizeRepeatRemaining);
   check("project route is exact",rollover.projectFromConversationPath("/g/g-p-test/c/abcdefgh")==="g-p-test"&&!rollover.projectFromConversationPath("/c/abcdefgh"));
   check("never transfer across project or into existing chat",rollover.isVerifiedProjectDraft("/g/g-p-test/project","g-p-test")&&!rollover.isVerifiedProjectDraft("/g/g-p-other/project","g-p-test")&&!rollover.isVerifiedProjectDraft("/g/g-p-test/c/abcdefgh","g-p-test"));
   const savedRollover={rolloverId:"fixture",pausedReason:"error",newConversationMessage:"handoff",queue:[{id:"a",text:"old",status:"awaiting-response"},{id:"b",text:"next",status:"pending"},{id:"c",text:"later",status:"pending"}]};
@@ -360,6 +360,22 @@ async function runChecks(read, URLCtor = URL) {
   check("durable repeat field round trips",serializer({queue:[{id:"r",text:"continue",repeatRemaining:100}]},"conversation:fixture").queue[0].repeatRemaining===100);
   check("repeat edit controls require trusted interaction and save without explicit Save",content.includes('if (!event.isTrusted) return;\n      const input=event.target.closest("[data-cqs-repeat-input]")')&&content.includes('await changeItemRepeat(getItemIdFromAction(actionEl)')&&content.includes('type:"CQS_QUEUE_LEASE_SAVE",scopeKey:scope,token:state.leaseToken,snapshot:serializeQueueState(state,scope)'));
   check("completion persists decrement before next attempt",content.includes('consumeCompletedRepeat(state.queue,current.id);')&&content.includes('if (!(await storageSet(state))) throw new Error("Completed repetition could not be saved; queue paused")'));
+  const projectId="g-p-0123456789abcdef0123456789abcdef";
+  const transferJournal={id:"t",scope:"conversation:abcdefgh",project:projectId+"-old-name",sourcePath:"/g/"+projectId+"-old-name/c/abcdefgh",createdAt:Date.now(),navigationIntent:true};
+  check("project draft verifies stable ID across slug changes",rollover.isVerifiedProjectDraft("/g/"+projectId+"-new-name/project",transferJournal.project));
+  check("project draft verifies stable ID without slug",rollover.isVerifiedProjectDraft("/g/"+projectId+"/project",transferJournal.project));
+  check("similar project prefix is not trusted",!rollover.isVerifiedProjectDraft("/g/"+projectId.slice(0,-1)+"0/project",transferJournal.project));
+  check("existing conversation never treated as blank project draft",!rollover.isVerifiedProjectDraft("/g/"+projectId+"/c/abcdefgh",transferJournal.project));
+  check("fallback route derived only from recorded source",rollover.rolloverProjectPath(transferJournal)==="/g/"+projectId+"-old-name/project");
+  check("invalid journal cannot redirect",!rollover.rolloverProjectPath({...transferJournal,sourcePath:"/c/abcdefgh"}));
+  check("native navigation generic home can recover into original project",rollover.canFallbackToProject(transferJournal,"/"));
+  check("same project intermediate route can recover",rollover.canFallbackToProject(transferJournal,"/g/"+projectId+"/new"));
+  check("other project or existing conversation cannot redirect automatically",!rollover.canFallbackToProject(transferJournal,"/g/g-p-other/project")&&!rollover.canFallbackToProject(transferJournal,"/g/"+projectId+"/c/abcdefgh"));
+  check("fallback is once only and legacy journal requires explicit recovery",!rollover.canFallbackToProject({...transferJournal,fallbackAt:Date.now()},"/")&&!rollover.canFallbackToProject({...transferJournal,navigationIntent:false},"/"));
+  check("expired journal remains valid for manual recovery but not auto redirect",rollover.validRolloverJournal({...transferJournal,createdAt:Date.now()-700000})&&!rollover.canFallbackToProject({...transferJournal,createdAt:Date.now()-700000},"/"));
+  check("pending journal keeps empty destination queue bar visible",content.includes("|| transferPending;")&&content.includes('data-cqs-action="recover-rollover"'));
+  check("pending transfer draft blocks new auto-run and input",content.includes("(state.rolloverJournal?.id && isDraftScope(state.scopeKey)) || state.userStopped")&&content.includes("&& !(state.rolloverJournal?.id && isDraftScope(state.scopeKey))"));
+  check("recovery action rereads source journal and preserves nonempty target",content.includes("source.rolloverId!==journal.id")&&content.includes("This draft already has queue data."));
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;
