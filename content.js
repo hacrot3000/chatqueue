@@ -772,7 +772,7 @@
     if (!input) return null;
     // Prefer the native form containing this editor. A newly mounted
     // project draft may have no surface ancestor, or a sibling Send control.
-    const root = input.closest?.("form[data-chatgpt-composer]") || getComposerContainer(input) || input.closest?.("form");
+    const root = input.closest?.("form[data-chatgpt-composer],form[data-thread-find-composer]") || getComposerContainer(input) || input.closest?.("form");
     if (!root) return null;
     const selectors = [
       "button[data-composer-send='true']",
@@ -802,7 +802,7 @@
     if (unique.length) return readyOnly ? unique.find(btn=>!isDisabled(btn)) || null : unique[0];
     // Native form submit is a locale-independent fallback. Never select a
     // generic page button or guess among multiple submit controls.
-    if (root.matches?.("form[data-chatgpt-composer]") && normalizeText(getComposerText())) {
+    if (root.matches?.("form[data-chatgpt-composer],form[data-thread-find-composer]") && normalizeText(getComposerText())) {
       const submits=[...root.querySelectorAll("button[type='submit']")].filter(eligible);
       if (submits.length===1 && (!readyOnly || !isDisabled(submits[0]))) return submits[0];
     }
@@ -4237,7 +4237,7 @@
   }
 
   function safeFailureCode(value) {
-    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete|background-unavailable|runtime-disconnected|lease-storage-unavailable|lease-migration-wait|owned-by-another-tab|invalid-context|lease-lost|target-owned|lease-invalid-reply|lease-timeout|native-response-error|native-retry-exhausted|native-retry-click|reasoning-high-unavailable|scope-migration-wait)$/.test(String(value || "")) ? String(value) : "";
+    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete|background-unavailable|runtime-disconnected|lease-storage-unavailable|lease-migration-wait|owned-by-another-tab|invalid-context|lease-lost|target-owned|lease-invalid-reply|lease-timeout|native-response-error|native-retry-exhausted|native-retry-click|reasoning-high-unavailable|scope-migration-wait|prepared-composer-wait|send-control-disabled|send-control-missing)$/.test(String(value || "")) ? String(value) : "";
   }
 
   function classifyQueueError(error, reason, storageFault = false) {
@@ -4289,7 +4289,7 @@
     retryControls: "button[aria-label*='Retry' i],button[aria-label*='Try again' i],button[title*='Retry' i],button[data-testid*='retry' i],[role='button'][aria-label*='Retry' i]",
     workControls: "[data-request-input-activity-root] [role='dialog'],[data-request-input-activity-root] [role='alertdialog'],[data-request-input-activity-root] [aria-busy='true'],[data-request-input-activity-root] [data-status='running']"
   });
-  const diagnosticSafeValues = /^(?:true|false|open|closed|idle|loading|pending|running|in_progress|completed|complete|done|failed|cancelled|canceled|user|assistant|system|tool|user-message|assistant-message|exclude|include|group|status|alert|button|textbox|progressbar|article|main|polite|assertive|off|on|default|single-line|multi-line|Retry|Try again|Retry response|Retry generation|retry-button|retry-response-button|retry-generation-button|retry-error-button|error-retry-button|retry-turn-action-button|Copy|Copy message|Copy response|Copy code|Good response|Bad response|Thumbs up|Thumbs down|Start Voice|Dictate|Stop generating|Stop response|Send prompt|Send message|Ask ChatGPT|Work with ChatGPT|multiline|composer-submit-button|composer-send-button|send-button|stop-button|composer-stop-button|copy-turn-action-button|copy-response-button|good-response-turn-action-button|bad-response-turn-action-button)$/i;
+  const diagnosticSafeValues = /^(?:true|false|open|closed|idle|loading|pending|running|in_progress|completed|complete|done|failed|cancelled|canceled|user|assistant|system|tool|user-message|assistant-message|exclude|include|group|status|alert|button|textbox|progressbar|article|main|polite|assertive|off|on|default|single-line|multi-line|Retry|Try again|Retry response|Retry generation|retry-button|retry-response-button|retry-generation-button|retry-error-button|error-retry-button|retry-turn-action-button|Copy|Copy message|Copy response|Copy code|Good response|Bad response|Thumbs up|Thumbs down|Start Voice|Dictate|Stop|Stop generating|Stop response|Stop work|Stop task|Send|Submit|submit|reset|Send prompt|Send message|Ask ChatGPT|Work with ChatGPT|multiline|composer-submit-button|composer-send-button|send-button|stop-button|composer-stop-button|copy-turn-action-button|copy-response-button|good-response-turn-action-button|bad-response-turn-action-button)$/i;
   function diagnosticNode(node) {
     if (!node) return null;
     const attrs = {};
@@ -4299,7 +4299,7 @@
     }
     // Only known structural class tokens; arbitrary class strings may contain IDs.
     const classes = [...(node.classList || [])].filter(c => /^(?:ProseMirror|result-streaming|group\/activity-header|button-icon|markdown|sr-only|hidden|contents|flex|grid|relative|absolute|truncate|animate-[a-z-]+|shimmer[a-z-]*)$/.test(c)).slice(0, 20);
-    return { tag: node.tagName, attrs, classes, visible: isVisible(node) };
+    return { tag: node.tagName, attrs, classes, visible: isVisible(node), disabled: Boolean(node.disabled || node.getAttribute?.("aria-disabled")==="true") };
   }
   function diagnosticAncestry(node) {
     const chain = [];
@@ -4356,6 +4356,7 @@
           rolloverGenericHome: location.pathname==="/",
           projectRouteVerified: Boolean(projectFromConversationPath(location.pathname)),
           draftPresent: Boolean(normalizeText(getComposerText())), send: diagnosticAncestry(getSendButton(true)),
+          sendIncludingDisabled: diagnosticAncestry(getSendButton(false)),
           voice: diagnosticAncestry(getIdleVoiceButton()), stop: diagnosticAncestry(getNativeStopButton()),
           streaming: diagnosticAncestry(getStreamingIndicator()), activeWork: diagnosticAncestry(getActiveWorkIndicator()),
           completion: diagnosticAncestry(getAssistantCompletionControl()), nativeRetry: diagnosticAncestry(findErrorRetryButton()),
@@ -4373,7 +4374,7 @@
       // Dedicated extension storage only, no webpage localStorage fallback.
       try {
         const storage = (firefoxApi || chromeApi)?.storage?.local;
-        if (storage) Promise.resolve(storage.set({ [QUEUE_DIAGNOSTIC_KEY]: report })).catch(() => {});
+        if (storage) Promise.resolve(storage.set({ [QUEUE_DIAGNOSTIC_KEY]: report, ...(state.tabId>=0?{[QUEUE_DIAGNOSTIC_KEY+":"+state.tabId]:report}:{}) })).catch(() => {});
       } catch (_) {}
       console.info("[CQS] diagnostic captured: " + trigger + " / " + report.reason + " / " + report.phase);
       return report;
@@ -4381,7 +4382,7 @@
       // A DOM probe or invalidated context must not erase the reason for failure.
       const report = { schema: "cqs.queue.diagnostics.v1", capturedAt: new Date().toISOString(), trigger, reason: safeFailureCode(reason) || "queue-error", phase: phase || "unknown", partial: true, reasoningSelectionFailure:reasoningPreference.lastFailure };
       state.lastQueueDiagnostic = report;
-      try { Promise.resolve((firefoxApi || chromeApi).storage.local.set({ [QUEUE_DIAGNOSTIC_KEY]: report })).catch(() => {}); } catch (_) {}
+      try { Promise.resolve((firefoxApi || chromeApi).storage.local.set({ [QUEUE_DIAGNOSTIC_KEY]: report, ...(state.tabId>=0?{[QUEUE_DIAGNOSTIC_KEY+":"+state.tabId]:report}:{}) })).catch(() => {}); } catch (_) {}
       console.warn("[CQS] diagnostic partial: " + report.reason);
       return report;
     }
@@ -4389,7 +4390,7 @@
   async function exportQueueDiagnostic() {
     let previous = state.lastQueueDiagnostic;
     try {
-      if (!previous && firefoxApi?.storage?.local) previous = (await firefoxApi.storage.local.get(QUEUE_DIAGNOSTIC_KEY))[QUEUE_DIAGNOSTIC_KEY];
+      if (!previous && firefoxApi?.storage?.local && state.tabId>=0) previous = (await firefoxApi.storage.local.get(QUEUE_DIAGNOSTIC_KEY+":"+state.tabId))[QUEUE_DIAGNOSTIC_KEY+":"+state.tabId];
     } catch (_) {}
     const current = captureQueueDiagnostic("manual", state.queueWaitReason || getConversationWaitReason(), state.queueWaitPhase);
     const blob = new Blob([JSON.stringify({ previous: previous || null, current }, null, 2)], { type: "application/json" });
@@ -4962,6 +4963,33 @@
     }
   }
 
+  // A prepared (pre-click) prompt can safely wait for the native control
+  // indefinitely. The original draft and turn provenance remain mandatory.
+  // Never use Enter, rewrite the draft, or replay an uncertain submission.
+  async function waitForPreparedSendControl(item) {
+    let stable=0,previous=null;
+    return waitFor(()=>{
+      throwIfConversationLimit();
+      if (preparedSubmissionAccepted(item)) return true;
+      if (!preparedViewMatches(item,true)) throw new Error("Prepared composer view state changed before submission");
+      const input=getComposerInput(),draft=normalizeText(getComposerText());
+      let reason="",send=null;
+      if (!input||!draft) reason="prepared-composer-wait";
+      else if (!ownsPreparedComposer(item)) throw new Error("Unqueued text is already in the ChatGPT composer; the prepared draft was changed");
+      else {
+        reason=getConversationWaitReason();
+        if(!reason) {
+          send=getSendButton(true);
+          if(!send) reason=getSendButton(false)?"send-control-disabled":"send-control-missing";
+        }
+      }
+      reportQueueWait(reason,"before-send");
+      if(!send||reason) {stable=0;previous=null;return false;}
+      if(send!==previous) {stable=0;previous=send;}
+      return ++stable>=3?send:false;
+    },Infinity,"The send button did not become available",250);
+  }
+
   async function adoptPreparedSubmission(item) {
     if (!preparedSubmissionAccepted(item)) return false;
     item.status="awaiting-response";
@@ -4990,7 +5018,6 @@
       storageSet(state);
       renderUi();
     }
-    await waitFor(() => getComposerInput(), 15000, "The ChatGPT composer could not be found",250);
     await waitUntilReadyBeforeSend(undefined,alreadyPrepared?item:null);
     await requireHighReasoningEffort();
     throwIfAborted();
@@ -5024,16 +5051,7 @@
     // The editor can remount its controls after inserting multiline text.
     // Wait for the live control; never click a stale reference after an await.
     await wait(450);
-    await waitFor(()=>{
-      throwIfConversationLimit();
-      if (preparedSubmissionAccepted(item)) return true;
-      if (!preparedViewMatches(item, true)) throw new Error("Prepared composer view state changed before submission");
-      // A native editor may temporarily unmount or clear during re-render.
-      // Do not overwrite/reinsert here, and do not click without the exact draft.
-      if (!getComposerInput() || !normalizeText(getComposerText())) return false;
-      if (!ownsPreparedComposer(item)) throw new Error("Unqueued text is already in the ChatGPT composer; the prepared draft was changed");
-      return isConversationReadyToSubmit() && getSendButton(true);
-    },15000,"The send button did not become available",250);
+    await waitForPreparedSendControl(item);
     if (await adoptPreparedSubmission(item)) return {submitted:true,completed:await waitForResponseFinished(item.submission)};
     await requireHighReasoningEffort();
     await ensureQueueLeaseBeforeSend(snapshot.scopeKey);
@@ -5313,12 +5331,21 @@
     }, 250);
   }
 
+  function canRecoverPreparedTimeout(value) {
+    const head=value.queue[0];
+    return value.pausedReason==="error"&&value.lastFailureCode==="send-control-timeout"
+      && head?.status==="prepared"&&head.submission?.prepared===true
+      && !value.userStopped&&!value.rolloverId&&!value.rolloverJournal?.id
+      && ownsPreparedComposer(head)&&isConversationReadyToSubmit()
+      && Boolean(getSendButton(true));
+  }
+
   async function recoverPreparedAfterManualSend() {
     const head=state.queue[0];
     if (!state.initialized || state.running || state.runPromise || state.userStopped || state.pausedReason!=="error"
       || state.storageFault || state.scopeSwitching || state.queueStartEditing || state.rolloverRecovering
       || state.rolloverId || state.rolloverJournal?.id || state.scheduledSendActive
-      || !preparedSubmissionAccepted(head)) return;
+      || (!preparedSubmissionAccepted(head)&&!canRecoverPreparedTimeout(state))) return;
     const scope=state.scopeKey;
     if (scope!==getScopeKeyForLocation()) return;
     state.queueStartEditing=true;
@@ -5333,10 +5360,14 @@
       if (!saved || scope!==getScopeKeyForLocation()) return;
       applySavedQueueState(saved);
       const item=state.queue[0];
-      if (state.pausedReason!=="error" || state.rolloverId || !preparedSubmissionAccepted(item)) return;
-      item.status="awaiting-response";
-      item.submission.prepared=false;
-      rememberRolloverAcceptance(item);
+      if (state.pausedReason!=="error" || state.rolloverId || state.userStopped) return;
+      if (preparedSubmissionAccepted(item)) {
+        item.status="awaiting-response";
+        item.submission.prepared=false;
+        rememberRolloverAcceptance(item);
+      } else if (!canRecoverPreparedTimeout(state)) return;
+      // A recovered pre-click timeout keeps its prepared receipt and repeats.
+      // The normal run revalidates everything under the lease before Send.
       state.pausedReason="";
       state.lastFailureCode="";
       const result=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_SAVE",scopeKey:scope,token:state.leaseToken,snapshot:serializeQueueState(state,scope)});

@@ -495,7 +495,7 @@ async function runChecks(read, URLCtor = URL) {
   check("queue click does not fall back to a second Enter on delayed confirmation",content.includes('if (snapshot.prepared!==true && normalizeText(getComposerText()) === normalizeText(expectedText))'));
   check("click rechecks local lease after durable marker",content.includes('state.leaseExpiresAt<=Date.now()) {\n        markLeaseInterrupted("lease-lost");'));
   // Execute actual sendOne with a remounted Send control, not just static text.
-  const sendSource=extract(content,"  async function adoptPreparedSubmission(","  function removeQueueItemById(");
+  const sendSource=extract(content,"  async function waitForPreparedSendControl(","  function removeQueueItemById(");
   let composerText="",liveButton,clicks=0,staleClicks=0,insertions=0,writes=[];
   const mockState={leaseToken:"token",leaseScope:ps.scopeKey,leaseExpiresAt:Date.now()+180000};
   const item={id:"handoff",text:"handoff",status:"pending",kind:"rollover"};
@@ -504,7 +504,7 @@ async function runChecks(read, URLCtor = URL) {
   const ctx={
     state:mockState,throwIfConversationLimit:()=>{},preparedSubmissionAccepted:()=>false,rememberRolloverAcceptance:()=>{},
     storageSet:async()=>{writes.push({status:item.status,prepared:item.submission?.prepared});return true;},
-    renderUi:()=>{},waitFor:async fn=>{const result=fn();if(!result)throw Error("fixture wait");return result;},
+    renderUi:()=>{},getConversationWaitReason:()=>"",reportQueueWait:()=>{},waitFor:async fn=>{for(let i=0;i<5;i++){const result=fn();if(result)return result;}throw Error("fixture wait");},
     getComposerInput:()=>({}),waitUntilReadyBeforeSend:async()=>{},requireHighReasoningEffort:async()=>{},throwIfAborted:()=>{},
     makeSubmissionSnapshot:()=>({...snapshot}),ownsPreparedComposer:()=>composerText==="handoff",
     preparedViewMatches:()=>true,normalizeText:v=>String(v||"").trim(),getComposerText:()=>composerText,
@@ -675,6 +675,30 @@ async function runChecks(read, URLCtor = URL) {
   check("changed snapshot cannot retire source",!(await migrationFn.transferQueueLease({fromScopeKey:migrationFrom,toScopeKey:migrationTo,token:migrationLease.token,snapshot:{...migrationTarget,queue:migrationQueue.slice(0,1)}},migrationTab)).ok);
   check("queue, accepted receipt and lease migrate in one storage mutation",(await migrationFn.transferQueueLease({fromScopeKey:migrationFrom,toScopeKey:migrationTo,token:migrationLease.token,snapshot:migrationTarget},migrationTab)).ok&&migrationStore[migrationOldKey]===null&&migrationStore[migrationNewKey].queue[0].repeatRemaining===7&&migrationStore[migrationNewKey].queue[1].repeatRemaining==="unlimited"&&migrationStore.cqs_queue_sender_session_leases_v1.leases[migrationTo].token===migrationLease.token);
   check("old lease cannot write after migration",!(await migrationFn.saveQueueUnderLease({scopeKey:migrationFrom,token:migrationLease.token,snapshot:migrationSource},migrationTab)).ok);
+
+  const prepSource=extract(content,"  async function waitForPreparedSendControl(","  async function adoptPreparedSubmission(");
+  let prepTick=0,prepDraft="continue",prepValid=true,prepAccepted=false,prepWaitLimit=0,prepStopped=false,prepReason="";
+  const prepButton={isConnected:true};
+  const prepItem={status:"prepared",text:"continue",submission:{prepared:true}};
+  const prepCtx={throwIfConversationLimit:()=>{},preparedSubmissionAccepted:()=>prepAccepted,preparedViewMatches:()=>prepValid,
+    getComposerInput:()=>({}),normalizeText:v=>String(v||"").trim(),getComposerText:()=>prepDraft,ownsPreparedComposer:()=>prepDraft==="continue",
+    getConversationWaitReason:()=>"",getSendButton:ready=>prepTick>=80||!ready?prepButton:null,
+    reportQueueWait:r=>{prepReason=r;},waitFor:async(fn,limit)=>{prepWaitLimit=limit;for(prepTick=0;prepTick<100;prepTick++){if(prepStopped)throw Error("stop");const result=fn();if(result)return result;}throw Error("fixture exhausted");}};
+  const prepWait=new Function(...Object.keys(prepCtx),prepSource+";return waitForPreparedSendControl;")(...Object.values(prepCtx));
+  check("prepared Send can recover after more than 15 seconds without replay",await prepWait(prepItem)===prepButton&&prepTick===82&&prepWaitLimit===Infinity);
+  prepDraft="changed";let prepRejected=false;try{await prepWait(prepItem)}catch(e){prepRejected=/draft was changed/.test(e.message)}check("changed draft remains protected",prepRejected);
+  prepDraft="continue";prepValid=false;prepRejected=false;try{await prepWait(prepItem)}catch(e){prepRejected=/view state changed/.test(e.message)}check("changed conversation remains protected",prepRejected);
+  prepAccepted=true;check("manual acceptance exits pre-click wait without another click",await prepWait(prepItem)===true);prepAccepted=false;prepValid=true;
+  prepStopped=true;prepRejected=false;try{await prepWait(prepItem)}catch(e){prepRejected=e.message==="stop"}check("manual stop interrupts indefinite wait",prepRejected);prepStopped=false;
+  let recoveryOwns=true,recoveryReady=true,recoverySend=true;
+  const timeoutRecovery=new Function("ownsPreparedComposer","isConversationReadyToSubmit","getSendButton",extract(content,"  function canRecoverPreparedTimeout(","  async function recoverPreparedAfterManualSend(")+";return canRecoverPreparedTimeout;")(()=>recoveryOwns,()=>recoveryReady,()=>recoverySend);
+  const pausedTimeout={queue:[prepItem],pausedReason:"error",lastFailureCode:"send-control-timeout"};
+  check("old pre-click timeout can recover only when Send is ready",timeoutRecovery(pausedTimeout));
+  recoverySend=false;check("disabled Send does not auto resume",!timeoutRecovery(pausedTimeout));recoverySend=true;
+  recoveryOwns=false;check("foreign draft cannot auto resume",!timeoutRecovery(pausedTimeout));recoveryOwns=true;
+  check("manual stops and uncertain submissions never auto resume",!timeoutRecovery({...pausedTimeout,userStopped:true})&&!timeoutRecovery({...pausedTimeout,queue:[{status:"uncertain"}]})&&!timeoutRecovery({...pausedTimeout,pausedReason:"stopped"}));
+  check("scheduled send retains finite deadline",extract(content,"  async function sendScheduledText(","  async function waitForPreparedSendControl(").includes("15000"));
+  check("native completion guard remains intact",content.includes("assistantProgressSeen && !reason && getAssistantCompletionControl()"));
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;
