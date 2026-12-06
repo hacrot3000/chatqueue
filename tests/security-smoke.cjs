@@ -699,6 +699,27 @@ async function runChecks(read, URLCtor = URL) {
   check("manual stops and uncertain submissions never auto resume",!timeoutRecovery({...pausedTimeout,userStopped:true})&&!timeoutRecovery({...pausedTimeout,queue:[{status:"uncertain"}]})&&!timeoutRecovery({...pausedTimeout,pausedReason:"stopped"}));
   check("scheduled send retains finite deadline",extract(content,"  async function sendScheduledText(","  async function waitForPreparedSendControl(").includes("15000"));
   check("native completion guard remains intact",content.includes("assistantProgressSeen && !reason && getAssistantCompletionControl()"));
+
+  const standaloneJournal={id:"plain",scope:"conversation:abcdefgh",project:"standalone",sourcePath:"/c/abcdefgh",createdAt:Date.now(),navigationIntent:true,standaloneConfirmed:true};
+  const standaloneHelpers=new Function("normalizeRepeatRemaining",extract(content,"  function projectSegment(","  function renderRolloverSettings(")+";return {validRolloverJournal,isVerifiedProjectDraft,rolloverProjectPath,planRollover};")(v=>v==="unlimited"?v:v||1);
+  check("bare conversation requires explicit standalone consent",!standaloneHelpers.validRolloverJournal({...standaloneJournal,standaloneConfirmed:false})&&standaloneHelpers.validRolloverJournal(standaloneJournal));
+  check("standalone continuation goes only to home",standaloneHelpers.rolloverProjectPath(standaloneJournal)==="/"&&standaloneHelpers.isVerifiedProjectDraft("/","standalone")&&!standaloneHelpers.isVerifiedProjectDraft("/g/g-p-test/project","standalone"));
+  check("standalone marker cannot authorize unrelated source",!standaloneHelpers.validRolloverJournal({...standaloneJournal,scope:"conversation:other123"})&&!standaloneHelpers.validRolloverJournal({...standaloneJournal,sourcePath:"/g/g-p-test/c/abcdefgh"}));
+  const uncertainReceipt={acceptedUserKey:"user:id:fixture",prepared:false,scopeKey:"conversation:abcdefgh",path:"/c/abcdefgh"};
+  const standalonePlan=standaloneHelpers.planRollover({rolloverId:"plain",pausedReason:"error",newConversationMessage:"handoff",standaloneRolloverConfirmed:true,queue:[{id:"r",text:"continue",status:"uncertain",repeatRemaining:"unlimited",submission:uncertainReceipt}]},"plain","draft-tab:1");
+  check("unlimited survives standalone transfer and unresolved receipt stays in source",standalonePlan.source.queue[0].submission===uncertainReceipt&&standalonePlan.source.queue[0].repeatRemaining===1&&standalonePlan.target.queue[0].text==="handoff"&&standalonePlan.target.queue[1].repeatRemaining==="unlimited"&&standalonePlan.target.standaloneRolloverConfirmed);
+  let exact=true,complete=true,busy=false,sameOwner=true,consumed=0;
+  const owner={},otherOwner={};
+  const limitedState={queue:[{status:"awaiting-response",id:"r",submission:uncertainReceipt}]};
+  const limitedCtx={state:limitedState,acceptedSubmissionKey:()=>exact?"user:id:fixture":"",isConversationViewCurrent:()=>true,getNativeStopButton:()=>false,getStreamingIndicator:()=>false,getActiveWorkIndicator:()=>busy,getActiveDictationControl:()=>false,getTranscriptionIndicator:()=>false,getLatestUserTurn:()=>({closest:()=>owner}),getLatestAssistantTurn:()=>({closest:()=>sameOwner?owner:otherOwner}),getModernTurnEvidence:()=>({complete}),consumeCompletedRepeat:()=>{consumed++;},syncRunTotal:()=>{}};
+  const limitedFn=new Function(...Object.keys(limitedCtx),extract(content,"  function lengthLimitedHeadCompleted(","  function reportQueueStopped(")+";return {lengthLimitedHeadCompleted,reconcileLengthLimitedHead};")(...Object.values(limitedCtx));
+  limitedFn.reconcileLengthLimitedHead();check("exact completed accepted attempt retires one repeat",consumed===1);
+  exact=false;limitedFn.reconcileLengthLimitedHead();check("unverified attempt retains receipt and is not consumed",consumed===1&&limitedState.queue[0].status==="uncertain"&&limitedState.queue[0].submission===uncertainReceipt);
+  exact=true;complete=false;check("incomplete response cannot be retired",!limitedFn.lengthLimitedHeadCompleted(limitedState.queue[0]));complete=true;
+  busy=true;check("busy response cannot be retired",!limitedFn.lengthLimitedHeadCompleted(limitedState.queue[0]));busy=false;
+  sameOwner=false;check("old response cannot retire a new prompt",!limitedFn.lengthLimitedHeadCompleted(limitedState.queue[0]));
+  check("manual consent cannot be invoked by automatic retry",content.includes("retryConversationRollover(true)")&&content.includes('if (!manual) {blockRollover("source-project-unverified");return;}'));
+  check("background validates standalone consent in both journal and durable source",bg.includes('journal.standaloneConfirmed===true')&&bg.includes('standalone&&source.standaloneRolloverConfirmed!==true')&&bg.includes('origin+(standalone?"/":'));
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;

@@ -1183,13 +1183,14 @@
         || !api.tabs?.create || !api.tabs?.update) return {ok:false,reason:"clean-tab-context-unavailable"};
       const journalKey="cqs_rollover_tab_v1:"+tabId;
       const journal=await storageGet(journalKey);
-      const route=/^\/g\/(g-p-[A-Za-z0-9_-]+)(?:\/[^/]+)?\/c\/([A-Za-z0-9_-]{8,})\/?$/.exec(String(journal?.sourcePath||""));
-      if (!route || journal.id!==message.id || journal.navigationIntent!==true || journal.project!==route[1]
-        || journal.scope!=="conversation:"+route[2] || !Number.isFinite(journal.createdAt)
+      const standalone=journal?.project==="standalone"&&journal.standaloneConfirmed===true;
+      const route=standalone?/^\/c\/([A-Za-z0-9_-]{8,})\/?$/.exec(String(journal?.sourcePath||"")):/^\/g\/(g-p-[A-Za-z0-9_-]+)(?:\/[^/]+)?\/c\/([A-Za-z0-9_-]{8,})\/?$/.exec(String(journal?.sourcePath||""));
+      if (!route || journal.id!==message.id || journal.navigationIntent!==true || (!standalone&&journal.project!==route[1])
+        || journal.scope!=="conversation:"+route[standalone?1:2] || !Number.isFinite(journal.createdAt)
         || (journal.cleanTabAttempted && message.manual!==true)) return {ok:false,reason:"invalid-transfer-journal"};
       const key=scope=>"cqs_queue_sender_state_v5:"+encodeURIComponent(scope);
       const source=await storageGet(key(journal.scope));
-      if (!source || source.rolloverId!==journal.id || source.pausedReason!=="error" || !String(source.newConversationMessage||"").trim()
+      if (!source || source.rolloverId!==journal.id || source.pausedReason!=="error" || (standalone&&source.standaloneRolloverConfirmed!==true) || !String(source.newConversationMessage||"").trim()
         || !Array.isArray(source.queue) || source.queue.some(item=>item.kind==="rollover")) return {ok:false,reason:"source-plan-invalid"};
       const oldDraft="draft-tab:"+tabId;
       const {leases}=await readQueueLeaseState();
@@ -1207,7 +1208,7 @@
         const updates={[nextKey]:{...journal,createdAt:Date.now(),fallbackAt:0,cleanProjectRoute:true,cleanTabAttempted:true},[journalKey]:null};
         if (prior?.queue?.length && !prior.pausedReason) updates[key(oldDraft)]={...prior,pausedReason:"stopped"};
         await queueLeaseStorage.set(updates);staged=true;
-        await api.tabs.update(tab.id,{url:origin+"/g/"+route[1]+"/project"});
+        await api.tabs.update(tab.id,{url:origin+(standalone?"/":"/g/"+route[1]+"/project")});
         return {ok:true,tabId:tab.id};
       } catch (_) {
         if (staged) await queueLeaseStorage.set({[journalKey]:journal,["cqs_rollover_tab_v1:"+tab.id]:null});

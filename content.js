@@ -36,6 +36,7 @@
     rolloverNavigationAttempts: 0,
     rolloverRetryAt: 0,
     rolloverDraft: null,
+    standaloneRolloverConfirmed: false,
     rolloverDraftCheckAt: 0,
     rolloverDraftNotice: "",
     rolloverBlankPath: "",
@@ -455,6 +456,7 @@
       queueStartAt: Number.isSafeInteger(value.queueStartAt) && value.queueStartAt > 0 ? value.queueStartAt : 0,
       newConversationMessage: String(value.newConversationMessage || "").slice(0, 20000),
       rolloverId: String(value.rolloverId || ""),
+      standaloneRolloverConfirmed: value.standaloneRolloverConfirmed===true,
       rolloverDraft: normalizedScopeKey.startsWith("draft-tab:") && value.rolloverDraft?.id ? value.rolloverDraft : null,
       queue: value.queue.map(({ id, text, status, submission, kind, promptId, repeatRemaining }) => ({
         id,
@@ -512,6 +514,7 @@
     state.queueStartAt = Number.isSafeInteger(saved.queueStartAt) && saved.queueStartAt > 0 ? saved.queueStartAt : 0;
     state.newConversationMessage = String(saved.newConversationMessage || "").slice(0, 20000);
     state.rolloverId = String(saved.rolloverId || "");
+    state.standaloneRolloverConfirmed=saved.standaloneRolloverConfirmed===true;
     state.rolloverDraft = saved.rolloverDraft?.id ? saved.rolloverDraft : null;
     state.queue = Array.isArray(saved.queue)
       ? saved.queue
@@ -526,7 +529,7 @@
             // Preserve pre-click provenance for an ambiguous first handoff.
             // Its uncertain status still forbids automatic replay.
             submission: (item.status === "awaiting-response" || (item.status === "prepared" && item.submission?.prepared === true)
-              || (item.kind === "rollover" && ["sending","uncertain"].includes(item.status) && item.submission?.prepared === true)) && item.submission ? item.submission : null,
+              || ["sending","uncertain"].includes(item.status)) && item.submission ? item.submission : null,
           }))
           .filter((item) => item.text.trim())
       : [];
@@ -3081,6 +3084,8 @@
         setTextIfChanged(preview, "Extension storage failed — copy unsaved messages before reload");
       } else if (state.rolloverId) {
         setTextIfChanged(preview, "Conversation limit: waiting for verified new project chat" + (state.rolloverBlock ? " [" + state.rolloverBlock + "]" : ""));
+      } else if (state.lastFailureCode==="conversation-length-limit" && findConversationLimitNotice()) {
+        setTextIfChanged(preview, "Conversation limit — Retry continuation" + (state.rolloverBlock?" ["+state.rolloverBlock+"]":""));
       } else if (state.queue.some(item => item.status === "uncertain")) {
         setTextIfChanged(preview, "Submission uncertain — verify the conversation before retrying");
       } else if (state.pausedReason === "error") {
@@ -3320,7 +3325,7 @@
       if (findConversationLimitNotice()) {
         // Retry on an exhausted chat means continuation, never resetting an
         // uncertain submission to pending or sending another prompt there.
-        await retryConversationRollover();
+        await retryConversationRollover(true);
         return;
       }
       if (state.queue[0]?.status==="awaiting-response") {
@@ -3647,23 +3652,35 @@
     return m ? m[1] : "";
   }
 
+  function isStandaloneConversationPath(path) {
+    return /^\/c\/[A-Za-z0-9_-]{8,}\/?$/.test(String(path||""));
+  }
+
+  // A bare /c/ URL alone does not establish that a conversation is outside
+  // a project. Only an explicit local user decision authorizes that route.
   function isVerifiedProjectDraft(path, project) {
+    if(project==="standalone") return path==="/";
     const m=/^\/g\/(g-p-[A-Za-z0-9_-]+)(?:\/project)?\/?$/.exec(String(path||""));
     return Boolean(m && sameProject(m[1],project));
   }
 
   function validRolloverJournal(journal) {
     if (!journal?.id || !Number.isFinite(journal.createdAt)) return false;
+    if(journal.project==="standalone") {
+      const m=/^\/c\/([A-Za-z0-9_-]{8,})\/?$/.exec(String(journal.sourcePath||""));
+      return Boolean(journal.standaloneConfirmed===true&&m&&journal.scope==="conversation:"+m[1]);
+    }
     const m=/^\/g\/(g-p-[A-Za-z0-9_-]+)(?:\/[^/]+)?\/c\/([A-Za-z0-9_-]{8,})\/?$/.exec(String(journal.sourcePath||""));
     return Boolean(m && sameProject(m[1],journal.project) && journal.scope==="conversation:"+m[2]);
   }
 
   function rolloverProjectPath(journal) {
-    return validRolloverJournal(journal) ? "/g/"+projectSegment(journal.sourcePath)+"/project" : "";
+    return validRolloverJournal(journal) ? (journal.project==="standalone"?"/":"/g/"+projectSegment(journal.sourcePath)+"/project") : "";
   }
 
   function canFallbackToProject(journal,path,now=Date.now()) {
     const segment=projectSegment(path);
+    if(journal?.project==="standalone") return false;
     return Boolean(validRolloverJournal(journal) && journal.navigationIntent===true && !journal.fallbackAt
       && journal.createdAt<=now+60000
       && path!==journal.sourcePath && !/\/c\/[A-Za-z0-9_-]{8,}(?:\/|$)/.test(path)
@@ -3683,7 +3700,7 @@
       if (["sending","uncertain","awaiting-response"].includes(item.status)) {
         // Preserve only the possibly submitted attempt in the source; all
         // never-attempted repetitions travel with the continuation.
-        retained.push({...item,repeatRemaining:1,status:"uncertain",submission:null});
+        retained.push({...item,repeatRemaining:1,status:"uncertain",submission:item.submission||null});
         if (remaining==="unlimited" || remaining>1) pending.push({...item,id:item.id+"-rollover-"+id,repeatRemaining:remaining==="unlimited"?"unlimited":remaining-1,status:"pending",submission:null});
       } else pending.push({...item,repeatRemaining:remaining,status:"pending",submission:null});
     }
@@ -3706,7 +3723,7 @@
   function canRecoverBlankRolloverRoute(journal,path,clickedAt,now=Date.now()) {
     return Boolean(validRolloverJournal(journal) && journal.navigationIntent===true && !journal.fallbackAt
       && Number.isFinite(clickedAt) && clickedAt>=journal.createdAt && clickedAt<=now+60000
-      && path!==journal.sourcePath && sameProject(projectFromConversationPath(path),journal.project));
+      && path!==journal.sourcePath && (journal.project==="standalone"?isStandaloneConversationPath(path):sameProject(projectFromConversationPath(path),journal.project)));
   }
 
   // Native Start new chat may carry the rejected prompt, not the handoff.
@@ -3845,11 +3862,12 @@
   }
 
   async function prepareConversationRollover(scope) {
-    const project = projectFromConversationPath(location.pathname);
+    const project = projectFromConversationPath(location.pathname) || (state.standaloneRolloverConfirmed&&isStandaloneConversationPath(location.pathname)?"standalone":"");
     if (!findConversationLimitNotice()) return blockRollover("notice-missing");
     if (!project) return blockRollover("source-project-unverified");
     if (state.tabId < 0) return blockRollover("tab-unavailable");
     if (!state.newConversationMessage.trim()) return blockRollover("handoff-missing");
+    if (!state.queue.length) return false;
     if (state.abort || state.storageFault || getScopeKeyForLocation() !== scope) return blockRollover("source-state-changed");
     if (state.rolloverId || state.rolloverJournal?.id) return blockRollover("transfer-already-pending");
     if (state.queue.some(item => item.kind === "rollover")) return blockRollover("handoff-already-pending");
@@ -3859,7 +3877,8 @@
     state.rolloverNavigationAt=0;
     state.rolloverNavigationAttempts=0;
     const id = uid();
-    const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now(), navigationIntent:true, cleanProjectRoute:true};
+    if(project!=="standalone") state.standaloneRolloverConfirmed=false;
+    const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now(), navigationIntent:true, cleanProjectRoute:true, ...(project==="standalone"?{standaloneConfirmed:true}:{})};
     state.rolloverId = id;
     if (!(await storageSet(state,scope))) return false;
     if (!(await storageWriteKey(rolloverJournalKey(),journal))) return false;
@@ -3867,7 +3886,7 @@
     return true;
   }
 
-  async function retryConversationRollover() {
+  async function retryConversationRollover(manual=false) {
     if (state.running || state.runPromise || state.queueStartEditing || state.scheduledSendActive || state.rolloverRecovering
       || state.storageFault || !state.queue.length || !state.newConversationMessage.trim()) {
       showToast("Set a continuation message and stop the current run before retrying.");
@@ -3888,6 +3907,14 @@
       applySavedQueueState(saved);
       state.pausedReason="error";
       state.lastFailureCode="conversation-length-limit";
+      if (!projectFromConversationPath(location.pathname)&&isStandaloneConversationPath(location.pathname)&&!state.standaloneRolloverConfirmed) {
+        if (!manual) {blockRollover("source-project-unverified");return;}
+        const path=location.pathname;
+        if (!window.confirm("Project membership cannot be verified from this URL. Continue ONLY if this is a regular chat outside any project. The new chat will open at ChatGPT home, with your saved Start new conversation message and remaining queue. If this chat belongs to a project, cancel and reopen its project-specific conversation link.")) return;
+        if (getScopeKeyForLocation()!==scope||location.pathname!==path||state.storageFault||!findConversationLimitNotice()||state.leaseExpiresAt<=Date.now()) return;
+        state.standaloneRolloverConfirmed=true;
+      }
+      reconcileLengthLimitedHead();
       prepared=await prepareConversationRollover(scope);
       if (!prepared) showToast("Continuation blocked: confirm project route, empty composer, and handoff settings.");
     } finally {
@@ -3990,8 +4017,9 @@
         || targetScope!==getScopeKeyForLocation() || !isVerifiedProjectDraft(location.pathname,journal.project)
         || normalizeText(getComposerText()) || getConversationTurns().length || hasBusyEvidence()) return blockRollover("target-state-changed");
       const plan = planRollover(saved,journal.id,targetScope);
-      if (!plan) return blockRollover("source-plan-invalid");
+      if (!plan || (journal.project==="standalone"&&saved.standaloneRolloverConfirmed!==true)) return blockRollover("source-plan-invalid");
       if (locks.some(lock=>lock.expiresAt<=Date.now()+1000)) return blockRollover("transfer-lock-expiring");
+      plan.target.standaloneRolloverConfirmed=journal.project==="standalone"&&journal.standaloneConfirmed===true;
       plan.target.savedPath=location.pathname;
       plan.target.rolloverDraft={...journal,createdAt:Date.now(),acceptedUserKey:""};
       // One extension-storage write: transfer plus source update plus journal
@@ -4021,7 +4049,7 @@
 
   function rolloverDraftMatchesConversation(marker) {
     if (!validRolloverJournal(marker) || !/^user:(?:id|virtual):/.test(marker.acceptedUserKey || "")
-      || !sameProject(projectFromConversationPath(location.pathname),marker.project)) return false;
+      || !(marker.project==="standalone"?isStandaloneConversationPath(location.pathname):sameProject(projectFromConversationPath(location.pathname),marker.project))) return false;
     const users=getConversationTurns().filter(turn=>turn.role==="user");
     return users.length===1 && getTurnIdentity(users[0].node,"user")===marker.acceptedUserKey;
   }
@@ -4048,7 +4076,7 @@
     const draft=await storageGet(draftScope);
     if (!validRolloverJournal(draft?.rolloverDraft) || state.scopeKey!==scope || getScopeKeyForLocation()!==scope
       || state.scopeSwitching || state.rolloverRecovering || state.storageFault || state.running || state.runPromise || state.queueStartEditing || state.scheduledSendActive) return false;
-    if (!sameProject(projectFromConversationPath(location.pathname),draft.rolloverDraft.project)) return false;
+    if (!(draft.rolloverDraft.project==="standalone"?isStandaloneConversationPath(location.pathname):sameProject(projectFromConversationPath(location.pathname),draft.rolloverDraft.project))) return false;
     const stagedHead=draft.queue?.[0];
     const stagedFirst=rolloverFirstPrompt(stagedHead,draft.rolloverDraft);
     const stagedAccepted=Boolean(stagedFirst && acceptedPromptTextMatches(stagedFirst,stagedHead.text));
@@ -4098,6 +4126,7 @@
       if (await recoverRolloverDraftAfterReload()) return;
       if (state.pausedReason==="error" && state.lastFailureCode==="conversation-length-limit" && !state.rolloverId
         && state.newConversationMessage.trim() && !state.queue.some(item=>item.kind==="rollover")
+        && (projectFromConversationPath(location.pathname)||state.standaloneRolloverConfirmed&&isStandaloneConversationPath(location.pathname))
         && Date.now()>=state.rolloverRetryAt && findConversationLimitNotice() && !rolloverSourceBusy(findConversationLimitNotice()) && !normalizeText(getComposerText())) {
         state.rolloverRetryAt=Date.now()+10000;
         await retryConversationRollover();
@@ -4355,6 +4384,8 @@
           rolloverSameProject: Boolean(state.rolloverJournal?.id && sameProject(projectSegment(location.pathname),state.rolloverJournal.project)),
           rolloverGenericHome: location.pathname==="/",
           projectRouteVerified: Boolean(projectFromConversationPath(location.pathname)),
+          sourceRouteKind:projectFromConversationPath(location.pathname)?"project":isStandaloneConversationPath(location.pathname)?"bare-conversation":"other",
+          standaloneRolloverConfirmed:state.standaloneRolloverConfirmed,
           draftPresent: Boolean(normalizeText(getComposerText())), send: diagnosticAncestry(getSendButton(true)),
           sendIncludingDisabled: diagnosticAncestry(getSendButton(false)),
           voice: diagnosticAncestry(getIdleVoiceButton()), stop: diagnosticAncestry(getNativeStopButton()),
@@ -4669,7 +4700,7 @@
   function rolloverFirstPrompt(item,marker=null) {
     if (item?.kind!=="rollover" || !item.id?.startsWith("rollover-") || normalizeText(getComposerText())) return null;
     const snapshot=item.submission;
-    const path=location.pathname,project=projectFromConversationPath(path);
+    const path=location.pathname,project=projectFromConversationPath(path)||(isStandaloneConversationPath(path)?"standalone":"");
     if (!project) return null;
     const fromSnapshot=snapshot?.prepared===true && isDraftScope(snapshot.scopeKey)
       && !snapshot.userKeyBefore && !snapshot.userCountBefore && isVerifiedProjectDraft(snapshot.path,project);
@@ -4689,7 +4720,7 @@
     if (item.status!=="prepared") return false;
     const current=getScopeKeyForLocation();
     const migrated=isDraftScope(snapshot.scopeKey) && isConversationScope(current)
-      && sameProject(projectSegment(snapshot.path),projectFromConversationPath(location.pathname));
+      && (snapshot.path==="/"?isStandaloneConversationPath(location.pathname):sameProject(projectSegment(snapshot.path),projectFromConversationPath(location.pathname)));
     if (current!==snapshot.scopeKey && !migrated) return false;
     if (current===snapshot.scopeKey && location.pathname!==snapshot.path) return false;
     const user=getLatestUserTurn();
@@ -5092,6 +5123,29 @@
     if (index >= 0) state.queue.splice(index, 1);
   }
 
+  function lengthLimitedHeadCompleted(item) {
+    if (!item?.submission || !["awaiting-response","uncertain","sending"].includes(item.status)) return false;
+    const accepted=acceptedSubmissionKey(item);
+    if(!accepted || !isConversationViewCurrent() || getNativeStopButton() || getStreamingIndicator()
+      || getActiveWorkIndicator() || getActiveDictationControl() || getTranscriptionIndicator()) return false;
+    const user=getLatestUserTurn(),assistant=getLatestAssistantTurn();
+    const owner=user?.closest?.("[data-talvt-turn-state]");
+    const completion=getModernTurnEvidence(assistant);
+    return Boolean(owner && owner===assistant?.closest?.("[data-talvt-turn-state]") && completion?.complete);
+  }
+
+  function reconcileLengthLimitedHead() {
+    const item=state.queue[0];
+    if (!item||!["sending","uncertain","awaiting-response"].includes(item.status)) return;
+    if (lengthLimitedHeadCompleted(item)) {
+      consumeCompletedRepeat(state.queue,item.id);
+      syncRunTotal();
+    } else {
+      // Keep receipt: later native completion can resolve this exact attempt.
+      item.status="uncertain";
+    }
+  }
+
   function reportQueueStopped() {
     const failure = state.storageFault ? "storage-unavailable" : state.userStopped ? "" : state.leaseInterrupted ? normalizeLeaseFailure(state.leaseFailure) : state.runStopCause || "state-changed";
     state.pausedReason = state.queue.length ? (failure ? "error" : "stopped") : "";
@@ -5243,11 +5297,7 @@
         state.lastFailureCode = "conversation-length-limit";
         state.lastError = "Conversation length limit reached";
         captureQueueDiagnostic("conversation-length-limit", state.lastFailureCode);
-        // Do not replay a submitted head without evidence that it was not accepted.
-        if (state.queue[0] && ["sending", "uncertain", "awaiting-response"].includes(state.queue[0].status)) {
-          state.queue[0].status = "uncertain";
-          state.queue[0].submission = null;
-        }
+        reconcileLengthLimitedHead();
         rolloverPrepared = await prepareConversationRollover(state.activeRunScope || runScope);
         if (!rolloverPrepared) showToast("Conversation limit: queue preserved [" + (state.rolloverBlock || "rollover-blocked") + "].", {duration: 8000});
       } else if (error instanceof QueueAbortError) {
