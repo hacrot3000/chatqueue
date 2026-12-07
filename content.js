@@ -3130,8 +3130,8 @@
 
       const actions = document.createElement("div");
       actions.className = "cqs-item-actions";
-      actions.appendChild(makeActionButton(tr("上移", "Move up"), "move-up", index === 0 || state.running));
-      actions.appendChild(makeActionButton(tr("下移", "Move down"), "move-down", index === state.queue.length - 1 || state.running));
+      actions.appendChild(makeActionButton(tr("上移", "Move up"), "move-up", !canMoveQueueMessage(item.id,-1)));
+      actions.appendChild(makeActionButton(tr("下移", "Move down"), "move-down", !canMoveQueueMessage(item.id,1)));
       actions.appendChild(makeActionButton("Edit", "edit-item", !canEditQueueMessage(item)));
       actions.appendChild(makeActionButton(tr("複製", "Copy"), "copy-item"));
       actions.appendChild(makeActionButton(tr("刪除", "Delete"), "delete-item", state.running && index === 0));
@@ -3372,6 +3372,10 @@
       if(editor && editor.value!==item.text) editor.value=item.text;
       const edit=card.querySelector("[data-cqs-action='edit-item']");
       if(edit) edit.disabled=!canEditQueueMessage(item);
+      for(const [action,delta] of [["move-up",-1],["move-down",1]]) {
+        const button=card.querySelector("[data-cqs-action='"+action+"']");
+        if(button) button.disabled=!canMoveQueueMessage(item.id,delta);
+      }
       const value=item.kind==="rollover"?1:normalizeRepeatRemaining(item.repeatRemaining);
       const enabled=canEditRepeat(item);
       const infinite=value==="unlimited";
@@ -3601,6 +3605,73 @@
   function editableQueueMessage(item, value=state) {
     return Boolean(item && item.kind!=="rollover" && item.status==="pending" && !item.submission
       && !(value.running && value.queue[0]===item));
+  }
+
+  // Both rows in an adjacent swap must be unsubmitted. The active head
+  // and frozen handoff must never move, even if their status is pending.
+  function queueMovePair(value,id,delta) {
+    if(delta!==-1 && delta!==1) return null;
+    const index=value.queue.findIndex(item=>item.id===id);
+    const target=index+delta;
+    if(index<0 || target<0 || target>=value.queue.length) return null;
+    const item=value.queue[index],neighbor=value.queue[target];
+    if(!editableQueueMessage(item,value)||!editableQueueMessage(neighbor,value)) return null;
+    return {index,target,neighborId:neighbor.id};
+  }
+
+  function canMoveQueueMessage(id,delta) {
+    const pair=queueMovePair(state,id,delta);
+    return Boolean(pair && canEditRepeat(state.queue[pair.index])
+      && !state.rolloverJournal?.id && !state.queueMessageEditor?.busy);
+  }
+
+  function swapQueueMessage(value,id,delta,expectedNeighborId) {
+    const pair=queueMovePair(value,id,delta);
+    if(!pair || pair.neighborId!==expectedNeighborId) return false;
+    [value.queue[pair.index],value.queue[pair.target]]=[value.queue[pair.target],value.queue[pair.index]];
+    return true;
+  }
+
+  async function moveQueueMessage(id,delta) {
+    if(!canMoveQueueMessage(id,delta)) {renderUi();return false;}
+    const scope=state.scopeKey,neighborId=queueMovePair(state,id,delta).neighborId;
+    if(state.running) {
+      // Synchronous swap of pending rows only; serialize under the live run lease.
+      if(!swapQueueMessage(state,id,delta,neighborId)) return false;
+      const saved=storageSet(state,scope);
+      markManagerDirty();renderUi();
+      if(!(await saved)) {showToast("Queue order could not be saved. Check the preserved queue before retrying.");return false;}
+      return true;
+    }
+    state.queueStartEditing=true;
+    state.autoRunArmed=false;
+    let acquired=false;
+    try {
+      await state.pendingPersist;
+      if(state.storageFault || state.scopeKey!==scope || getScopeKeyForLocation()!==scope) return false;
+      const lease=await acquireQueueLease(scope);
+      if(!lease.ok) {showToast(leaseFailureMessage(lease),{duration:8000});return false;}
+      acquired=true;
+      const saved=await storageGet(scope);
+      if(!saved || state.storageFault || state.scopeKey!==scope || getScopeKeyForLocation()!==scope) return false;
+      applySavedQueueState(saved);
+      if(state.rolloverId || state.rolloverJournal?.id || !swapQueueMessage(state,id,delta,neighborId)) {
+        showToast("Queue changed; review its current order before moving messages.");
+        return false;
+      }
+      const result=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_SAVE",scopeKey:scope,token:state.leaseToken,snapshot:serializeQueueState(state,scope)});
+      if(!result.ok) {
+        const latest=await storageGet(scope);
+        if(state.scopeKey===scope && getScopeKeyForLocation()===scope) applySavedQueueState(latest||saved);
+        showToast("Queue order could not be saved; queue lock unavailable.");
+        return false;
+      }
+      return true;
+    } finally {
+      if(acquired) await releaseQueueLease(scope);
+      state.queueStartEditing=false;
+      markManagerDirty();renderUi();requestAutoRun();
+    }
   }
 
   function canEditQueueMessage(item) {
@@ -3858,16 +3929,7 @@
     }
 
     if (action === "move-up" || action === "move-down") {
-      const id = getItemIdFromAction(actionEl);
-      const index = state.queue.findIndex((item) => item.id === id);
-      if (index < 0 || state.running) return;
-      const targetIndex = action === "move-up" ? index - 1 : index + 1;
-      if (targetIndex < 0 || targetIndex >= state.queue.length) return;
-      const [item] = state.queue.splice(index, 1);
-      state.queue.splice(targetIndex, 0, item);
-      storageSet(state);
-      markManagerDirty();
-      renderUi();
+      await moveQueueMessage(getItemIdFromAction(actionEl),action==="move-up"?-1:1);
       return;
     }
 

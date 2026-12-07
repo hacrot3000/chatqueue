@@ -1021,6 +1021,27 @@ async function runChecks(read, URLCtor = URL) {
     check("active, prepared, submitted, uncertain, and rollover rows are protected",!editable(row,{queue:[row],running:true})&&["prepared","sending","awaiting-response","uncertain"].every(status=>!editable({...row,status},{queue:[],running:false}))&&!editable({...row,kind:"rollover"},{queue:[],running:false})&&!editable({...row,submission:{}},{queue:[],running:false}));
     check("empty current input opens a multiline editor without touching native composer",content.includes('await addCurrentComposerToQueue(true);')&&content.includes('if(promptWhenEmpty) openQueueMessageEditor();')&&content.includes('data-cqs-message-editor-text'));
     check("edits check original text and scope under the lease",content.includes('item.text===draft.original')&&content.includes('const saved=await storageGet(scope);')&&content.includes('item.text=text;'));
+    const moveSource=extract(content,"  function editableQueueMessage(","  function canEditQueueMessage(");
+    const pending=id=>({id,text:id,status:"pending",repeatRemaining:id==="b"?"unlimited":3});
+    const moveState={queue:[pending("a"),pending("b"),pending("c")],running:true};
+    const moves=new Function("state","canEditRepeat",moveSource+";return {queueMovePair,canMoveQueueMessage,swapQueueMessage};")(moveState,()=>true);
+    check("running queue allows pending neighbors to swap",moves.canMoveQueueMessage("b",1)&&moves.canMoveQueueMessage("c",-1));
+    check("active head cannot move or be crossed",!moves.canMoveQueueMessage("a",1)&&!moves.canMoveQueueMessage("b",-1));
+    check("pending swap preserves all rows and Unlimited",moves.swapQueueMessage(moveState,"b",1,"c")&&moveState.queue.map(x=>x.id).join(",")==="a,c,b"&&moveState.queue[2].repeatRemaining==="unlimited");
+    check("stale neighbor rejected without mutating queue",!moves.swapQueueMessage(moveState,"b",-1,"a")&&moveState.queue.map(x=>x.id).join(",")==="a,c,b");
+    moveState.running=false;
+    check("stopping enables valid head moves immediately",moves.canMoveQueueMessage("a",1)&&moves.canMoveQueueMessage("c",-1));
+    check("queue edges and invalid directions stay disabled",!moves.canMoveQueueMessage("a",-1)&&!moves.canMoveQueueMessage("b",1)&&!moves.canMoveQueueMessage("c",2));
+    for(const status of ["prepared","sending","awaiting-response","uncertain"]) {
+      moveState.queue[1].status=status;
+      check("cannot cross "+status+" row",!moves.canMoveQueueMessage("a",1)&&!moves.canMoveQueueMessage("b",-1)&&!moves.canMoveQueueMessage("c",1));
+    }
+    moveState.queue[1].status="pending";moveState.queue[1].kind="rollover";
+    check("frozen handoff cannot be moved or crossed",!moves.canMoveQueueMessage("a",1)&&!moves.canMoveQueueMessage("b",-1));
+    moveState.queue[1].kind="";moveState.rolloverJournal={id:"pending"};
+    check("pending rollover journal blocks reorder",!moves.canMoveQueueMessage("a",1));
+    check("move controls refresh on every live manager update",extract(content,"  function renderRepeatControls(","  async function changeItemRepeat(").includes("button.disabled=!canMoveQueueMessage(item.id,delta)"));
+
     const src=extract(content,"  function renderStartEditState(","  function renderRolloverSettings(");
     const input={value:"Tiếp",readOnly:false},out={};
     const render=new Function("rolloverInputState","setTextIfChanged",src+";return renderStartEditState;")({get:()=>({saved:"tiếp"})},(el,v)=>el.textContent=v);

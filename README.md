@@ -120,7 +120,7 @@ The extension waits for a response to complete before processing the next prompt
 
 Click **+ Queue current input** to queue the native composer contents as before. If the composer is empty, a multiline editor opens in the Queue tab; enter text and choose **Add to queue**, or **Cancel**. This does not modify the native composer. Use a line containing `---` to separate multiple messages.
 
-Each unsubmitted queue row has an **Edit** button. Edit the message in the multiline editor, then choose **Save changes** or **Cancel**. Its repeat count, including Unlimited, and queue position remain unchanged. A running head, prepared or submitted message, and frozen rollover Start message cannot be edited. Later pending rows can be edited while the queue is running.
+Each unsubmitted queue row has an **Edit** button. Edit the message in the multiline editor, then choose **Save changes** or **Cancel**. Its repeat count, including Unlimited, and queue position remain unchanged. A running head, prepared or submitted message, and frozen rollover Start message cannot be edited. Later pending rows can be edited while the queue is running. **Move up** and **Move down** also work during a running queue for adjacent pending, unsubmitted rows. The active head and frozen rollover Start message stay in place; prepared, submitted and uncertain rows cannot be moved or crossed. Button availability follows the live queue state, and reordering preserves every row's text, repeat count and submission state.
 
 ### Repeat a message
 
