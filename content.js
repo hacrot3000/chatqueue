@@ -4833,18 +4833,23 @@
     }
     state.draftMigrationStage="waiting-scope-transfer";
     reportQueueWait("scope-migration-wait","after-send");
-    const start=Date.now();
-    while(Date.now()-start<20000) {
+    // Background tabs can sleep longer than any wall-clock deadline.
+    // Migration completion and explicit failure, not elapsed time, decide
+    // the outcome. Keep the already-submitted receipt and never send here.
+    while(true) {
       if(state.abort||state.userStopped||state.storageFault||state.leaseInterrupted||state.rolloverJournal?.id) return false;
-      if(getScopeKeyForLocation()!==target) break;
+      if(getScopeKeyForLocation()!==target
+        || ![source,target].includes(state.activeRunScope)
+        || ![source,target].includes(state.scopeKey)) {
+        state.draftMigrationStage="scope-transfer-unconfirmed";
+        state.runStopCause="state-changed";
+        state.abort=true;
+        return false;
+      }
       if(state.activeRunScope===target&&state.scopeKey===target&&state.leaseScope===target&&!state.scopeSwitching&&!state.leaseTransferInFlight) return true;
-      if(!state.scopeSwitching) void switchQueueScopeIfNeeded();
+      if(!state.scopeSwitching&&!state.leaseTransferInFlight) void switchQueueScopeIfNeeded();
       await wait(150);
     }
-    state.draftMigrationStage="scope-transfer-unconfirmed";
-    state.runStopCause="state-changed";
-    state.abort=true;
-    return false;
   }
 
   async function waitForResponseFinished(submission, timeoutMs = Infinity) {
@@ -5390,12 +5395,24 @@
       && Boolean(getSendButton(true));
   }
 
+  // Recover the old scope-transfer timeout only when the accepted prompt
+  // receipt belongs to this exact destination and still matches the DOM.
+  // This never consumes a repetition or changes it back to pending.
+  function canRecoverAcceptedMigration(value) {
+    const head=value.queue[0],receipt=head?.submission;
+    return Boolean(value.pausedReason==="error" && value.lastFailureCode==="state-changed"
+      && !value.userStopped && !value.rolloverId && !value.rolloverJournal?.id
+      && value.scopeKey===getScopeKeyForLocation() && head?.status==="awaiting-response"
+      && receipt?.acceptedUserKey && draftSubmissionRouteMatches(receipt,value.scopeKey)
+      && acceptedSubmissionKey(head)===receipt.acceptedUserKey);
+  }
+
   async function recoverPreparedAfterManualSend() {
     const head=state.queue[0];
     if (!state.initialized || state.running || state.runPromise || state.userStopped || state.pausedReason!=="error"
       || state.storageFault || state.scopeSwitching || state.queueStartEditing || state.rolloverRecovering
       || state.rolloverId || state.rolloverJournal?.id || state.scheduledSendActive
-      || (!preparedSubmissionAccepted(head)&&!canRecoverPreparedTimeout(state))) return;
+      || (!preparedSubmissionAccepted(head)&&!canRecoverPreparedTimeout(state)&&!canRecoverAcceptedMigration(state))) return;
     const scope=state.scopeKey;
     if (scope!==getScopeKeyForLocation()) return;
     state.queueStartEditing=true;
@@ -5415,9 +5432,9 @@
         item.status="awaiting-response";
         item.submission.prepared=false;
         rememberRolloverAcceptance(item);
-      } else if (!canRecoverPreparedTimeout(state)) return;
-      // A recovered pre-click timeout keeps its prepared receipt and repeats.
-      // The normal run revalidates everything under the lease before Send.
+      } else if (!canRecoverPreparedTimeout(state)&&!canRecoverAcceptedMigration(state)) return;
+      // Keep the original receipt and repeats. A recovered accepted migration
+      // resumes waiting for the existing response, never replays the prompt.
       state.pausedReason="";
       state.lastFailureCode="";
       const result=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_SAVE",scopeKey:scope,token:state.leaseToken,snapshot:serializeQueueState(state,scope)});
