@@ -13,6 +13,8 @@
 > [!NOTE]
 > [ChatQueue](https://github.com/hacrot3000/chatqueue/) is an independently maintained third-party Firefox extension, based on ChatGPT Queue Sender. It is not an official OpenAI product and does not require an OpenAI API key. Download or build the current version from this repository; the original upstream Firefox Add-ons listing is a separate distribution and may not include these changes.
 
+The full English add-on listing text is maintained in [ADDON_DESCRIPTION.md](ADDON_DESCRIPTION.md). AMO listing metadata must be published separately by the listing owner.
+
 ## Overview
 
 Prepare prompts once and let ChatQueue submit them through the existing ChatGPT composer, in order, as the current response finishes. It is designed for long coding, review, research, and other multi-step workflows that would otherwise require repeatedly returning to the same browser tab.
