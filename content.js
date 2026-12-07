@@ -634,7 +634,7 @@
       if (!target||state.storageFault||getScopeKeyForLocation()!==newScopeKey||state.scopeKey!==oldScopeKey
         ||target.queue?.length||target.newConversationMessage||target.autoStopEnabled===true||target.pausedReason==="condition-met"||target.queueStartAt||target.rolloverId||target.rolloverDraft?.id) return false;
       const head=state.queue[0];
-      if(state.rolloverDraft?.id && (head?.status!=="awaiting-response" || !rolloverBindingMatches(state,state.rolloverDraft) || !rolloverDraftMatchesConversation(state.rolloverDraft))) return false;
+      if(state.rolloverDraft?.id && (head?.status!=="awaiting-response" || !rolloverTargetPromptMatches(state,state.rolloverDraft,head) || !rolloverDraftMatchesConversation(state.rolloverDraft))) return false;
       if(head?.status==="awaiting-response") {
         const accepted=acceptedSubmissionKey(head);
         if(!accepted) return false;
@@ -4045,6 +4045,21 @@
       && binding.text===composeRolloverMessage(value));
   }
 
+  // The source transaction is immutable. Once staged in its verified target,
+  // the live Auto Stop preference may change without editing the frozen prompt.
+  // Validate the original prompt using the binding's original flag, not the
+  // target's current flag. Legacy markers only accept either exact composition.
+  function rolloverTargetPromptMatches(value,marker,item) {
+    if(!marker?.id || item?.kind!=="rollover" || item.id!=="rollover-"+marker.id) return false;
+    const binding=marker.binding;
+    if(binding) {
+      return typeof binding.autoStopEnabled==="boolean"
+        && rolloverBindingMatches({...value,autoStopEnabled:binding.autoStopEnabled},marker)
+        && item.text.trim()===binding.text;
+    }
+    return [false,true].some(enabled=>item.text.trim()===composeRolloverMessage({...value,autoStopEnabled:enabled}));
+  }
+
   function planRollover(saved, id, newScope, marker=null) {
     if(marker && (marker.id!==id || saved.scopeKey!==marker.scope || !rolloverBindingMatches(saved,marker))) return null;
     const text = marker?.binding?.text ?? composeRolloverMessage(saved);
@@ -4148,9 +4163,11 @@
     if(value.storageFault) return "Extension storage is unavailable.";
     if(value.scopeSwitching || value.leaseTransferInFlight) return "Conversation is switching.";
     if(value.autoStopSaving || value.queueStartEditing) return "Saving settings.";
-    if(value.rolloverId || value.rolloverJournal?.id || value.rolloverDraft?.id || value.rolloverRecovering
-      || value.queue.some(item=>item.kind==="rollover") || value.reloadRecoveryCandidate?.scope===value.scopeKey)
-      return "A continuation handoff is pending. Recover or finish that handoff first.";
+    if(value.rolloverId || value.rolloverJournal?.id || value.rolloverRecovering
+      || value.reloadRecoveryCandidate?.scope===value.scopeKey)
+      return "A conversation transfer is being committed or awaits recovery.";
+    // A staged/accepted handoff in the target is ordinary active work.
+    // Toggling the preference never changes its queued text or receipt.
     if(value.scheduledSendActive) return "A one-time scheduled send is active.";
     if(value.running) {
       if(value.abort || value.userStopped || value.leaseInterrupted || value.activeRunScope!==value.scopeKey
@@ -4183,12 +4200,12 @@
     const instruction=manager.querySelector("[data-cqs-auto-stop-instruction]");
     if(instruction.value!==autoStopInstruction()) instruction.value=autoStopInstruction();
     const status=state.pausedReason==="condition-met"?"Condition met — queue stopped. Resume from the Queue tab."
-      : state.autoStopEnabled?"Enabled — waiting for [CHATQUEUE:DONE].":"Disabled — regular queue behavior.";
+      : state.autoStopEnabled?"Enabled — waiting for [CHATQUEUE:DONE]. The instruction is added to the next automatic new chat; no prompt is sent now.":"Disabled — regular queue behavior.";
     setTextIfChanged(manager.querySelector("[data-cqs-auto-stop-status]"),status+(blocker?" "+blocker:""));
   }
 
-  // Use the same conversation lease as queue execution. Never change a
-  // generated/in-flight handoff or overwrite a newer snapshot from another tab.
+  // Use the same conversation lease as queue execution. The live preference
+  // is independent of a frozen handoff; never change its text or receipt.
   async function changeAutoStopSetting(enabled,resume=false) {
     if(!autoStopEditable() || getScopeKeyForLocation()!==state.scopeKey || (resume&&state.running)) {renderUi();return;}
     const scope=state.scopeKey;
@@ -4221,7 +4238,7 @@
       const saved=await storageGet(scope);
       if(!saved||state.storageFault||state.scopeKey!==scope||getScopeKeyForLocation()!==scope) return;
       applySavedQueueState(saved);
-      if(state.rolloverId||state.rolloverJournal?.id||state.rolloverDraft?.id||state.reloadRecoveryCandidate?.scope===scope||state.queue.some(item=>item.kind==="rollover")) return;
+      if(state.rolloverId||state.rolloverJournal?.id||state.rolloverRecovering||state.reloadRecoveryCandidate?.scope===scope) return;
       if(resume) {
         if(state.pausedReason!=="condition-met"||state.queue.some(item=>item.status==="uncertain")) return;
         state.pausedReason="";
@@ -4595,7 +4612,7 @@
       return planRollover(source,marker.id,scope,marker);
     }
     if(source.rolloverDraft?.id!==marker.id || source.queue[0]?.kind!=="rollover" || source.queue[0].id!=="rollover-"+marker.id
-      || (marker.binding && (!rolloverBindingMatches(source,marker)||source.queue[0].text!==marker.binding.text))) return null;
+      || !rolloverTargetPromptMatches(source,marker,source.queue[0])) return null;
     return {source:null,target:{...source,queue:source.queue.map(row=>({...row,submission:row.submission?{...row.submission}:null}))}};
   }
 
@@ -4920,7 +4937,8 @@
           reloadRecoveryStage:state.reloadRecoveryStage, reloadRecoveryCandidateCount:state.reloadRecoveryCandidate?.scope===state.scopeKey?state.reloadRecoveryCandidate.count:0,
           headKind:state.queue[0]?.kind||"ordinary",
           handoffBindingPresent:Boolean(state.rolloverDraft?.binding||state.rolloverJournal?.binding),
-          handoffBindingMatches:state.rolloverDraft?.binding?rolloverBindingMatches(state,state.rolloverDraft):null,
+          handoffBindingMatches:state.rolloverDraft?.binding?rolloverTargetPromptMatches(state,state.rolloverDraft,state.queue[0]):null,
+           autoStopEditBlock:autoStopEditBlock(),
           acceptedReceiptPresent:Boolean(state.queue[0]?.submission?.acceptedUserKey),
           acceptedReceiptRouteMatches:Boolean(state.queue[0]?.submission&&draftSubmissionRouteMatches(state.queue[0].submission)),
           hasLease: Boolean(state.leaseToken),
@@ -5134,7 +5152,7 @@
       const ready=()=>!normalizeText(getComposerText()) && isConversationReadyToSubmit() && Boolean(getAssistantCompletionControl());
       const correctionRequired=item.kind==="rollover" && state.lastFailureCode==="handoff-text-mismatch";
       if(correctionRequired) {
-        const user=getLatestUserTurn(),key=getTurnIdentity(user,"user"),wanted=composeRolloverMessage(state);
+        const user=getLatestUserTurn(),key=getTurnIdentity(user,"user"),wanted=item.text;
         if(!ready() || !/^user:(?:id|virtual):/.test(key) || key===item.submission.acceptedUserKey || !acceptedPromptTextMatches(user,wanted)) {
           showToast("Start message mismatch. Send the correct saved Start message manually and wait for its response before Retry.",{duration:8000});return;
         }
@@ -5952,8 +5970,7 @@
         if (state.rolloverDraft?.id && current.kind!=="rollover" && !state.rolloverDraft.acceptedUserKey) {
           throw new Error("Continuation handoff not yet verified; ordinary queue send blocked");
         }
-        if (current.kind==="rollover" && state.rolloverDraft?.id && (current.id!=="rollover-"+state.rolloverDraft.id
-          || !rolloverBindingMatches(state,state.rolloverDraft) || current.text.trim()!==(state.rolloverDraft.binding?.text ?? composeRolloverMessage(state))
+        if (current.kind==="rollover" && state.rolloverDraft?.id && (!rolloverTargetPromptMatches(state,state.rolloverDraft,current)
           || (isDraftScope(state.scopeKey)&&!isVerifiedProjectDraft(location.pathname,state.rolloverDraft.project)))) {
           throw new Error("Continuation handoff differs from saved Start new conversation message; send blocked");
         }
