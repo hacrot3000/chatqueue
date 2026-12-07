@@ -37,3 +37,44 @@ assert.equal(stopped.pausedReason,'condition-met');
 assert.equal(stopped.autoRunArmed,false);
 assert.equal(stopped.queue,saved.queue);
 console.log('Auto Stop helper tests passed');
+
+const editSource=slice('  function autoStopEditBlock(', '  function renderAutoStopSettings(');
+const editContext=vm.createContext({Date});
+vm.runInContext(editSource+'\nthis.editApi={autoStopEditBlock,autoStopEditable};',editContext);
+const {autoStopEditBlock,autoStopEditable}=editContext.editApi;
+const idle={initialized:true,scopeKey:'conversation:fixture',queue:[]};
+const running={...idle,running:true,runPromise:{},activeRunScope:idle.scopeKey,leaseScope:idle.scopeKey,leaseToken:'valid',leaseExpiresAt:Date.now()+60000};
+assert.equal(autoStopEditable(idle),true);
+assert.equal(autoStopEditable(running),true);
+assert.equal(autoStopEditable({...running,leaseInterrupted:true}),false);
+assert.equal(autoStopEditable({...running,leaseExpiresAt:0}),false);
+assert.equal(autoStopEditable({...running,leaseScope:'other'}),false);
+assert.equal(autoStopEditable({...running,abort:true}),false);
+assert.equal(autoStopEditable({...running,autoStopSaving:true}),false);
+assert.equal(autoStopEditable({...running,rolloverDraft:{id:'transfer'}}),false);
+assert.equal(autoStopEditable({...idle,queue:[{kind:'rollover'}]}),false);
+assert.equal(autoStopEditable({...idle,runPromise:{}}),false);
+assert.equal(autoStopEditable({...idle,reloadRecoveryCandidate:{scope:idle.scopeKey}}),false);
+assert.equal(autoStopEditable({...idle,storageFault:true}),false);
+assert.ok(autoStopEditBlock({...running,scopeSwitching:true}).includes('switching'));
+assert.ok(source.includes('data-cqs-action="toggle-auto-stop"'));
+assert.ok(source.includes('enabled?"Disable Auto Stop":"Enable Auto Stop"'));
+
+const saveSource=slice('  async function changeAutoStopSetting(', '  function renderRolloverSettings(');
+const activeState={...running,autoStopEnabled:false,queue:[{id:'next',repeatRemaining:'unlimited'}]};
+const snapshots=[];
+const activeContext=vm.createContext({
+  state:activeState,autoStopEditable:()=>autoStopEditable(activeState),getScopeKeyForLocation:()=>idle.scopeKey,
+  storageSet:async(value,scope)=>{snapshots.push({enabled:value.autoStopEnabled,scope,queue:value.queue});return true;},
+  renderUi:()=>{},showToast:()=>{}
+});
+vm.runInContext(saveSource+'\nthis.change=changeAutoStopSetting;',activeContext);
+await activeContext.change(true);
+assert.equal(activeState.autoStopEnabled,true);
+assert.equal(activeState.autoStopSaving,false);
+assert.equal(activeState.running,true);
+assert.equal(snapshots[0].queue,activeState.queue);
+await activeContext.change(false);
+assert.equal(activeState.autoStopEnabled,false);
+assert.deepEqual(snapshots.map(x=>x.enabled),[true,false]);
+console.log('Auto Stop active queue editing tests passed');

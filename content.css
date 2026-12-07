@@ -930,5 +930,25 @@ button#cqs-floating-button[data-cqs-theme="dark"] {
 }
 #cqs-manager [data-cqs-tab-panel][hidden] { display: none !important; }
 #cqs-manager .cqs-auto-stop-panel { gap: 12px; padding: 12px 16px; }
-#cqs-manager .cqs-auto-stop-toggle { display: flex; gap: 8px; align-items: center; }
+#cqs-manager .cqs-auto-stop-toggle { display: grid; gap: 8px; align-items: center; }
+#cqs-manager .cqs-auto-stop-title { font-weight: 700; font-size: 13px; }
+#cqs-manager button[data-cqs-auto-stop-enabled] {
+  display: block;
+  width: 100%;
+  min-height: 36px;
+  padding: 8px 12px;
+  border: 1px solid rgba(16, 163, 127, .8);
+  border-radius: 8px;
+  background: #087f5b;
+  color: #fff;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+#cqs-manager button[data-cqs-auto-stop-enabled][aria-pressed="true"] {
+  background: var(--main-surface-primary, #fff);
+  color: var(--text-primary, #111827);
+  border-color: currentColor;
+}
+#cqs-manager button[data-cqs-auto-stop-enabled]:disabled { opacity: .55; cursor: not-allowed; }
 #cqs-manager .cqs-auto-stop-panel textarea { width: 100%; box-sizing: border-box; resize: vertical; }
