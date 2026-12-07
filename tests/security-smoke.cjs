@@ -754,6 +754,42 @@ async function runChecks(read, URLCtor = URL) {
   check("composer-draft recovery requires exact owned draft",content.includes('["send-control-timeout","composer-draft"].includes(value.lastFailureCode)')&&extract(content,"  function canRecoverPreparedTimeout(","  async function recoverPreparedAfterManualSend(").includes("ownsPreparedComposer(head)&&isConversationReadyToSubmit()"));
   check("native click still follows durable sending marker",content.includes('item.status="sending";\n    if (!(await storageSet(state)))')&&content.includes('assertReadyForSubmission(snapshot,item.text);'));
   }
+
+  {
+    const code=extract(bg,"  const QUEUE_LEASE_TTL_MS","  function claimLegacyQueue(");
+    let store={},ownerMode="same";
+    const api={storage:{local:{get:async()=>JSON.parse(JSON.stringify(store)),set:async v=>{store={...store,...JSON.parse(JSON.stringify(v))};}},session:{get:async()=>({})}},tabs:{get:async id=>{
+      if(ownerMode==="closed")throw Error("Invalid tab ID: "+id);
+      if(ownerMode==="permission")throw Error("Access denied");
+      return {id,url:ownerMode==="same"?"https://chatgpt.com/c/fixture-owner":"https://chatgpt.com/c/fixture-other"};
+    }}};
+    // Use Node's URL normally; a minimal parser is sufficient for the two
+    // fixed HTTPS fixture URLs when running the targeted test in an isolate.
+    const fixtureURL=typeof URL==="function"?URL:class{constructor(value){const m=/^(https:\/\/[^/]+)(\/.*)$/.exec(value);if(!m)throw Error("url");this.origin=m[1];this.pathname=m[2];}};
+    const locks=new Function("api","URL",code+";return {acquireQueueLease,renewQueueLease,saveQueueUnderLease};")(api,fixtureURL);
+    const a={tab:{id:51}},b={tab:{id:52}},scope="conversation:fixture-owner",other="conversation:fixture-other";
+    const first=await locks.acquireQueueLease({scopeKey:scope},a);
+    const separate=await locks.acquireQueueLease({scopeKey:other},b);
+    check("independent conversations remain independently owned",first.ok&&separate.ok&&first.token!==separate.token);
+    let denied=await locks.acquireQueueLease({scopeKey:scope},b);
+    check("real conflict identifies owner tab and same scope",!denied.ok&&denied.reason==="owned-by-another-tab"&&denied.ownerTabId===51&&denied.ownerState==="open-same-scope"&&denied.ownerRemainingMs>0);
+    ownerMode="other";denied=await locks.acquireQueueLease({scopeKey:scope},b);
+    check("live owner on another route is not stolen during possible transfer",!denied.ok&&denied.ownerState==="open-other-route");
+    ownerMode="permission";denied=await locks.acquireQueueLease({scopeKey:scope},b);
+    check("owner inspection failure remains fail closed",!denied.ok&&denied.ownerState==="unknown");
+    ownerMode="closed";const next=await locks.acquireQueueLease({scopeKey:scope},b);
+    check("confirmed closed owner is reclaimed with fresh token",next.ok&&next.recoveredClosedOwner&&next.token!==first.token);
+    check("closed former owner cannot renew or overwrite successor",!(await locks.renewQueueLease({scopeKey:scope,token:first.token},a)).ok&&!(await locks.saveQueueUnderLease({scopeKey:scope,token:first.token,snapshot:{scopeKey:scope,queue:[]}},a)).ok);
+    check("other conversation lock unchanged by recovery",store.cqs_queue_sender_session_leases_v1.leases[other].token===separate.token);
+    const clientSource=extract(content,"  function leaseAttemptSummary(","  async function acquireQueueLease(");
+    const client=new Function("normalizeLeaseFailure","isDraftScope",clientSource+";return {leaseFailureMessage,leaseAttemptSummary};")(x=>x,s=>s.startsWith("draft-tab:"));
+    check("runtime disconnect is never described as another tab",client.leaseFailureMessage({reason:"runtime-disconnected"}).includes("Reload")&&!client.leaseFailureMessage({reason:"runtime-disconnected"}).includes("Another tab"));
+    check("storage failure has its own reason",client.leaseFailureMessage({reason:"lease-storage-unavailable"}).includes("lease-storage-unavailable"));
+    check("actual ownership error gives tab ID and expiry",client.leaseFailureMessage({reason:"owned-by-another-tab",ownerTabId:51,ownerState:"open-other-route",ownerRemainingMs:15000}).includes("tab ID 51")&&client.leaseFailureMessage({reason:"owned-by-another-tab",ownerRemainingMs:15000}).includes("15s"));
+    const summary=client.leaseAttemptSummary({ownerTabId:51,ownerState:"open-other-route",ownerRemainingMs:9000,token:"secret",url:"https://private.example"},"conversation:secret","owned-by-another-tab");
+    check("lease diagnostics contain no token, URL or conversation identifier",!JSON.stringify(summary).includes("secret")&&!JSON.stringify(summary).includes("private.example"));
+    check("manual stale retry records and reports exact acquire failure",content.includes('captureQueueDiagnostic("queue-lock-acquire-failed",reason,"acquire-lease")')&&extract(content,"  async function retryStalePrepared(","  function acceptedPromptTextMatches(").includes("leaseFailureMessage(lease)"));
+  }
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;

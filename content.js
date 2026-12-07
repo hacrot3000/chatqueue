@@ -76,6 +76,8 @@
     leaseExpiresAt: 0,
     leaseFailure: "",
     leaseFailureCount: 0,
+    lastLeaseAttempt: null,
+    lastLeaseAttemptScope: "",
     leaseRetryAt: 0,
     leaseRetryTimer: null,
     leaseRenewTimer: null,
@@ -329,13 +331,42 @@
     state.abort=true;
   }
 
+  function leaseAttemptSummary(response,scopeKey,reason="") {
+    const ownerState=["open-same-scope","open-other-route","open-route-unknown","unknown","closed"].includes(response.ownerState)?response.ownerState:"";
+    return {ok:!reason,reason,scopeKind:isDraftScope(scopeKey)?"draft":"conversation",
+      ownerTabId:Number.isInteger(response.ownerTabId)&&response.ownerTabId>=0?response.ownerTabId:null,
+      ownerState,ownerRemainingMs:Number.isFinite(response.ownerRemainingMs)?Math.max(0,Math.min(180000,response.ownerRemainingMs)):null,
+      recoveredClosedOwner:response.recoveredClosedOwner===true,atMs:Date.now()};
+  }
+
+  function leaseFailureMessage(lease) {
+    const reason=normalizeLeaseFailure(lease?.reason);
+    if(reason==="owned-by-another-tab") {
+      const id=Number.isInteger(lease.ownerTabId)?" (tab ID "+lease.ownerTabId+")":"";
+      const seconds=Number.isFinite(lease.ownerRemainingMs)?" Lock expires in about "+Math.ceil(lease.ownerRemainingMs/1000)+"s unless renewed.":"";
+      const relation=lease.ownerState==="open-other-route"?" The owner is currently on a different route; a continuation transfer may be holding this lock.":"";
+      return "Another tab holds this conversation lock"+id+"."+relation+seconds+" Queue preserved.";
+    }
+    if(["runtime-disconnected","background-unavailable"].includes(reason)) return "Extension background is disconnected ["+reason+"]. Reload this ChatGPT tab after updating the extension; queue preserved.";
+    return "Queue lock unavailable ["+reason+"]. Retry when available; queue preserved.";
+  }
+
   async function acquireQueueLease(scopeKey) {
     const response = await sendLeaseMessage({type:"CQS_QUEUE_LEASE_ACQUIRE",scopeKey});
     if (response.ok !== true || typeof response.token !== "string" || !response.token
       || !Number.isFinite(response.expiresAt) || response.expiresAt <= Date.now()) {
-      return {ok:false,reason:normalizeLeaseFailure(response.ok === true ? "lease-invalid-reply" : response.reason),
+      const reason=normalizeLeaseFailure(response.ok === true ? "lease-invalid-reply" : response.reason);
+      const prior=state.lastLeaseAttempt;
+      const attempt=leaseAttemptSummary(response,scopeKey,reason);
+      const capture=!prior||prior.ok||prior.reason!==reason||prior.ownerTabId!==attempt.ownerTabId||prior.ownerState!==attempt.ownerState
+        ||state.lastLeaseAttemptScope!==scopeKey||Date.now()-(prior.capturedAtMs||0)>=30000;
+      attempt.capturedAtMs=capture?Date.now():prior.capturedAtMs;
+      state.lastLeaseAttempt=attempt;state.lastLeaseAttemptScope=scopeKey;
+      if(capture) captureQueueDiagnostic("queue-lock-acquire-failed",reason,"acquire-lease");
+      return {ok:false,reason,ownerTabId:attempt.ownerTabId,ownerState:attempt.ownerState,ownerRemainingMs:attempt.ownerRemainingMs,
         retryAfterMs:Math.max(1000,Math.min(60000,Number(response.retryAfterMs)||3000))};
     }
+    state.lastLeaseAttempt=leaseAttemptSummary(response,scopeKey);state.lastLeaseAttemptScope=scopeKey;
     stopLeaseRenewal();
     state.leaseToken=response.token;
     state.leaseScope=scopeKey;
@@ -2981,7 +3012,7 @@
       if (state.storageFault || getScopeKeyForLocation() !== scope || state.scopeKey !== scope) return;
       const lease = await acquireQueueLease(scope);
       if (!lease.ok) {
-        showToast(tr("另一分頁正在執行佇列，無法變更時間。", "Another tab owns the queue. Could not change the start time."));
+        showToast(leaseFailureMessage(lease),{duration:8000});
         return;
       }
       acquired = true;
@@ -3084,7 +3115,7 @@
       await state.pendingPersist;
       if (state.storageFault || getScopeKeyForLocation()!==scope) return;
       const lease=await acquireQueueLease(scope);
-      if (!lease.ok) {showToast("Queue lock unavailable; repeat count unchanged.");return;}
+      if (!lease.ok) {showToast(leaseFailureMessage(lease),{duration:8000});return;}
       acquired=true;
       const saved=await storageGet(scope);
       if (!saved || state.storageFault || getScopeKeyForLocation()!==scope) return;
@@ -3888,7 +3919,7 @@
       await state.pendingPersist;
       if (state.storageFault || getScopeKeyForLocation()!==scope) return;
       const lease=await acquireQueueLease(scope);
-      if (!lease.ok) { showToast("Another tab owns this queue. Settings not changed."); return; }
+      if (!lease.ok) { showToast(leaseFailureMessage(lease),{duration:8000}); return; }
       acquired=true;
       const saved=await storageGet(scope);
       if (!saved || getScopeKeyForLocation()!==scope) return;
@@ -3964,7 +3995,7 @@
       await state.pendingPersist;
       if (state.storageFault || getScopeKeyForLocation()!==scope) return;
       const lease=await acquireQueueLease(scope);
-      if (!lease.ok) return;
+      if (!lease.ok) {if(manual)showToast(leaseFailureMessage(lease),{duration:8000});return;}
       acquired=true;
       const saved=await storageGet(scope);
       if (!saved || getScopeKeyForLocation()!==scope || !findConversationLimitNotice()) return;
@@ -4424,6 +4455,7 @@
           draftMigrationStage:state.draftMigrationStage, runStopCause:safeFailureCode(state.runStopCause), leaseTransferInFlight:state.leaseTransferInFlight,
           hasLease: Boolean(state.leaseToken),
           leaseFailure: state.leaseFailure ? normalizeLeaseFailure(state.leaseFailure) : "",
+          lastLeaseAttempt:state.lastLeaseAttemptScope===state.scopeKey?state.lastLeaseAttempt:null,
           leaseFailureCount: state.leaseFailureCount, leaseValid: Boolean(state.leaseToken && state.leaseExpiresAt>Date.now()),
           leaseInterrupted: state.leaseInterrupted, leaseRemainingMs: Math.max(0,state.leaseExpiresAt-Date.now()), userStopped: state.userStopped,
           handoffConfigured: Boolean(state.newConversationMessage.trim()), transferPending: Boolean(state.rolloverId || state.rolloverJournal?.id), rolloverBlock: state.rolloverBlock },
@@ -4476,7 +4508,7 @@
       return report;
     } catch (_) {
       // A DOM probe or invalidated context must not erase the reason for failure.
-      const report = { schema: "cqs.queue.diagnostics.v1", capturedAt: new Date().toISOString(), trigger, reason: safeFailureCode(reason) || "queue-error", phase: phase || "unknown", partial: true, reasoningSelectionFailure:reasoningPreference.lastFailure };
+      const report = { schema: "cqs.queue.diagnostics.v1", capturedAt: new Date().toISOString(), trigger, reason: safeFailureCode(reason) || "queue-error", phase: phase || "unknown", partial: true, reasoningSelectionFailure:reasoningPreference.lastFailure, lastLeaseAttempt:state.lastLeaseAttemptScope===state.scopeKey?state.lastLeaseAttempt:null };
       state.lastQueueDiagnostic = report;
       try { Promise.resolve((firefoxApi || chromeApi).storage.local.set({ [QUEUE_DIAGNOSTIC_KEY]: report, ...(state.tabId>=0?{[QUEUE_DIAGNOSTIC_KEY+":"+state.tabId]:report}:{}) })).catch(() => {}); } catch (_) {}
       console.warn("[CQS] diagnostic partial: " + report.reason);
@@ -4620,7 +4652,7 @@
       await state.pendingPersist;
       if (scope!==getScopeKeyForLocation() || state.scopeKey!==scope || state.storageFault) return;
       const lease=await acquireQueueLease(scope);
-      if (!lease.ok) {showToast("Queue lock unavailable; messages preserved.");return;}
+      if (!lease.ok) {showToast(leaseFailureMessage(lease),{duration:8000});return;}
       acquired=true;
       const saved=await storageGet(scope);
       if (!saved || state.storageFault || state.scopeKey!==scope || getScopeKeyForLocation()!==scope) return;
@@ -4679,7 +4711,7 @@
       if (scope !== getScopeKeyForLocation() || state.scopeKey !== scope) return;
       const lease = await acquireQueueLease(scope);
       if (!lease.ok) {
-        showToast("Queue is owned by another tab; retry there or wait for the lock.");
+        showToast(leaseFailureMessage(lease),{duration:8000});
         return;
       }
       acquired = true;
@@ -5018,7 +5050,7 @@
 
       const lease = await acquireQueueLease(scopeKey);
       if (!lease.ok) {
-        return { ok: false, message: tr("同一聊天室正在另一個分頁執行佇列，為避免重複或衝突，本次定時發送失敗。", "The same conversation is running a queue in another tab. The scheduled send failed to avoid duplicates or conflicts.") };
+        return {ok:false,message:leaseFailureMessage(lease)};
       }
       leaseAcquired = true;
       if (normalizeText(getComposerText())) {
@@ -5481,6 +5513,7 @@
       || (!preparedSubmissionAccepted(head)&&!canRecoverPreparedTimeout(state)&&!canRecoverAcceptedMigration(state))) return;
     const scope=state.scopeKey;
     if (scope!==getScopeKeyForLocation()) return;
+    if (state.lastLeaseAttemptScope===scope&&state.lastLeaseAttempt?.ok===false&&Date.now()-state.lastLeaseAttempt.atMs<5000) return;
     state.queueStartEditing=true;
     let acquired=false;
     try {

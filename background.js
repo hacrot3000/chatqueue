@@ -112,6 +112,31 @@
     });
   }
 
+  // Reclaim a stale owner only with explicit missing-tab evidence. A live
+  // tab on a different route can legitimately hold a rollover source lock.
+  async function inspectLeaseOwner(existing,scopeKey) {
+    const ownerTabId=existing.tabId;
+    if(!api.tabs?.get) return {ownerTabId,ownerState:"unknown"};
+    try {
+      const tab=await api.tabs.get(ownerTabId);
+      let ownerState="open-route-unknown";
+      if(tab?.id===ownerTabId && typeof tab.url==="string") {
+        try {
+          const u=new URL(tab.url);
+          const trusted=u.origin==="https://chatgpt.com"||u.origin==="https://chat.openai.com";
+          const id=trusted?u.pathname.match(/(?:^|\/)c\/([A-Za-z0-9_-]{8,})(?:\/|$)/)?.[1]:"";
+          const actual=trusted?(id?"conversation:"+id:"draft-tab:"+ownerTabId):"";
+          ownerState=actual===scopeKey?"open-same-scope":"open-other-route";
+        } catch (_) {}
+      }
+      return {ownerTabId,ownerState};
+    } catch(error) {
+      const msg=String(error?.message||"").trim();
+      const missing=new RegExp("^(?:Invalid tab ID|No tab with id):\\s*"+ownerTabId+"\\.?$","i").test(msg);
+      return {ownerTabId,ownerState:missing?"closed":"unknown"};
+    }
+  }
+
   function acquireQueueLease(message, sender) {
     return withQueueLeaseMutation(async () => {
       const scopeKey = String(message?.scopeKey || "").trim();
@@ -120,19 +145,23 @@
       const now = Date.now();
       const { leases } = await readQueueLeaseState(now);
       if (leaseMigrationBlockUntil > now) return {ok:false,reason:"lease-migration-wait",retryAfterMs:leaseMigrationBlockUntil-now};
-      const existing = leases[scopeKey];
+      let existing = leases[scopeKey];
+      let recoveredClosedOwner=false;
       if (existing && existing.tabId !== tabId) {
-        return {
-          ok: false,
-          reason: "owned-by-another-tab",
-          retryAfterMs: Math.max(1000, existing.expiresAt - now),
+        const owner=await inspectLeaseOwner(existing,scopeKey);
+        if(owner.ownerState==="closed") {
+          delete leases[scopeKey];existing=null;recoveredClosedOwner=true;
+        } else return {
+          ok: false,reason:"owned-by-another-tab",...owner,
+          retryAfterMs: Math.max(1000, existing.expiresAt - Date.now()),
+          ownerRemainingMs: Math.max(0,existing.expiresAt-Date.now()),
         };
       }
       const token = existing?.token || makeToken();
-      const expiresAt = now + QUEUE_LEASE_TTL_MS;
+      const expiresAt = Date.now() + QUEUE_LEASE_TTL_MS;
       leases[scopeKey] = { tabId, token, expiresAt };
       await writeQueueLeaseState(leases);
-      return { ok: true, token, expiresAt };
+      return { ok: true, token, expiresAt, recoveredClosedOwner };
     });
   }
 
