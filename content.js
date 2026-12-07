@@ -2242,14 +2242,17 @@
     const wanted=normalizeText(expected);
     if(!wanted) return "";
     const rich=!("value" in input) && input.matches?.(".ProseMirror,[data-composer-markdown]");
-    if(rich && typeof input.innerText==="string" && !normalizeText(input.innerText)) return "";
-    if(normalizeText(readComposerInputText(input))===wanted) return "primary";
-    if(!rich || normalizeText(input.textContent)!==wanted) return "";
+    if(!rich) return normalizeText(readComposerInputText(input))===wanted?"primary":"";
+    if(input.querySelector?.("img,video,audio,iframe,object,embed,canvas,[data-attachment-id],[data-file-id],[contenteditable='false']")) return "";
+    // Require agreement of every representation on non-whitespace
+    // characters, and one exact normalized representation for word boundaries.
     const compact=v=>String(v||"").replace(/\s+/g,"");
-    const rendered=String(input.innerText||"");
-    if(!rendered || compact(rendered)!==compact(expected)) return "";
-    if(input.querySelector?.("img,video,audio,iframe,object,embed,canvas,[data-attachment-id],[data-file-id]")) return "";
-    return "raw-with-rendered-whitespace-check";
+    const rendered=input.innerText,raw=input.textContent,letters=compact(expected);
+    if(typeof rendered!=="string"||!normalizeText(rendered)||compact(rendered)!==letters
+      ||typeof raw!=="string"||compact(raw)!==letters) return "";
+    if(normalizeText(readComposerInputText(input))===wanted) return "primary";
+    if(normalizeText(raw)===wanted) return "raw-with-rendered-whitespace-check";
+    return "";
   }
 
   function composerTextMatches(expected) {
@@ -2274,67 +2277,43 @@
   }
 
   function setComposerText(text) {
-    const input = getComposerInput();
-    if (!input) throw new Error(tr("找不到 ChatGPT 輸入框。請先點一下對話輸入框，或重新整理頁面後再試。", "The ChatGPT composer could not be found. Click the message box or refresh the page and try again."));
-
+    const input=getComposerInput();
+    const value=String(text??"");
+    if(!input) throw new Error(tr("找不到 ChatGPT 輸入框。","The ChatGPT composer could not be found."));
     input.focus();
+    if(input.isConnected===false||getComposerInput()!==input) throw new Error("The composer changed before insertion");
     composerWriteMethod="native-value";
-
-    if ("value" in input) {
-      const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-      if (setter) setter.call(input, text);
-      else input.value = text;
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      input.dispatchEvent(new Event("change", { bubbles: true }));
+    if("value" in input) {
+      const proto=input instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+      const setter=Object.getOwnPropertyDescriptor(proto,"value")?.set;
+      if(setter) setter.call(input,value);else input.value=value;
+      input.dispatchEvent(new Event("input",{bubbles:true}));
+      input.dispatchEvent(new Event("change",{bubbles:true}));
       return input;
     }
-
-    const selection = window.getSelection();
-    const range = document.createRange();
+    const rich=input.matches?.(".ProseMirror,[data-composer-markdown]");
+    const selection=window.getSelection();
+    if(!selection) throw new Error("The composer changed before insertion");
+    const range=document.createRange();
     range.selectNodeContents(input);
     selection.removeAllRanges();
     selection.addRange(range);
-
-    // Use the editor's paste transaction for multiline plain text. No OS
-    // clipboard access, and no duplicate insertion after a handled paste.
-    if (text && /\r|\n/.test(text) && input.matches?.(".ProseMirror,[data-composer-markdown]")) {
-      const before=readComposerInputText(input);
-      try {
-        const data=new DataTransfer();
-        data.setData("text/plain",String(text));
-        const event=new ClipboardEvent("paste",{clipboardData:data,bubbles:true,cancelable:true,composed:true});
-        if(event.clipboardData?.getData("text/plain")===String(text)) {
-          composerWriteMethod="editor-paste";
-          const dispatched=input.dispatchEvent(event);
-          if(!dispatched||event.defaultPrevented||!input.isConnected||readComposerInputText(input)!==before) return input;
-        }
-      } catch (_) {
-        if(!input.isConnected||readComposerInputText(input)!==before) return input;
-      }
+    if(selection.anchorNode&&input.contains&&!input.contains(selection.anchorNode)) throw new Error("The composer changed before insertion");
+    if(rich) {
+      // Exactly one native editing transaction. Synthetic paste may invoke
+      // transformations or an asynchronous second insertion. Never write
+      // innerHTML or dispatch an additional input after the native command.
+      composerWriteMethod="native-plain-text";
+      if(typeof document.execCommand!=="function") throw new Error("The composer changed before submission: native plain text insertion unavailable");
+      document.execCommand(value?"insertText":"delete",false,value||undefined);
+      return input;
     }
     composerWriteMethod="exec-command";
-    if (typeof document.execCommand === "function") {
-      document.execCommand("delete", false);
-      if (text) document.execCommand("insertText", false, text);
-    } else {
-      input.textContent = text;
+    if(typeof document.execCommand==="function") document.execCommand(value?"insertText":"delete",false,value||undefined);
+    else {
+      input.textContent=value;
+      input.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:value?"insertText":"deleteContentBackward",data:value}));
     }
-
-    if (!text) {
-      input.textContent = "";
-      input.innerHTML = "";
-    } else if (normalizeText(readComposerInputText(input)) !== normalizeText(text)) {
-      // Do not replace a ProseMirror document with a bare text node: its
-      // editor model may disagree with the visible DOM and reject Send.
-      if (!input.matches?.(".ProseMirror,[data-composer-markdown]")) input.textContent = text;
-    }
-
-    input.dispatchEvent(new InputEvent("input", {
-      bubbles: true,
-      inputType: text ? "insertText" : "deleteContentBackward",
-      data: text,
-    }));
     return input;
   }
 
@@ -2863,7 +2842,27 @@
 
     list.textContent = "";
 
+    const recovery=!state.queue.length&&state.reloadRecoveryCandidate?.scope===state.scopeKey?state.reloadRecoveryCandidate:null;
+    if(recovery?.rows?.length) {
+      const note=document.createElement("div");
+      note.className="cqs-empty-note";
+      note.textContent="Preserved queue (read-only). Recover queue to resume, or copy the original contents.";
+      list.appendChild(note);
+      for(const [index,row] of recovery.rows.entries()) {
+        const card=document.createElement("article");
+        card.className="cqs-item-card";
+        const label=document.createElement("div");
+        label.textContent=(index+1)+". "+(row.kind==="rollover"?"Start message (already attempted)":"Queued message")+" — "+(row.repeatRemaining==="unlimited"?"Unlimited":row.repeatRemaining+" remaining");
+        const textarea=document.createElement("textarea");
+        textarea.className="cqs-item-textarea";
+        textarea.readOnly=true;textarea.value=row.text;
+        textarea.setAttribute("aria-label","Preserved message "+(index+1));
+        card.append(label,textarea);list.appendChild(card);
+      }
+    }
+
     if (!state.queue.length && !state.scheduleItems.length) {
+      if(recovery?.rows?.length) return;
       const empty = document.createElement("div");
       empty.className = "cqs-empty-note";
       empty.textContent = tr("還沒有佇列或定時訊息。短按加入一般佇列；長按「加入佇列」可設定單次定時發送。", "There are no queued or scheduled messages yet. Click to queue normally, or long-press Add to queue for a one-time scheduled send.");
@@ -3231,7 +3230,8 @@
         : hasScheduled
           ? tr("定時 {count}", "Scheduled {count}", { count: state.scheduleItems.length })
           : tr("佇列 {count}", "Queue {count}", { count: state.queue.length }));
-    if (!state.running && remainingSends>state.queue.length) setTextIfChanged(count,count.textContent+" · "+formatSendCount(remainingSends)+" sends");
+    if(recoveryAvailable) setTextIfChanged(count,"Preserved "+state.reloadRecoveryCandidate.count);
+    else if (!state.running && remainingSends>state.queue.length) setTextIfChanged(count,count.textContent+" · "+formatSendCount(remainingSends)+" sends");
 
     if (state.running) {
       const statusText = getQueueStatusText(state.queue[0]?.status) + (state.queueWaitReason ? " [" + state.queueWaitReason + "]" : "");
@@ -3289,7 +3289,7 @@
       clearBtn.disabled = !hasQueue && !state.queueStartAt;
       setTextIfChanged(clearBtn, hasScheduled ? tr("清空一般佇列", "Clear regular queue") : tr("清空", "Clear"));
     }
-    if (addCurrentBtn) addCurrentBtn.disabled = state.storageFault || state.queue.length >= state.maxQueue;
+    if (addCurrentBtn) addCurrentBtn.disabled = recoveryAvailable || state.storageFault || state.queue.length >= state.maxQueue;
     const resume = getQueueResumeState(state);
     for (const btn of continueBtns) {
       btn.hidden = !resume.visible;
@@ -3306,7 +3306,8 @@
         : state.scheduleItems.length
           ? tr("佇列 {count}/{max} · 定時 {scheduled}", "Queue {count}/{max} · Scheduled {scheduled}", { count: state.queue.length, max: state.maxQueue, scheduled: state.scheduleItems.length })
           : `${state.queue.length}/${state.maxQueue}`);
-      if (remainingSends>state.queue.length) setTextIfChanged(managerCount,managerCount.textContent+" · "+formatSendCount(remainingSends)+" sends remaining");
+      if(recoveryAvailable) setTextIfChanged(managerCount,"Preserved "+state.reloadRecoveryCandidate.count+"/"+state.maxQueue);
+      else if (remainingSends>state.queue.length) setTextIfChanged(managerCount,managerCount.textContent+" · "+formatSendCount(remainingSends)+" sends remaining");
     }
 
     for (const root of [bar,manager]) {
@@ -3615,6 +3616,7 @@
   }
 
   async function addCurrentComposerToQueue() {
+    if(!state.queue.length&&state.reloadRecoveryCandidate?.scope===state.scopeKey) {showToast("Recover the preserved queue before adding messages.");return;}
     const dictation = await finishDictationBeforeQueue();
     if (!dictation.ok) return false;
 
@@ -4044,22 +4046,26 @@
   function renderRolloverSettings(manager) {
     const input = manager.querySelector("[data-cqs-rollover-message]");
     if (!input) return;
+    const recovery=!state.queue.length&&state.reloadRecoveryCandidate?.scope===state.scopeKey?state.reloadRecoveryCandidate:null;
+    const displayed=recovery?.newConversationMessage??state.newConversationMessage;
     const prior = rolloverInputState.get(input);
-    if (!prior || prior.scope !== state.scopeKey || (!input.matches(":focus") && prior.saved !== state.newConversationMessage)) {
-      input.value = state.newConversationMessage;
-      rolloverInputState.set(input, {scope:state.scopeKey,saved:state.newConversationMessage});
+    if (!prior || prior.scope !== state.scopeKey || (!input.matches(":focus") && prior.saved !== displayed)) {
+      input.value = displayed;
+      rolloverInputState.set(input, {scope:state.scopeKey,saved:displayed});
     }
+    input.readOnly=Boolean(recovery);
     input.disabled = state.storageFault || Boolean(state.rolloverId) || state.rolloverRecovering || state.queueStartEditing || state.scopeSwitching;
-    manager.querySelector("[data-cqs-action='save-rollover-message']").disabled = input.disabled;
+    manager.querySelector("[data-cqs-action='save-rollover-message']").disabled = input.disabled || Boolean(recovery);
     const cancel = manager.querySelector("[data-cqs-action='cancel-rollover']");
     cancel.hidden = !state.rolloverId;
     cancel.disabled = state.running || state.rolloverRecovering || state.storageFault;
-    setTextIfChanged(manager.querySelector("[data-cqs-rollover-status]"), (state.rolloverId || state.rolloverJournal?.id)
+    setTextIfChanged(manager.querySelector("[data-cqs-rollover-status]"), recovery ? "Saved Start message preserved (read-only until recovery)." : (state.rolloverId || state.rolloverJournal?.id)
       ? "Original queue preserved; Recover queue opens the verified project. Original chat returns to the source." + (state.rolloverBlock ? " [" + state.rolloverBlock + "]" : "")
       : state.newConversationMessage ? "Enabled for this queue; only conversation length errors trigger continuation."+(state.autoStopEnabled?" Auto Stop instruction will be appended automatically.":"") : "Disabled. Save a handoff message to enable.");
   }
 
   async function changeRolloverSettings(action, manager) {
+    if(!state.queue.length&&state.reloadRecoveryCandidate?.scope===state.scopeKey) {showToast("Recover the preserved queue before changing its Start message.");return;}
     if (!manager || state.storageFault || state.scopeSwitching || state.rolloverRecovering || getScopeKeyForLocation() !== state.scopeKey) return;
     const scope = state.scopeKey;
     const message = manager.querySelector("[data-cqs-rollover-message]").value.trim().slice(0,20000);
@@ -4379,6 +4385,11 @@
     return {source:null,target:{...source,queue:source.queue.map(row=>({...row,submission:row.submission?{...row.submission}:null}))}};
   }
 
+  // Display-only projection of durable data, never an active sender queue.
+  function makeRecoveryPreview(target,scope,fromJournal) {
+    return {scope,count:target.queue.length,fromJournal,rows:target.queue.map(row=>({text:String(row.text||""),kind:row.kind||"",repeatRemaining:row.kind==="rollover"?1:normalizeRepeatRemaining(row.repeatRemaining)})),newConversationMessage:String(target.newConversationMessage||""),autoStopEnabled:target.autoStopEnabled===true};
+  }
+
   async function recoverRolloverDraftAfterReload(manual=false) {
     if (!state.initialized || state.storageFault || state.scopeSwitching || state.running || state.runPromise || state.rolloverRecovering || state.queueStartEditing || state.scheduledSendActive
       || state.queue.length || state.queueStartAt || !isConversationScope(state.scopeKey)
@@ -4404,11 +4415,15 @@
       const initial=reloadRecoveryPlan(source,marker,scope,path,fromJournal);
       if(!initial||!unchanged()) {state.reloadRecoveryStage="source-plan-invalid";return false;}
       const evidence=reloadRecoveryFirstPrompt(marker,initial.target.queue[0],path,scope);
-      if(!evidence) {state.reloadRecoveryStage="accepted-turn-not-verified";return false;}
-      state.reloadRecoveryCandidate={scope,count:initial.target.queue.length,fromJournal};
+      if(!evidence) {
+        if(state.reloadRecoveryCandidate?.scope===scope) {state.reloadRecoveryCandidate=null;markManagerDirty();}
+        state.reloadRecoveryStage="accepted-turn-not-verified";return false;
+      }
+      const candidate=makeRecoveryPreview(initial.target,scope,fromJournal);
+      if(JSON.stringify(state.reloadRecoveryCandidate)!==JSON.stringify(candidate)) {state.reloadRecoveryCandidate=candidate;markManagerDirty();}
       state.reloadRecoveryStage="candidate-found";
       if(!manual&&(fromJournal||!evidence.exact)) {state.reloadRecoveryStage="confirmation-required";return false;}
-      if(manual&&!window.confirm("Recover the preserved queue into THIS conversation? Confirm that the first message here is the Start new conversation message for that queue. It will not be sent again; remaining repetitions and settings will be kept.")) return false;
+      if(manual&&!window.confirm("Recover the preserved queue into THIS conversation? Confirm that the first message here belongs to this continuation, even if its formatting was corrupted. That attempt will not be sent again. All remaining messages, repetitions and settings will be kept.")) return false;
       for(const key of [sourceScope,scope]) {
         const lease=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_ACQUIRE",scopeKey:key});
         if(!lease?.ok||!lease.token||!Number.isFinite(lease.expiresAt)||lease.expiresAt<=Date.now()+1000) {state.reloadRecoveryStage="lock-unavailable";return false;}

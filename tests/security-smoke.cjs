@@ -746,9 +746,9 @@ async function runChecks(read, URLCtor = URL) {
   check("inline formatting does not add spaces",f.plainEditorText(el("DIV",[p(tn("a"),el("STRONG",[tn("b")]),tn("c"))]))==="abc");
   check("hard break and empty paragraph preserved",f.plainEditorText(el("DIV",[p(tn("a"),el("BR"),tn("b")),p(el("BR",[],{class:"ProseMirror-trailingBreak"})),p(tn("c"))]))==="a\nb\n\nc");
   check("unknown editor widgets do not silently vanish",f.plainEditorText(el("DIV",[el("IMG")]))===null&&f.plainEditorText(el("DIV",[el("SPAN",[tn("chip")],{contenteditable:"false"})]))===null);
-  f.setComposerText("one\ntwo");check("handled multiline paste never triggers second insertion",pasted===1&&inserted===0);
-  mode="partial";f.setComposerText("one\ntwo");check("partial paste never triggers destructive fallback",pasted===2&&inserted===0);
-  mode="ignored";f.setComposerText("one\ntwo");check("unhandled unchanged paste uses original insertion path",pasted===3&&inserted===2);
+  f.setComposerText("one\ntwo");check("multiline plain text uses exactly one native transaction",pasted===0&&inserted===1);
+  f.setComposerText("");check("clear uses exactly one native transaction",pasted===0&&inserted===2);
+  editor.childNodes=[p(tn("part"))];
   const report=f.composerMismatchDiagnostic("secret handoff\nline");
   check("draft comparison contains counts but no prompt text",report.firstDifference>=0&&report.expected.lines===2&&!JSON.stringify(report).includes("secret handoff")&&!JSON.stringify(report).includes('"part"'));
   check("composer-draft recovery requires exact owned draft",content.includes('["send-control-timeout","composer-draft"].includes(value.lastFailureCode)')&&extract(content,"  function canRecoverPreparedTimeout(","  async function recoverPreparedAfterManualSend(").includes("ownsPreparedComposer(head)&&isConversationReadyToSubmit()"));
@@ -907,6 +907,30 @@ async function runChecks(read, URLCtor = URL) {
       completedHandoffNeedsScopeReview:()=>true,reportQueueWait:()=>{},captureQueueDiagnostic:(a,b)=>{captured=b;},switchQueueScopeIfNeeded:async()=>{},wait:async()=>{ticks++;if(ticks>6)throw Error("unbounded fixture");}};
     const waitForScope=new Function(...Object.keys(bctx),barrier+";return waitForActiveResponseScope;")(...Object.values(bctx));
     check("stable terminal unverified handoff exits wait without consuming or replay",!await waitForScope(submission)&&ticks===2&&waitState.abort&&captured==="scope-acceptance-unverified"&&head.status==="awaiting-response"&&state.queue[1].repeatRemaining==="unlimited");
+  }
+
+  {
+    const source=extract(content,"  function plainEditorText(","  function clearComposerText(");
+    const tn=v=>({nodeType:3,nodeValue:v});
+    const p=v=>({nodeType:1,tagName:"P",childNodes:[tn(v)]});
+    const original="Tiếp tục: Đối chiếu tiếng Việt.\n\n\`code\` — ✓ 😀";
+    const editor={nodeType:1,tagName:"DIV",childNodes:[p("Tiếp tục: Đối chiếu tiếng Việt."),p("\`code\` — ✓ 😀")],innerText:original,textContent:original.replace(/\n/g,""),matches:()=>true,querySelector:()=>null,isConnected:true,focus(){},dispatchEvent(){throw Error("unexpected synthetic event");}};
+    const calls=[],ctx={getComposerInput:()=>editor,normalizeText:v=>String(v||"").replace(/\s+/g," ").trim(),tr:(_z,en)=>en,
+      window:{getSelection:()=>({removeAllRanges(){},addRange(){}})},document:{createRange:()=>({selectNodeContents(){}}),execCommand:(...args)=>calls.push(args)}};
+    const fn=new Function(...Object.keys(ctx),source+";return {setComposerText,composerComparisonMethod};")(...Object.values(ctx));
+    check("Unicode and markdown literal passed unchanged in one command", (fn.setComposerText(original),calls.length===1&&calls[0][0]==="insertText"&&calls[0][2]===original));
+    check("structured and joined raw paragraph text can agree",fn.composerComparisonMethod(original)==="primary");
+    editor.innerText=original+" extra";check("structured primary cannot hide extra rendered characters",!fn.composerComparisonMethod(original));
+    editor.innerText=original;editor.textContent=original+" extra";check("structured primary cannot hide extra raw characters",!fn.composerComparisonMethod(original));
+    editor.textContent=original;editor.querySelector=()=>({});check("non-text nodes block primary match too",!fn.composerComparisonMethod(original));
+    editor.querySelector=()=>null;editor.isConnected=false;
+    let blocked=false;try{fn.setComposerText(original);}catch(_){blocked=true;}check("remounted editor never receives a write",blocked&&calls.length===1);
+    const preview=new Function("normalizeRepeatRemaining",extract(content,"  function makeRecoveryPreview(","  async function recoverRolloverDraftAfterReload(")+";return makeRecoveryPreview;")(n=>n);
+    const target={queue:[{kind:"rollover",text:original,repeatRemaining:1},{text:"tiếp",repeatRemaining:"unlimited"}],newConversationMessage:original,autoStopEnabled:true};
+    const view=preview(target,"conversation:abcdefgh",false);
+    check("preserved queue preview retains full Unicode and unlimited repeats",view.rows[0].text===original&&view.rows[1].repeatRemaining==="unlimited"&&view.newConversationMessage===original&&view.autoStopEnabled);
+    view.rows[1].text="changed";check("display preview cannot mutate durable queue rows",target.queue[1].text==="tiếp");
+    check("preserved rows are read-only and not assigned to active queue",content.includes("textarea.readOnly=true;textarea.value=row.text")&&content.includes('setTextIfChanged(count,"Preserved "+state.reloadRecoveryCandidate.count)')&&!content.includes("state.queue=state.reloadRecoveryCandidate.rows"));
   }
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
