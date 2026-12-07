@@ -1010,6 +1010,25 @@ async function runChecks(read, URLCtor = URL) {
     check("fixed drawer and reduced motion",load("content.css").includes("width:clamp(420px,43vw,660px)")&&load("content.css").includes("cqs-tab-in")&&load("content.css").includes("prefers-reduced-motion:reduce"));
     check("existing queue action bindings preserved",["continue","stop","clear","add-current","save-rollover-message","toggle-auto-stop","export-diagnostic","copy-auto-stop-instruction","recover-rollover","return-rollover-source"].every(action=>content.includes('data-cqs-action="'+action+'"')));
   }
+
+  {
+    const heading=new Function(extract(content,"  function queueItemHeading(","  function renderRepeatControls(")+";return queueItemHeading;")();
+    check("one-shot handoff never labeled unlimited",heading({kind:"rollover",status:"awaiting-response",repeatRemaining:"unlimited"})==="Start message · One-shot · awaiting response");
+    check("live card status updates without replacing editor",extract(content,"  function renderRepeatControls(","  async function changeItemRepeat(").includes("queueItemHeading(item)"));
+    check("frozen and submitted editor cannot be modified",extract(content,"  function onManagerInput(","  function updatePreviewFromState(").includes('["prepared","sending","uncertain","awaiting-response"].includes(item.status)'));
+    const src=extract(content,"  function renderStartEditState(","  function renderRolloverSettings(");
+    const input={value:"Tiếp",readOnly:false},out={};
+    const render=new Function("rolloverInputState","setTextIfChanged",src+";return renderStartEditState;")({get:()=>({saved:"tiếp"})},(el,v)=>el.textContent=v);
+    render({querySelector:s=>s.includes("rollover-message")?input:out});
+    check("start message shows unsaved state and character count",out.textContent.startsWith("Unsaved changes · 4"));
+    const host={isConnected:true,parentElement:null,dataset:{}},control={querySelector:()=>null,appendChild(x){x.parentElement=this;}},slot={appendChild(x){x.parentElement=this;}},drawer={hidden:true,querySelector:()=>slot},state={host};
+    const source=load("export/recent-files.js");
+    const getHost=new Function("state","document",extract(source,"  function ensureHost()","  function renderTimer(")+";return ensureHost;")(state,{getElementById:id=>id==="cqs-manager"?drawer:control});
+    check("single activity host stays with closed launcher",getHost()===host&&host.parentElement===control);
+    drawer.hidden=false;check("same generation timer/file host follows open drawer",getHost()===host&&host.parentElement===slot);
+    drawer.hidden=true;check("activity host returns without cloning",getHost()===host&&host.parentElement===control);
+    check("stale schedule refresh cannot replace current conversation data",extract(content,"  async function refreshScheduledItems(","  async function openSchedulePanel(").includes("if(scope!==state.scopeKey||scope!==getScopeKeyForLocation())"));
+  }
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;

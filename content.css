@@ -1026,3 +1026,6 @@ button#cqs-floating-button[data-cqs-theme="dark"] {
 #cqs-manager button[data-cqs-auto-stop-enabled][aria-pressed="true"]{background:#087f5b;color:white;border-color:#087f5b}
 @media(max-width:700px){#cqs-manager{inset:6px;width:auto;max-width:none}#cqs-manager .cqs-manager-tabs button{font-size:12px}#cqs-manager .cqs-manager-head{padding:14px 16px 10px}}
 @media(prefers-reduced-motion:reduce){#cqs-manager .cqs-manager-card,#cqs-manager .cqs-manager-body{animation:none}#cqs-manager .cqs-manager-tabs button{transition:none}}
+
+#cqs-manager .cqs-drawer-edit-state{font-size:12px;color:var(--text-secondary,#687078)}
+#cqs-manager .cqs-item-card[data-cqs-item-status="preserved"]{border-style:dashed}

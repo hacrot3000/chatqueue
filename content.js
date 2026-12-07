@@ -2613,13 +2613,15 @@
   }
 
   async function refreshScheduledItems(options = {}) {
+    const scope=state.scopeKey;
     const response = await sendExtensionMessage({
       type: "CQS_SCHEDULE_LIST",
-      scopeKey: state.scopeKey,
+      scopeKey: scope,
     });
-    state.scheduleItems = Array.isArray(response?.items) ? response.items : [];
-    state.scheduleItems.sort((a, b) => Number(a?.scheduledAt || 0) - Number(b?.scheduledAt || 0));
-    markManagerDirty();
+    if(scope!==state.scopeKey||scope!==getScopeKeyForLocation()) return state.scheduleItems;
+    const items=Array.isArray(response?.items)?response.items:[];
+    items.sort((a,b)=>Number(a?.scheduledAt||0)-Number(b?.scheduledAt||0));
+    if(JSON.stringify(items)!==JSON.stringify(state.scheduleItems)) {state.scheduleItems=items;markManagerDirty();}
     if (options.render !== false) renderUi();
     return state.scheduleItems;
   }
@@ -2930,6 +2932,7 @@
               <div><span>Preserved</span><strong data-cqs-metric-preserved>0</strong></div>
             </div>
           </section>
+          <div data-cqs-drawer-activity></div>
           <div class="cqs-drawer-section-head"><h2>Queue list</h2><button type="button" class="cqs-drawer-primary" data-cqs-action="add-current">+ Queue current input</button></div>
           <div class="cqs-manager-list" data-cqs-list></div>
         </div>
@@ -2949,6 +2952,7 @@
           <div class="cqs-queue-start-status" data-cqs-rollover-status></div>
         </div>
 
+          <div class="cqs-drawer-edit-state" data-cqs-start-edit-state role="status"></div>
           <section class="cqs-drawer-section"><h2>Effective Start message</h2><p>Read-only preview including the Auto Stop instruction when enabled. An in-flight handoff keeps its frozen text.</p>
             <textarea rows="5" readonly data-cqs-effective-start aria-label="Effective Start message"></textarea>
           </section>
@@ -3068,7 +3072,9 @@
         textarea.className="cqs-item-textarea";
         textarea.readOnly=true;textarea.value=row.text;
         textarea.setAttribute("aria-label","Preserved message "+(index+1));
-        card.append(label,textarea);list.appendChild(card);
+        const body=document.createElement("div");body.className="cqs-item-body";label.className="cqs-item-heading";body.append(label,textarea);
+        const indexEl=document.createElement("div");indexEl.className="cqs-item-index";indexEl.textContent=String(index+1);
+        card.dataset.cqsItemStatus="preserved";card.append(indexEl,body);list.appendChild(card);
       }
     }
 
@@ -3110,7 +3116,7 @@
       textarea.value = item.text;
       textarea.placeholder = tr("輸入這一則要發送的訊息", "Enter the message to send");
       textarea.setAttribute("aria-label", tr("第 {index} 則訊息", "Message {index}", { index: index + 1 }));
-      textarea.disabled = item.status==="prepared" || (state.running && index === 0);
+      textarea.disabled = item.kind==="rollover" || ["prepared","sending","uncertain","awaiting-response"].includes(item.status) || (state.running && index === 0);
 
       const actions = document.createElement("div");
       actions.className = "cqs-item-actions";
@@ -3140,7 +3146,7 @@
       plus.setAttribute("aria-label",tr("增加次數","Increase repeat count"));
       repeat.append(label,minus,number,plus,unlimited);
       const heading=document.createElement("div");heading.className="cqs-item-heading";
-      heading.textContent=(item.kind==="rollover"?"Start message · One-shot":item.kind==="handoff"?"Handoff summary":item.kind==="saved-prompt"?"Saved prompt":"Queued message")+" · "+String(item.status||"pending").replace(/-/g," ");
+      heading.textContent=queueItemHeading(item);
       body.appendChild(heading);
       body.appendChild(textarea);
       body.appendChild(repeat);
@@ -3340,11 +3346,19 @@
         && Boolean(state.leaseToken) && state.leaseExpiresAt>Date.now() : !state.runPromise));
   }
 
+  function queueItemHeading(item) {
+    return (item.kind==="rollover"?"Start message · One-shot":item.kind==="handoff"?"Handoff summary":item.kind==="saved-prompt"?"Saved prompt":"Queued message")+" · "+String(item.status||"pending").replace(/-/g," ");
+  }
+
   function renderRepeatControls(manager) {
     for (const card of manager.querySelectorAll("[data-cqs-item-id]")) {
       const item=state.queue.find(x=>x.id===card.dataset.cqsItemId);
       const input=card.querySelector("[data-cqs-repeat-input]");
       if (!item || !input) continue;
+      const status=String(item.status||"pending");if(card.dataset.cqsItemStatus!==status) card.dataset.cqsItemStatus=status;
+      setTextIfChanged(card.querySelector(".cqs-item-heading"),queueItemHeading(item));
+      const editor=card.querySelector("[data-cqs-item-text]");
+      if(editor) editor.disabled=state.scopeSwitching||state.scopeKey!==getScopeKeyForLocation()||item.kind==="rollover"||item.status==="prepared"||["sending","uncertain","awaiting-response"].includes(item.status)||(state.running&&state.queue[0]===item);
       const value=item.kind==="rollover"?1:normalizeRepeatRemaining(item.repeatRemaining);
       const enabled=canEditRepeat(item);
       const infinite=value==="unlimited";
@@ -3569,12 +3583,13 @@
   }
 
   function onManagerInput(event) {
-    if (!event.isTrusted || state.queueStartEditing || state.rolloverId || state.rolloverRecovering) return;
+    if (!event.isTrusted || state.queueStartEditing || state.rolloverId || state.rolloverRecovering || state.scopeSwitching || state.scopeKey!==getScopeKeyForLocation()) return;
+    if(event.target.closest("[data-cqs-rollover-message]")) {renderStartEditState(ensureManager());return;}
     const textarea = event.target.closest("[data-cqs-item-text]");
     if (!textarea) return;
     const id = textarea.closest("[data-cqs-item-id]")?.dataset.cqsItemId;
     const item = state.queue.find((candidate) => candidate.id === id);
-    if (!item || item.status==="prepared") return;
+    if (!item || textarea.disabled || item.kind==="rollover" || ["prepared","sending","uncertain","awaiting-response"].includes(item.status)) return;
     item.text = textarea.value;
     storageSet(state);
     updatePreviewFromState();
@@ -4352,6 +4367,12 @@
     }
   }
 
+  function renderStartEditState(manager) {
+    const input=manager.querySelector("[data-cqs-rollover-message]");if(!input)return;
+    const saved=rolloverInputState.get(input)?.saved??"";
+    setTextIfChanged(manager.querySelector("[data-cqs-start-edit-state]"),(input.readOnly?"Preserved":input.value!==saved?"Unsaved changes":"Saved")+" · "+input.value.length.toLocaleString()+" / 20,000 characters");
+  }
+
   function renderRolloverSettings(manager) {
     const input = manager.querySelector("[data-cqs-rollover-message]");
     if (!input) return;
@@ -4363,6 +4384,7 @@
       rolloverInputState.set(input, {scope:state.scopeKey,saved:displayed});
     }
     input.readOnly=Boolean(recovery);
+    renderStartEditState(manager);
     input.disabled = state.storageFault || Boolean(state.rolloverId || state.rolloverDraft?.id) || state.rolloverRecovering || state.queueStartEditing || state.scopeSwitching || getScopeKeyForLocation()!==state.scopeKey;
     manager.querySelector("[data-cqs-action='save-rollover-message']").disabled = input.disabled || Boolean(recovery);
     const cancel = manager.querySelector("[data-cqs-action='cancel-rollover']");

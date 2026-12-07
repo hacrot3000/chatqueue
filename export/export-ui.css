@@ -1002,18 +1002,18 @@
 }
 
 /* v0.9.4: compact vertical latest-file list / generation timer with per-file download feedback. */
-#cqs-export-control .cqs-recent-activity {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-activity {
   width: min(214px, calc(100vw - 24px));
   min-height: 30px;
   margin-top: 5px;
   color: var(--text-primary, #111827);
 }
 
-#cqs-export-control .cqs-recent-activity[hidden] {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-activity[hidden] {
   display: none !important;
 }
 
-#cqs-export-control .cqs-recent-file-strip {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-file-strip {
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -1028,16 +1028,16 @@
   scrollbar-color: rgba(142, 142, 160, 0.34) transparent;
 }
 
-#cqs-export-control .cqs-recent-file-strip::-webkit-scrollbar {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-file-strip::-webkit-scrollbar {
   width: 5px;
 }
 
-#cqs-export-control .cqs-recent-file-strip::-webkit-scrollbar-thumb {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-file-strip::-webkit-scrollbar-thumb {
   border-radius: 999px;
   background: rgba(142, 142, 160, 0.34);
 }
 
-#cqs-export-control .cqs-recent-file-chip {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-file-chip {
   --cqs-file-accent: #8e8e93;
   appearance: none;
   flex: 0 0 auto;
@@ -1059,19 +1059,19 @@
   text-align: left;
 }
 
-#cqs-export-control .cqs-recent-file-chip:hover,
-#cqs-export-control .cqs-recent-file-chip:focus-visible {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-file-chip:hover,
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-file-chip:focus-visible {
   background: color-mix(in srgb, var(--main-surface-primary, #ffffff) 82%, var(--cqs-file-accent) 18%);
   border-color: var(--cqs-file-accent);
   outline: none;
 }
 
-#cqs-export-control .cqs-recent-file-chip:disabled {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-file-chip:disabled {
   cursor: default;
   opacity: 0.56;
 }
 
-#cqs-export-control .cqs-recent-file-ext {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-file-ext {
   flex: 0 0 auto;
   min-width: 28px;
   height: 19px;
@@ -1088,7 +1088,7 @@
   letter-spacing: 0.025em;
 }
 
-#cqs-export-control .cqs-recent-file-name {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-file-name {
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
@@ -1101,7 +1101,7 @@
 }
 
 
-#cqs-export-control .cqs-recent-file-status {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-file-status {
   flex: 0 0 auto;
   width: 17px;
   height: 17px;
@@ -1114,37 +1114,37 @@
   transition: opacity 120ms ease, color 120ms ease, transform 120ms ease;
 }
 
-#cqs-export-control .cqs-recent-file-status svg {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-file-status svg {
   width: 15px;
   height: 15px;
   display: block;
 }
 
-#cqs-export-control .cqs-recent-file-status[data-cqs-state="loading"] {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-file-status[data-cqs-state="loading"] {
   color: var(--cqs-file-accent);
   opacity: 1;
 }
 
-#cqs-export-control .cqs-recent-file-status[data-cqs-state="loading"] svg {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-file-status[data-cqs-state="loading"] svg {
   animation: cqs-recent-download-spin 0.78s linear infinite;
 }
 
-#cqs-export-control .cqs-recent-file-status[data-cqs-state="success"] {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-file-status[data-cqs-state="success"] {
   color: #30d158;
   opacity: 1;
 }
 
-#cqs-export-control .cqs-recent-file-status[data-cqs-state="error"] {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-file-status[data-cqs-state="error"] {
   color: #ff453a;
   opacity: 1;
 }
 
-#cqs-export-control .cqs-recent-file-chip[data-cqs-download-state="loading"] {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-file-chip[data-cqs-download-state="loading"] {
   cursor: wait;
   border-color: color-mix(in srgb, var(--cqs-file-accent) 88%, var(--text-primary, #111827) 12%);
 }
 
-#cqs-export-control .cqs-recent-file-chip[data-cqs-download-state="error"] {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-file-chip[data-cqs-download-state="error"] {
   border-color: color-mix(in srgb, #ff453a 74%, var(--cqs-file-accent) 26%);
 }
 
@@ -1152,7 +1152,7 @@
   to { transform: rotate(360deg); }
 }
 
-#cqs-export-control .cqs-recent-file-more {
+:is(#cqs-export-control,#cqs-manager) .cqs-recent-file-more {
   flex: 0 0 auto;
   width: 100%;
   min-width: 28px;
@@ -1169,7 +1169,7 @@
   font-weight: 800;
 }
 
-#cqs-export-control .cqs-generation-timer {
+:is(#cqs-export-control,#cqs-manager) .cqs-generation-timer {
   width: max-content;
   height: 29px;
   display: inline-flex;
@@ -1183,7 +1183,7 @@
   color: var(--text-primary, #111827);
 }
 
-#cqs-export-control .cqs-generation-timer-dot {
+:is(#cqs-export-control,#cqs-manager) .cqs-generation-timer-dot {
   width: 7px;
   height: 7px;
   flex: 0 0 auto;
@@ -1193,13 +1193,13 @@
   animation: cqs-generation-pulse 1.5s ease-out infinite;
 }
 
-#cqs-export-control .cqs-generation-timer-label {
+:is(#cqs-export-control,#cqs-manager) .cqs-generation-timer-label {
   font-size: 10px;
   font-weight: 760;
   color: color-mix(in srgb, var(--text-primary, #111827) 72%, rgb(16, 163, 127) 28%);
 }
 
-#cqs-export-control .cqs-generation-timer-time {
+:is(#cqs-export-control,#cqs-manager) .cqs-generation-timer-time {
   min-width: 35px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 10px;
@@ -1215,13 +1215,13 @@
 }
 
 @media (max-width: 980px) {
-  #cqs-export-control .cqs-recent-activity {
+  :is(#cqs-export-control,#cqs-manager) .cqs-recent-activity {
     width: min(188px, calc(100vw - 24px));
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  #cqs-export-control .cqs-generation-timer-dot {
+  :is(#cqs-export-control,#cqs-manager) .cqs-generation-timer-dot {
     animation: none !important;
   }
 }
@@ -1354,3 +1354,8 @@
 #cqs-manager #cqs-export-menu .cqs-export-menu-copy small{white-space:normal;overflow:visible}
 #cqs-manager #cqs-export-menu .cqs-custom-prompts-section{margin-top:8px;padding:12px;border:1px solid var(--cqs-border);border-radius:10px;background:var(--cqs-panel)}
 #cqs-manager #cqs-export-menu .cqs-custom-prompts-section button{min-height:32px}
+
+#cqs-manager [data-cqs-drawer-activity]:empty,#cqs-manager [data-cqs-drawer-activity]:has(>.cqs-recent-activity[hidden]){display:none}
+#cqs-manager .cqs-recent-activity{width:100%;margin:0}
+#cqs-manager .cqs-recent-file-strip{max-height:132px}
+#cqs-manager .cqs-recent-file-name{font-size:12px}

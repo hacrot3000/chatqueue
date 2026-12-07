@@ -395,15 +395,20 @@
   function ensureHost() {
     const control = document.getElementById("cqs-export-control");
     if (!control) return null;
-    let host = control.querySelector("[data-cqs-recent-files-host='1']");
+    const drawer=document.getElementById("cqs-manager");
+    const slot=drawer&&!drawer.hidden?drawer.querySelector("[data-cqs-drawer-activity]"):null;
+    let host=state.host?.isConnected?state.host:control.querySelector("[data-cqs-recent-files-host='1']");
     if (!host) {
       host = document.createElement("div");
       host.className = "cqs-recent-activity";
       host.dataset.cqsRecentFilesHost = "1";
       host.hidden = true;
-      const trigger = control.querySelector(".cqs-export-trigger");
-      if (trigger?.nextSibling) control.insertBefore(host, trigger.nextSibling);
-      else control.appendChild(host);
+    }
+    const destination=slot||control;
+    if(host.parentElement!==destination) {
+      const trigger=destination===control?control.querySelector(".cqs-export-trigger"):null;
+      if(trigger?.nextSibling) destination.insertBefore(host,trigger.nextSibling);
+      else destination.appendChild(host);
     }
     state.host = host;
     return host;
