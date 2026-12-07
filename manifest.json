@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "__MSG_extensionName__",
-  "version": "0.9.59",
-  "description": "__MSG_extensionDescription__",
+  "version": "0.9.60",
+  "description": "Queue and repeat ChatGPT prompts, schedule sends, automatically continue in new chats, stop on completion, manage saved prompts, and export conversations as Markdown or ZIP. Local-first, with no telemetry.",
   "permissions": [
     "storage",
     "alarms",
@@ -84,5 +84,6 @@
       "strict_min_version": "142.0"
     }
   },
-  "default_locale": "en"
+  "default_locale": "en",
+  "homepage_url": "https://github.com/hacrot3000/chatqueue/"
 }
