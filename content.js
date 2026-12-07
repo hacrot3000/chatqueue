@@ -39,6 +39,8 @@
     standaloneRolloverConfirmed: false,
     rolloverDraftCheckAt: 0,
     rolloverDraftNotice: "",
+    reloadRecoveryCandidate: null,
+    reloadRecoveryStage: "idle",
     rolloverBlankPath: "",
     rolloverBlankSince: 0,
     queueLimitRevision: 0,
@@ -548,6 +550,7 @@
     state.rolloverId = String(saved.rolloverId || "");
     state.standaloneRolloverConfirmed=saved.standaloneRolloverConfirmed===true;
     state.rolloverDraft = saved.rolloverDraft?.id ? saved.rolloverDraft : null;
+    if(saved.queue?.length && typeof state.reloadRecoveryCandidate!=="undefined") state.reloadRecoveryCandidate=null;
     state.queue = Array.isArray(saved.queue)
       ? saved.queue
           // The cap applies to new entries, never to existing saved messages.
@@ -719,6 +722,8 @@
       if (!saved) return;
 
       state.scopeKey = nextScopeKey;
+      state.reloadRecoveryCandidate=null;
+      state.reloadRecoveryStage="idle";
       state.scopePath = location.pathname;
       if (state.leaseRetryTimer) clearTimeout(state.leaseRetryTimer);
       state.leaseRetryTimer=null;
@@ -3188,7 +3193,8 @@
     const hasQueue = state.queue.length > 0;
     const hasScheduled = state.scheduleItems.length > 0;
     const transferPending=Boolean(state.rolloverJournal?.id || state.rolloverId);
-    const hasPending = hasQueue || hasScheduled || state.queueStartAt > 0 || transferPending;
+    const recoveryAvailable=Boolean(state.reloadRecoveryCandidate?.scope===state.scopeKey && !hasQueue);
+    const hasPending = hasQueue || hasScheduled || state.queueStartAt > 0 || transferPending || recoveryAvailable;
     bar.classList.toggle("cqs-empty", !hasPending);
     bar.classList.toggle("cqs-running", state.running);
     bar.hidden = !hasPending;
@@ -3279,7 +3285,7 @@
 
     for (const root of [bar,manager]) {
       for (const btn of root.querySelectorAll("[data-cqs-action='recover-rollover'],[data-cqs-action='return-rollover-source']")) {
-        btn.hidden=!state.rolloverJournal?.id;
+        btn.hidden=!state.rolloverJournal?.id && !(recoveryAvailable && btn.dataset.cqsAction==="recover-rollover");
         btn.disabled=state.running||Boolean(state.runPromise)||state.scopeSwitching||state.queueStartEditing||state.rolloverRecovering||state.scheduledSendActive||state.storageFault;
       }
     }
@@ -3332,6 +3338,10 @@
     const action = actionEl.dataset.cqsAction;
 
     if (action === "recover-rollover" || action === "return-rollover-source") {
+      if(action==="recover-rollover" && isConversationScope(state.scopeKey) && !state.queue.length) {
+        if(await recoverRolloverDraftAfterReload(true)) return;
+        if(state.reloadRecoveryCandidate?.scope===state.scopeKey) return;
+      }
       await openRolloverProject(true,action==="return-rollover-source");
       return;
     }
@@ -4221,63 +4231,100 @@
   // Full document reload may skip the SPA draft-to-conversation observer.
   // Only adopt after positive identity of the accepted handoff; otherwise
   // the original same-tab project draft remains recoverable, never replayed.
-  async function recoverRolloverDraftAfterReload() {
-    if (!state.initialized || state.storageFault || state.scopeSwitching || state.running || state.runPromise || state.rolloverRecovering || state.queueStartEditing || state.scheduledSendActive
-      || state.rolloverJournal?.id || state.queue.length || state.newConversationMessage || state.queueStartAt || !isConversationScope(state.scopeKey)
-      || state.scopeKey!==getScopeKeyForLocation() || state.tabId<0 || !firefoxApi?.storage?.local || Date.now()<state.rolloverDraftCheckAt) return false;
-    state.rolloverDraftCheckAt=Date.now()+5000;
-    const scope=state.scopeKey,draftScope="draft-tab:"+state.tabId;
-    const draft=await storageGet(draftScope);
-    if (!validRolloverJournal(draft?.rolloverDraft) || state.scopeKey!==scope || getScopeKeyForLocation()!==scope
-      || state.scopeSwitching || state.rolloverRecovering || state.storageFault || state.running || state.runPromise || state.queueStartEditing || state.scheduledSendActive) return false;
-    if (!(draft.rolloverDraft.project==="standalone"?isStandaloneConversationPath(location.pathname):sameProject(projectFromConversationPath(location.pathname),draft.rolloverDraft.project))) return false;
-    const stagedHead=draft.queue?.[0];
-    const stagedFirst=rolloverFirstPrompt(stagedHead,draft.rolloverDraft);
-    const stagedAccepted=Boolean(stagedFirst && acceptedPromptTextMatches(stagedFirst,stagedHead.text));
-    if (!rolloverDraftMatchesConversation(draft.rolloverDraft) && !stagedAccepted) {
-      if (state.rolloverDraftNotice!==draft.rolloverDraft.id && getConversationTurns().length) {
-        state.rolloverDraftNotice=draft.rolloverDraft.id;
-        showToast("Continuation queue is preserved in the original project draft in this tab. Return to that project to recover it; no messages were discarded.",{duration:10000});
-      }
-      return false;
+  function reloadRecoveryFirstPrompt(marker,head,path,scope) {
+    if(!validRolloverJournal(marker) || path===marker.sourcePath || scope===marker.scope
+      || !isConversationScope(scope) || scope!=="conversation:"+getConversationId(path)
+      || !(marker.project==="standalone"?isStandaloneConversationPath(path):sameProject(projectFromConversationPath(path),marker.project))
+      || head?.kind!=="rollover" || head.id!=="rollover-"+marker.id
+      || !String(head.text||"").trim() || normalizeText(getComposerText())) return null;
+    const users=getConversationTurns().filter(turn=>turn.role==="user");
+    if(users.length!==1) return null;
+    const user=users[0].node,key=getTurnIdentity(user,"user");
+    if(!/^user:(?:id|virtual):/.test(key)) return null;
+    const storedKey=head.submission?.acceptedUserKey||marker.acceptedUserKey||"";
+    if(storedKey && storedKey!==key) return null;
+    return {user,key,exact:acceptedPromptTextMatches(user,head.text)||Boolean(storedKey&&storedKey===key)};
+  }
+
+  function reloadRecoveryPlan(source,marker,scope,path,fromJournal) {
+    if(!source || !Array.isArray(source.queue) || !source.queue.length || !validRolloverJournal(marker)) return null;
+    if(fromJournal) {
+      if(source.scopeKey!==marker.scope || source.rolloverId!==marker.id || source.failureCode!=="conversation-length-limit"
+        || (marker.project==="standalone" && source.standaloneRolloverConfirmed!==true)) return null;
+      return planRollover(source,marker.id,scope);
     }
+    if(source.rolloverDraft?.id!==marker.id || source.queue[0]?.kind!=="rollover") return null;
+    return {source:null,target:{...source,queue:source.queue.map(row=>({...row,submission:row.submission?{...row.submission}:null}))}};
+  }
+
+  async function recoverRolloverDraftAfterReload(manual=false) {
+    if (!state.initialized || state.storageFault || state.scopeSwitching || state.running || state.runPromise || state.rolloverRecovering || state.queueStartEditing || state.scheduledSendActive
+      || state.queue.length || state.queueStartAt || !isConversationScope(state.scopeKey)
+      || state.scopeKey!==getScopeKeyForLocation() || state.tabId<0 || !firefoxApi?.storage?.local || (!manual&&Date.now()<state.rolloverDraftCheckAt)) return false;
+    state.rolloverDraftCheckAt=Date.now()+5000;
     state.rolloverRecovering=true;
+    const scope=state.scopeKey,path=location.pathname,draftScope="draft-tab:"+state.tabId;
     const locks=[];
+    const unchanged=()=>state.scopeKey===scope&&getScopeKeyForLocation()===scope&&location.pathname===path&&!state.queue.length&&!state.queueStartAt&&!state.storageFault&&!state.userStopped;
     try {
-      for (const key of [draftScope,scope]) {
+      await state.pendingPersist;
+      const storedJournal=await storageReadKey(rolloverJournalKey());
+      const draft=await storageGet(draftScope);
+      const fromJournal=Boolean(validRolloverJournal(storedJournal));
+      const marker=fromJournal?storedJournal:draft?.rolloverDraft;
+      if(!validRolloverJournal(marker)||!unchanged()) {
+        state.reloadRecoveryCandidate=null;state.reloadRecoveryStage="no-same-tab-record";return false;
+      }
+      const sourceScope=fromJournal?marker.scope:draftScope;
+      // Do not choose between two unfinished transfers automatically.
+      if(fromJournal&&draft?.queue?.length) {state.reloadRecoveryStage="multiple-records";return false;}
+      const source=fromJournal?await storageGet(sourceScope):draft;
+      const initial=reloadRecoveryPlan(source,marker,scope,path,fromJournal);
+      if(!initial||!unchanged()) {state.reloadRecoveryStage="source-plan-invalid";return false;}
+      const evidence=reloadRecoveryFirstPrompt(marker,initial.target.queue[0],path,scope);
+      if(!evidence) {state.reloadRecoveryStage="accepted-turn-not-verified";return false;}
+      state.reloadRecoveryCandidate={scope,count:initial.target.queue.length,fromJournal};
+      state.reloadRecoveryStage="candidate-found";
+      if(!manual&&(fromJournal||!evidence.exact)) return false;
+      if(manual&&!window.confirm("Recover the preserved queue into THIS conversation? Confirm that the first message here is the Start new conversation message for that queue. It will not be sent again; remaining repetitions and settings will be kept.")) return false;
+      for(const key of [sourceScope,scope]) {
         const lease=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_ACQUIRE",scopeKey:key});
-        if (!lease?.ok || !lease.token || !Number.isFinite(lease.expiresAt) || lease.expiresAt<=Date.now()+1000) return false;
+        if(!lease?.ok||!lease.token||!Number.isFinite(lease.expiresAt)||lease.expiresAt<=Date.now()+1000) {state.reloadRecoveryStage="lock-unavailable";return false;}
         locks.push({scopeKey:key,token:lease.token,expiresAt:lease.expiresAt});
       }
-      const latest=await storageGet(draftScope),target=await storageGet(scope);
-      if (!latest || !Array.isArray(latest.queue) || latest.rolloverDraft?.id!==draft.rolloverDraft.id
-        || !compatibleRolloverDraft(target,latest) || state.scopeKey!==scope || getScopeKeyForLocation()!==scope || locks.some(lock=>lock.expiresAt<=Date.now()+1000)) return false;
-      const head=latest.queue[0],first=rolloverFirstPrompt(head,latest.rolloverDraft);
-      const accepted=Boolean(first && acceptedPromptTextMatches(first,head.text));
-      if (!rolloverDraftMatchesConversation(latest.rolloverDraft) && !accepted) return false;
-      if (accepted && ["prepared","pending","sending","uncertain"].includes(head.status)) {
-        head.status="awaiting-response";
-        head.submission={...(head.submission||{}),prepared:false,scopeKey:scope,path:location.pathname,userKeyBefore:"",knownUserKeyBefore:"",userCountBefore:0,assistantCountBefore:0,assistantSignatureBefore:"",acceptedUserKey:getTurnIdentity(first,"user")};
-        latest.pausedReason="";latest.failureCode="";
-      }
-      const snapshot={...latest,scopeKey:scope,conversationId:scope.slice("conversation:".length),savedPath:location.pathname,rolloverDraft:null};
-      await firefoxApi.storage.local.set({[getScopedStorageKey(scope)]:snapshot,[getScopedStorageKey(draftScope)]:null});
+      const latest=await storageGet(sourceScope),target=await storageGet(scope),journalNow=await storageReadKey(rolloverJournalKey());
+      if(!unchanged()||!compatibleRolloverDraft(target,latest)||locks.some(lock=>lock.expiresAt<=Date.now()+1000)
+        || (fromJournal?journalNow?.id!==marker.id:Boolean(journalNow?.id))
+        || JSON.stringify(latest)!==JSON.stringify(source)) {state.reloadRecoveryStage="state-changed";return false;}
+      const plan=reloadRecoveryPlan(latest,marker,scope,path,fromJournal);
+      const head=plan?.target.queue[0];
+      const accepted=reloadRecoveryFirstPrompt(marker,head,path,scope);
+      if(!accepted||accepted.key!==evidence.key||(!manual&&!accepted.exact)) return false;
+      head.status="awaiting-response";
+      head.submission={...(head.submission||{}),prepared:false,scopeKey:scope,path,userKeyBefore:"",knownUserKeyBefore:"",userCountBefore:0,assistantCountBefore:0,assistantSignatureBefore:"",acceptedUserKey:accepted.key};
+      const snapshot={...plan.target,scopeKey:scope,conversationId:scope.slice("conversation:".length),savedPath:path,rolloverDraft:null,
+        pausedReason:plan.target.pausedReason==="stopped"?"stopped":"",failureCode:"",rolloverId:""};
+      const writes={[getScopedStorageKey(scope)]:snapshot,[getScopedStorageKey(sourceScope)]:plan.source};
+      if(fromJournal) writes[rolloverJournalKey()]=null;
+      await firefoxApi.storage.local.set(writes);
+      state.rolloverJournal=null;state.rolloverBlock="";state.reloadRecoveryCandidate=null;state.reloadRecoveryStage="recovered";
       applySavedQueueState(snapshot);
-      resetResponseMonitor({keepBusy:true});markManagerDirty();renderUi();
+      resetResponseMonitor({keepBusy:true});markManagerDirty();
+      showToast("Queue recovered. Waiting for the already accepted response; no handoff will be resent.");
       return true;
     } catch (_) {storageFailure();return false;}
     finally {
-      for (const {scopeKey,token} of locks) await sendLeaseMessage({type:"CQS_QUEUE_LEASE_RELEASE",scopeKey,token});
+      for(const {scopeKey,token} of locks) await sendLeaseMessage({type:"CQS_QUEUE_LEASE_RELEASE",scopeKey,token});
       state.rolloverRecovering=false;
-      requestAutoRun();
+      renderUi();requestAutoRun();
     }
   }
 
   async function checkRolloverRecovery() {
     if (!state.initialized || state.scopeSwitching || state.running || state.runPromise || state.queueStartEditing || state.scheduledSendActive || state.rolloverRecovering || state.storageFault || state.userStopped) return;
     if (state.scopeKey !== getScopeKeyForLocation()) return;
+    if (isConversationScope(state.scopeKey) && !state.queue.length && await recoverRolloverDraftAfterReload()) return;
     if (!state.rolloverJournal?.id) {
-      if (await recoverRolloverDraftAfterReload()) return;
       if (state.pausedReason==="error" && state.lastFailureCode==="conversation-length-limit" && !state.rolloverId
         && state.newConversationMessage.trim() && !state.queue.some(item=>item.kind==="rollover")
         && (projectFromConversationPath(location.pathname)||state.standaloneRolloverConfirmed&&isStandaloneConversationPath(location.pathname))
@@ -4516,6 +4563,7 @@
           activeScopeMatches:state.activeRunScope===getScopeKeyForLocation(), leaseScopeMatches:state.leaseScope===getScopeKeyForLocation(),
           draftMigrationStage:state.draftMigrationStage, runStopCause:safeFailureCode(state.runStopCause), leaseTransferInFlight:state.leaseTransferInFlight,
           runStage:state.runStage, handoffMarkerPresent:Boolean(state.rolloverDraft?.id), handoffMarkerAccepted:Boolean(state.rolloverDraft?.acceptedUserKey),
+          reloadRecoveryStage:state.reloadRecoveryStage, reloadRecoveryCandidateCount:state.reloadRecoveryCandidate?.scope===state.scopeKey?state.reloadRecoveryCandidate.count:0,
           headKind:state.queue[0]?.kind||"ordinary",
           hasLease: Boolean(state.leaseToken),
           leaseFailure: state.leaseFailure ? normalizeLeaseFailure(state.leaseFailure) : "",

@@ -842,6 +842,35 @@ async function runChecks(read, URLCtor = URL) {
     const classify=new Function(extract(content,"  function safeFailureCode(","  function getConversationWaitReason(")+";return classifyQueueError;")();
     check("guard and completion failures have distinct diagnostics",classify(Error("Continuation handoff not yet verified; ordinary queue send blocked"),"")==="handoff-unverified"&&classify(Error("Continuation handoff differs from saved Start new conversation message; send blocked"),"")==="handoff-text-mismatch"&&classify(Error("Completed repetition could not be saved; queue paused"),"")==="completion-save-failed");
   }
+
+  {
+    const code=extract(content,"  function reloadRecoveryFirstPrompt(","  async function recoverRolloverDraftAfterReload(");
+    const marker={id:"fix",scope:"conversation:source123",sourcePath:"/g/g-p-abc/c/source123",project:"g-p-abc",createdAt:1};
+    const head={id:"rollover-fix",kind:"rollover",text:"handoff",status:"prepared",submission:{prepared:true}};
+    const next={id:"next",text:"continue",repeatRemaining:"unlimited",status:"pending"};
+    const draft={scopeKey:"draft-tab:1",rolloverDraft:marker,queue:[head,next]};
+    const user={},scope="conversation:target123",path="/g/g-p-abc/c/target123";
+    let count=1,match=true,key="user:id:accepted:1:ab",composer="";
+    const ctx={validRolloverJournal:m=>m?.id==="fix",isConversationScope:s=>s.startsWith("conversation:"),getConversationId:p=>p.split("/").at(-1),isStandaloneConversationPath:()=>false,
+      sameProject:(a,b)=>a===b,projectFromConversationPath:p=>p.split("/")[2],normalizeText:v=>String(v||"").trim(),getComposerText:()=>composer,
+      getConversationTurns:()=>Array.from({length:count},()=>({role:"user",node:user})),getTurnIdentity:()=>key,acceptedPromptTextMatches:()=>match,
+      planRollover:(s,id,d)=>({source:{...s,queue:[]},target:{...s,queue:[head,next],scopeKey:d}})};
+    const f=new Function(...Object.keys(ctx),code+";return {reloadRecoveryFirstPrompt,reloadRecoveryPlan};")(...Object.values(ctx));
+    check("same-tab staged draft recovers exact accepted native prompt",f.reloadRecoveryFirstPrompt(marker,head,path,scope)?.exact===true);
+    match=false;check("format mismatch offers review but is not automatic proof",f.reloadRecoveryFirstPrompt(marker,head,path,scope)?.exact===false);
+    check("stored accepted identity can reconcile formatting difference",f.reloadRecoveryFirstPrompt({...marker,acceptedUserKey:key},head,path,scope)?.exact===true);
+    check("different accepted identity rejects recovery",!f.reloadRecoveryFirstPrompt({...marker,acceptedUserKey:"user:id:other"},head,path,scope));
+    count=2;check("multiple user turns cannot be adopted",!f.reloadRecoveryFirstPrompt(marker,head,path,scope));count=1;
+    check("wrong project or source conversation cannot be adopted",!f.reloadRecoveryFirstPrompt(marker,head,"/g/g-p-other/c/target123",scope)&&!f.reloadRecoveryFirstPrompt(marker,head,marker.sourcePath,marker.scope));
+    composer="unrelated";check("nonempty composer prevents recovery",!f.reloadRecoveryFirstPrompt(marker,head,path,scope));composer="";
+    const p=f.reloadRecoveryPlan(draft,marker,scope,path,false);
+    check("draft recovery clones receipt and preserves unlimited repetitions",p.target.queue[0]!==head&&p.target.queue[0].submission!==head.submission&&p.target.queue[1].repeatRemaining==="unlimited");
+    const source={scopeKey:marker.scope,rolloverId:marker.id,failureCode:"conversation-length-limit",queue:[next]};
+    check("pending journal must match exact durable source transaction",!!f.reloadRecoveryPlan(source,marker,scope,path,true)&&!f.reloadRecoveryPlan({...source,rolloverId:"different"},marker,scope,path,true));
+    const recovery=extract(content,"  async function recoverRolloverDraftAfterReload(","  async function checkRolloverRecovery(");
+    check("uncommitted journal or unmatched text requires explicit user approval",recovery.includes("if(!manual&&(fromJournal||!evidence.exact)) return false;")&&recovery.includes("if(manual&&!window.confirm("));
+    check("recovery rereads both scopes under locks and saves accepted receipt without resend",recovery.includes("JSON.stringify(latest)!==JSON.stringify(source)")&&recovery.includes('head.status="awaiting-response"')&&recovery.includes("await firefoxApi.storage.local.set(writes)")&&!recovery.includes("send.click("));
+  }
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;
