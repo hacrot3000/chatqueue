@@ -726,6 +726,34 @@ async function runChecks(read, URLCtor = URL) {
   sameOwner=false;check("old response cannot retire a new prompt",!limitedFn.lengthLimitedHeadCompleted(limitedState.queue[0]));
   check("manual consent cannot be invoked by automatic retry",content.includes("retryConversationRollover(true)")&&content.includes('if (!manual) {blockRollover("source-project-unverified");return;}'));
   check("background validates standalone consent in both journal and durable source",bg.includes('journal.standaloneConfirmed===true')&&bg.includes('standalone&&source.standaloneRolloverConfirmed!==true')&&bg.includes('origin+(standalone?"/":'));
+
+  {
+  const editorSource=extract(content,"  function plainEditorText(","  function clearComposerText(");
+  const tn=v=>({nodeType:3,nodeValue:v});
+  const el=(tag,children=[],attrs={})=>({nodeType:1,tagName:tag,childNodes:children,children:children.filter(n=>n.nodeType===1),getAttribute:k=>attrs[k]??null,classList:{contains:k=>attrs.class===k}});
+  const p=(...children)=>el("P",children);
+  const editor=el("DIV",[p(tn("Merge develop")),p(tn("Commit and push"))]);
+  editor.matches=()=>true;editor.innerText="Merge developCommit and push";editor.textContent=editor.innerText;editor.isConnected=true;
+  let inserted=0,pasted=0,mode="handled";
+  const ctx={getComposerInput:()=>editor,normalizeText:v=>String(v||"").replace(/\s+/g," ").trim(),
+    tr:(_z,en)=>en,window:{getSelection:()=>({removeAllRanges(){},addRange(){}})},document:{createRange:()=>({selectNodeContents(){}}),execCommand:()=>{inserted++;}},
+    DataTransfer:class{setData(k,v){this.v=v;}getData(){return this.v;}},ClipboardEvent:class{constructor(type,init){Object.assign(this,init);this.type=type;this.defaultPrevented=false;}},
+    InputEvent:class{constructor(type,init){Object.assign(this,init);this.type=type;}}};
+  editor.focus=()=>{};
+  editor.dispatchEvent=e=>{if(e.type==="paste"){pasted++;if(mode==="handled"){e.defaultPrevented=true;return false;}if(mode==="partial"){editor.childNodes=[p(tn("part"))];return true;}}return true;};
+  const f=new Function(...Object.keys(ctx),editorSource+";return {plainEditorText,getComposerText,setComposerText,composerMismatchDiagnostic};")(...Object.values(ctx));
+  check("adjacent editor paragraphs retain a separator",f.getComposerText()==="Merge develop\nCommit and push");
+  check("inline formatting does not add spaces",f.plainEditorText(el("DIV",[p(tn("a"),el("STRONG",[tn("b")]),tn("c"))]))==="abc");
+  check("hard break and empty paragraph preserved",f.plainEditorText(el("DIV",[p(tn("a"),el("BR"),tn("b")),p(el("BR",[],{class:"ProseMirror-trailingBreak"})),p(tn("c"))]))==="a\nb\n\nc");
+  check("unknown editor widgets do not silently vanish",f.plainEditorText(el("DIV",[el("IMG")]))===null&&f.plainEditorText(el("DIV",[el("SPAN",[tn("chip")],{contenteditable:"false"})]))===null);
+  f.setComposerText("one\ntwo");check("handled multiline paste never triggers second insertion",pasted===1&&inserted===0);
+  mode="partial";f.setComposerText("one\ntwo");check("partial paste never triggers destructive fallback",pasted===2&&inserted===0);
+  mode="ignored";f.setComposerText("one\ntwo");check("unhandled unchanged paste uses original insertion path",pasted===3&&inserted===2);
+  const report=f.composerMismatchDiagnostic("secret handoff\nline");
+  check("draft comparison contains counts but no prompt text",report.firstDifference>=0&&report.expected.lines===2&&!JSON.stringify(report).includes("secret handoff")&&!JSON.stringify(report).includes('"part"'));
+  check("composer-draft recovery requires exact owned draft",content.includes('["send-control-timeout","composer-draft"].includes(value.lastFailureCode)')&&extract(content,"  function canRecoverPreparedTimeout(","  async function recoverPreparedAfterManualSend(").includes("ownsPreparedComposer(head)&&isConversationReadyToSubmit()"));
+  check("native click still follows durable sending marker",content.includes('item.status="sending";\n    if (!(await storageSet(state)))')&&content.includes('assertReadyForSubmission(snapshot,item.text);'));
+  }
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;

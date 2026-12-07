@@ -2147,11 +2147,56 @@
       .sort((a, b) => b.rect.left - a.rect.left)[0]?.button || null;
   }
 
+  // Preserve paragraph boundaries in the native plain-text editor.
+  // Unknown widgets are not silently omitted.
+  function plainEditorText(root) {
+    if(!root?.childNodes) return null;
+    const blocks=new Set(["P","DIV","PRE","BLOCKQUOTE","LI","UL","OL"]);
+    const inline=new Set(["SPAN","STRONG","B","EM","I","U","S","CODE","A","MARK","DEL","INS"]);
+    function walk(node,isRoot=false) {
+      if(node.nodeType===3) return String(node.nodeValue||"");
+      if(node.nodeType!==1) return null;
+      const tag=String(node.tagName||"").toUpperCase();
+      if(!isRoot && node.getAttribute?.("contenteditable")==="false") return null;
+      if(!isRoot && tag==="BR") return node.classList?.contains("ProseMirror-trailingBreak")?"":"\n";
+      if(!isRoot && !blocks.has(tag)&&!inline.has(tag)) return null;
+      let value="",previousBlock=false,hasPrevious=false;
+      for(const child of [...(node.childNodes||[])]) {
+        const part=walk(child);
+        if(part===null) return null;
+        const block=child.nodeType===1&&blocks.has(String(child.tagName||"").toUpperCase());
+        if(hasPrevious&&(block||previousBlock)) value+="\n";
+        value+=part;previousBlock=block;hasPrevious=true;
+      }
+      return value;
+    }
+    return walk(root,true);
+  }
+
+  let composerWriteMethod="none";
+  function readComposerInputText(input) {
+    if(!input) return "";
+    if("value" in input) return input.value||"";
+    if(input.matches?.(".ProseMirror,[data-composer-markdown]")) {
+      const structured=plainEditorText(input);
+      if(structured!==null) return structured;
+    }
+    return input.innerText||input.textContent||"";
+  }
+
+  function composerMismatchDiagnostic(expected) {
+    const input=getComposerInput(),actual=readComposerInputText(input),wanted=String(expected||"");
+    const a=normalizeText(actual),b=normalizeText(wanted);
+    let at=0;while(at<Math.min(a.length,b.length)&&a[at]===b[at])at++;
+    const shape=s=>({length:s.length,lines:s.split(/\r\n?|\n/).length,normalizedLength:normalizeText(s).length});
+    return {method:composerWriteMethod,expected:shape(wanted),actual:shape(actual),firstDifference:a===b?-1:at,
+      renderedMatches:normalizeText(input?.innerText)===b,rawMatches:normalizeText(input?.textContent)===b,
+      structuredAvailable:plainEditorText(input)!==null,
+      childTags:[...(input?.children||[])].slice(0,32).map(n=>String(n.tagName||"").toUpperCase()).filter(n=>/^(?:P|DIV|BR|SPAN|PRE|BLOCKQUOTE|LI|UL|OL|STRONG|B|EM|I|U|S|CODE|A|MARK|DEL|INS)$/.test(n))};
+  }
+
   function getComposerText() {
-    const input = getComposerInput();
-    if (!input) return "";
-    if ("value" in input) return input.value || "";
-    return input.innerText || input.textContent || "";
+    return readComposerInputText(getComposerInput());
   }
 
   function setComposerText(text) {
@@ -2159,6 +2204,7 @@
     if (!input) throw new Error(tr("找不到 ChatGPT 輸入框。請先點一下對話輸入框，或重新整理頁面後再試。", "The ChatGPT composer could not be found. Click the message box or refresh the page and try again."));
 
     input.focus();
+    composerWriteMethod="native-value";
 
     if ("value" in input) {
       const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -2176,6 +2222,24 @@
     selection.removeAllRanges();
     selection.addRange(range);
 
+    // Use the editor's paste transaction for multiline plain text. No OS
+    // clipboard access, and no duplicate insertion after a handled paste.
+    if (text && /\r|\n/.test(text) && input.matches?.(".ProseMirror,[data-composer-markdown]")) {
+      const before=readComposerInputText(input);
+      try {
+        const data=new DataTransfer();
+        data.setData("text/plain",String(text));
+        const event=new ClipboardEvent("paste",{clipboardData:data,bubbles:true,cancelable:true,composed:true});
+        if(event.clipboardData?.getData("text/plain")===String(text)) {
+          composerWriteMethod="editor-paste";
+          const dispatched=input.dispatchEvent(event);
+          if(!dispatched||event.defaultPrevented||!input.isConnected||readComposerInputText(input)!==before) return input;
+        }
+      } catch (_) {
+        if(!input.isConnected||readComposerInputText(input)!==before) return input;
+      }
+    }
+    composerWriteMethod="exec-command";
     if (typeof document.execCommand === "function") {
       document.execCommand("delete", false);
       if (text) document.execCommand("insertText", false, text);
@@ -2186,7 +2250,7 @@
     if (!text) {
       input.textContent = "";
       input.innerHTML = "";
-    } else if (normalizeText(input.innerText || input.textContent || "") !== normalizeText(text)) {
+    } else if (normalizeText(readComposerInputText(input)) !== normalizeText(text)) {
       // Do not replace a ProseMirror document with a bare text node: its
       // editor model may disagree with the visible DOM and reject Send.
       if (!input.matches?.(".ProseMirror,[data-composer-markdown]")) input.textContent = text;
@@ -4372,6 +4436,7 @@
           preparedHead: state.queue[0]?.status==="prepared",
           preparedComposerMatches: ownsPreparedComposer(state.queue[0]),
           preparedTextMatches: state.queue[0]?.status === "prepared" && normalizeText(getComposerText()) === normalizeText(state.queue[0].text),
+          preparedDraftComparison:state.queue[0]?.status==="prepared"?composerMismatchDiagnostic(state.queue[0].text):null,
           preparedScopeMatches: state.queue[0]?.submission?.scopeKey === getScopeKeyForLocation(),
           preparedPathMatches: state.queue[0]?.submission?.path === location.pathname,
           preparedUserMatches: state.queue[0]?.submission?.userKeyBefore === getTurnIdentity(getLatestUserTurn(),"user"),
@@ -4691,7 +4756,8 @@
       user
     ].filter(Boolean);
     const expected=normalizeText(text);
-    return Boolean(expected && bodies.some(body=>[body.innerText,body.textContent].some(value=>normalizeText(value)===expected)));
+    return Boolean(expected && bodies.some(body=>[body.innerText,body.textContent].some(value=>normalizeText(value)===expected)
+      || (body.matches?.("[data-markdown-text-style='user-message'],[data-user-message-bubble]") && typeof plainEditorText==="function" && normalizeText(plainEditorText(body))===expected)));
   }
 
   // For the first handoff, the journal/snapshot identifies the original
@@ -5388,7 +5454,7 @@
 
   function canRecoverPreparedTimeout(value) {
     const head=value.queue[0];
-    return value.pausedReason==="error"&&value.lastFailureCode==="send-control-timeout"
+    return value.pausedReason==="error"&&["send-control-timeout","composer-draft"].includes(value.lastFailureCode)
       && head?.status==="prepared"&&head.submission?.prepared===true
       && !value.userStopped&&!value.rolloverId&&!value.rolloverJournal?.id
       && ownsPreparedComposer(head)&&isConversationReadyToSubmit()
