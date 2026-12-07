@@ -77,19 +77,26 @@ Prepare prompts once and let ChatQueue submit them through the existing ChatGPT 
 ### Requirements
 
 - Firefox Desktop 140 or later. The Android manifest declares Firefox 142 or later, but the modified UI and recovery workflows are desktop-oriented and have not been comprehensively validated on Android.
-- Git and Python 3 for the macOS/Linux source build script.
+- Git and Python 3.8 or later for the macOS/Linux source build script; `curl` is optional for downloading the standalone installer.
 - Node.js 18 or later for regression scripts (a current supported Node.js release is recommended).
 - Mozilla `web-ext` for optional automatic temporary loading into a dedicated development profile.
 
-### Build and load in your existing Firefox profile (macOS/Linux)
+### Standalone install / update (macOS/Linux)
+
+Download only [update-then-build.sh](https://raw.githubusercontent.com/hacrot3000/chatqueue/main/update-then-build.sh) and run it, or use these commands in the directory where you want to keep the installer:
 
 ```bash
-git clone https://github.com/hacrot3000/chatqueue.git
-cd chatqueue
-bash tools/install-firefox.sh --build-only
+curl -fL -o update-then-build.sh https://raw.githubusercontent.com/hacrot3000/chatqueue/main/update-then-build.sh
+bash update-then-build.sh
 ```
 
-The build creates:
+The installer checks for Git and Python 3.8+, clones `main` into `chatqueue/` next to the downloaded script on a fresh installation, or reuses and fast-forward updates an existing ChatQueue checkout. Both Firefox and Chrome are built automatically. No Node.js, sudo, API key or browser login is required for the build. To update, run the same script again; no need to download it again. A copy in the checkout root (or a downloaded copy invoked from that root) uses the existing repository and preserves its current branch. The installer refuses unrelated or nonempty non-repository destinations and detached HEADs; it does not reset local changes or force-merge divergent branches.
+
+The output paths are printed after a successful build. Browser extension loading is manual because the packages are unsigned.
+
+### Load in your existing Firefox profile
+
+The Firefox build creates:
 
 - `dist/unpacked/` — the staged extension source.
 - `dist/chatgpt-queue-sender-0.9.61-local.xpi` — an unsigned local package (the filename follows the manifest version).
@@ -111,7 +118,7 @@ From the existing checkout, run:
 bash update-then-build.sh
 ```
 
-This fast-forward updates the current branch and builds both targets from the same manifest version. Existing Firefox paths are unchanged. Chrome 116+ uses a separate generated manifest, service worker and private offscreen download helper.
+This is the same standalone installer. In a checkout, it fast-forward updates the current branch and builds both targets from the same manifest version. Existing Firefox paths are unchanged. Chrome 116+ uses a separate generated manifest, service worker and private offscreen download helper.
 
 | Target | Package | Unpacked directory |
 | --- | --- | --- |
@@ -139,9 +146,7 @@ Use `CQS_FIREFOX_PROFILE` to choose a separate, unused development profile, or `
 ### Update an existing checkout
 
 ```bash
-git switch main
-git pull --ff-only
-bash tools/install-firefox.sh --build-only
+bash update-then-build.sh
 ```
 
 Click **Reload** for the temporary extension in `about:debugging`, then refresh **all** open ChatGPT tabs so they use the same version of the queue and locking logic. Do not clear extension storage as a routine update step. If the extension reports a storage fault, copy any unsaved prompts before reloading.
