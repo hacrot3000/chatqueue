@@ -1029,3 +1029,7 @@ button#cqs-floating-button[data-cqs-theme="dark"] {
 
 #cqs-manager .cqs-drawer-edit-state{font-size:12px;color:var(--text-secondary,#687078)}
 #cqs-manager .cqs-item-card[data-cqs-item-status="preserved"]{border-style:dashed}
+
+#cqs-manager .cqs-queue-message-editor[hidden]{display:none!important}
+#cqs-manager .cqs-queue-message-editor textarea{min-height:130px;max-height:45vh;line-height:1.55}
+#cqs-manager .cqs-item-textarea[readonly]{cursor:text}

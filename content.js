@@ -56,6 +56,7 @@
     lastFailureCode: "",
     managerOpen: false,
     managerDirty: true,
+    queueMessageEditor: null,
     toastTimer: null,
     lastUndo: null,
     runTotal: 0,
@@ -2934,6 +2935,15 @@
           </section>
           <div data-cqs-drawer-activity></div>
           <div class="cqs-drawer-section-head"><h2>Queue list</h2><button type="button" class="cqs-drawer-primary" data-cqs-action="add-current">+ Queue current input</button></div>
+          <section class="cqs-drawer-section cqs-queue-message-editor" data-cqs-message-editor hidden>
+            <h2 data-cqs-message-editor-title>Add queued message</h2>
+            <textarea rows="6" data-cqs-message-editor-text aria-label="Queued message text" placeholder="Enter a message to queue"></textarea>
+            <p data-cqs-message-editor-status role="status"></p>
+            <div class="cqs-queue-start-buttons">
+              <button type="button" class="cqs-drawer-primary" data-cqs-action="save-queue-message">Add to queue</button>
+              <button type="button" data-cqs-action="cancel-queue-message">Cancel</button>
+            </div>
+          </section>
           <div class="cqs-manager-list" data-cqs-list></div>
         </div>
         <div class="cqs-manager-body" id="cqs-panel-rollover" role="tabpanel" aria-labelledby="cqs-tab-rollover" data-cqs-tab-panel="rollover" hidden>
@@ -3116,12 +3126,13 @@
       textarea.value = item.text;
       textarea.placeholder = tr("輸入這一則要發送的訊息", "Enter the message to send");
       textarea.setAttribute("aria-label", tr("第 {index} 則訊息", "Message {index}", { index: index + 1 }));
-      textarea.disabled = item.kind==="rollover" || ["prepared","sending","uncertain","awaiting-response"].includes(item.status) || (state.running && index === 0);
+      textarea.readOnly = true;
 
       const actions = document.createElement("div");
       actions.className = "cqs-item-actions";
       actions.appendChild(makeActionButton(tr("上移", "Move up"), "move-up", index === 0 || state.running));
       actions.appendChild(makeActionButton(tr("下移", "Move down"), "move-down", index === state.queue.length - 1 || state.running));
+      actions.appendChild(makeActionButton("Edit", "edit-item", !canEditQueueMessage(item)));
       actions.appendChild(makeActionButton(tr("複製", "Copy"), "copy-item"));
       actions.appendChild(makeActionButton(tr("刪除", "Delete"), "delete-item", state.running && index === 0));
 
@@ -3358,7 +3369,9 @@
       const status=String(item.status||"pending");if(card.dataset.cqsItemStatus!==status) card.dataset.cqsItemStatus=status;
       setTextIfChanged(card.querySelector(".cqs-item-heading"),queueItemHeading(item));
       const editor=card.querySelector("[data-cqs-item-text]");
-      if(editor) editor.disabled=state.scopeSwitching||state.scopeKey!==getScopeKeyForLocation()||item.kind==="rollover"||item.status==="prepared"||["sending","uncertain","awaiting-response"].includes(item.status)||(state.running&&state.queue[0]===item);
+      if(editor && editor.value!==item.text) editor.value=item.text;
+      const edit=card.querySelector("[data-cqs-action='edit-item']");
+      if(edit) edit.disabled=!canEditQueueMessage(item);
       const value=item.kind==="rollover"?1:normalizeRepeatRemaining(item.repeatRemaining);
       const enabled=canEditRepeat(item);
       const infinite=value==="unlimited";
@@ -3520,7 +3533,7 @@
       clearBtn.disabled = !hasQueue && !state.queueStartAt;
       setTextIfChanged(clearBtn, hasScheduled ? tr("清空一般佇列", "Clear regular queue") : tr("清空", "Clear"));
     }
-    if (addCurrentBtn) addCurrentBtn.disabled = recoveryAvailable || state.storageFault || state.queue.length >= state.maxQueue;
+    if (addCurrentBtn) addCurrentBtn.disabled = recoveryAvailable || !queueScopeReadyForInput() || state.queue.length >= state.maxQueue || Boolean(state.queueMessageEditor?.busy);
     const resume = getQueueResumeState(state);
     for (const btn of continueBtns) {
       btn.hidden = !resume.visible;
@@ -3572,7 +3585,10 @@
       renderManagerList();
       state.managerDirty = false;
     }
-    if (state.managerOpen) renderRepeatControls(manager);
+    if (state.managerOpen) {
+      renderRepeatControls(manager);
+      renderQueueMessageEditor(manager);
+    }
 
     updateFloatingButton();
     positionManager();
@@ -3582,17 +3598,132 @@
     return actionEl.closest("[data-cqs-item-id]")?.dataset.cqsItemId || "";
   }
 
+  function editableQueueMessage(item, value=state) {
+    return Boolean(item && item.kind!=="rollover" && item.status==="pending" && !item.submission
+      && !(value.running && value.queue[0]===item));
+  }
+
+  function canEditQueueMessage(item) {
+    return editableQueueMessage(item) && canEditRepeat(item) && !state.rolloverJournal?.id
+      && !state.queueMessageEditor?.busy;
+  }
+
+  function openQueueMessageEditor(item=null) {
+    if(state.queueMessageEditor) {
+      state.managerTab="queue";openManager(false);
+      ensureManager().querySelector("[data-cqs-message-editor-text]").focus();
+      showToast("Finish or cancel the current message edit first.");
+      return;
+    }
+    if(!queueScopeReadyForInput() || (item && !canEditQueueMessage(item))) return;
+    state.queueMessageEditor={scope:state.scopeKey,id:item?.id||"",original:item?.text||"",busy:false};
+    state.managerTab="queue";openManager(false);
+    const editor=ensureManager().querySelector("[data-cqs-message-editor-text]");
+    editor.value=item?.text||"";
+    editor.focus();
+    if(item) editor.setSelectionRange(editor.value.length,editor.value.length);
+  }
+
+  function renderQueueMessageEditor(manager) {
+    const panel=manager.querySelector("[data-cqs-message-editor]");
+    const draft=state.queueMessageEditor;
+    panel.hidden=!draft;
+    if(!draft) return;
+    const current=draft.scope===state.scopeKey && draft.scope===getScopeKeyForLocation();
+    const item=state.queue.find(x=>x.id===draft.id);
+    const available=current && queueScopeReadyForInput() && (draft.id
+      ? canEditQueueMessage(item) && item.text===draft.original
+      : state.queue.length<state.maxQueue && !(!state.queue.length && state.reloadRecoveryCandidate?.scope===state.scopeKey));
+    setTextIfChanged(panel.querySelector("[data-cqs-message-editor-title]"),draft.id?"Edit queued message":"Add queued message");
+    const save=panel.querySelector("[data-cqs-action='save-queue-message']");
+    setTextIfChanged(save,draft.id?"Save changes":"Add to queue");
+    save.disabled=draft.busy||!available;
+    panel.querySelector("[data-cqs-action='cancel-queue-message']").disabled=draft.busy;
+    panel.querySelector("[data-cqs-message-editor-text]").disabled=draft.busy;
+    setTextIfChanged(panel.querySelector("[data-cqs-message-editor-status]"),draft.busy?"Saving…":!available
+      ?"Message or conversation changed, or queue is unavailable. Your text is preserved; copy it or cancel."
+      :draft.id?"Only this message text changes; repeat count is preserved.":"Enter one or more messages; separate multiple messages with a line containing ---.");
+  }
+
+  function closeQueueMessageEditor() {
+    state.queueMessageEditor=null;
+    ensureManager().querySelector("[data-cqs-message-editor-text]").value="";
+    renderUi();
+  }
+
+  async function saveQueueMessageEdit(draft,text) {
+    const scope=draft.scope;
+    const matches=item=>editableQueueMessage(item)&&item.text===draft.original;
+    let item=state.queue.find(x=>x.id===draft.id);
+    if(!queueScopeReadyForInput() || scope!==state.scopeKey || !canEditRepeat(item) || !matches(item)) return false;
+    if(state.running) {
+      item.text=text;
+      if(!(await storageSet(state,scope))) {
+        showToast("Message edit could not be saved. Your edited text is preserved.");
+        return false;
+      }
+      return true;
+    }
+    // Reread the authoritative idle queue under its lease before editing.
+    state.queueStartEditing=true;
+    state.autoRunArmed=false;
+    let acquired=false;
+    try {
+      await state.pendingPersist;
+      if(state.storageFault || state.scopeKey!==scope || getScopeKeyForLocation()!==scope) return false;
+      const lease=await acquireQueueLease(scope);
+      if(!lease.ok) {showToast(leaseFailureMessage(lease),{duration:8000});return false;}
+      acquired=true;
+      const saved=await storageGet(scope);
+      if(!saved || state.storageFault || state.scopeKey!==scope || getScopeKeyForLocation()!==scope) return false;
+      applySavedQueueState(saved);
+      item=state.queue.find(x=>x.id===draft.id);
+      if(state.rolloverId || state.rolloverJournal?.id || !matches(item)) return false;
+      item.text=text;
+      const result=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_SAVE",scopeKey:scope,token:state.leaseToken,snapshot:serializeQueueState(state,scope)});
+      if(!result.ok) {
+        applySavedQueueState(saved);
+        showToast("Message edit could not be saved. Your edited text is preserved.");
+        return false;
+      }
+      return true;
+    } finally {
+      if(acquired) await releaseQueueLease(scope);
+      state.queueStartEditing=false;
+      markManagerDirty();renderUi();requestAutoRun();
+    }
+  }
+
+  async function saveQueueMessageEditor() {
+    const draft=state.queueMessageEditor;
+    if(!draft || draft.busy || draft.scope!==state.scopeKey || !queueScopeReadyForInput()) return;
+    const raw=ensureManager().querySelector("[data-cqs-message-editor-text]").value.trim();
+    if(!raw) {showToast("Enter a non-empty message.");return;}
+    draft.busy=true;renderUi();
+    let saved=false;
+    try {
+      if(draft.id) saved=await saveQueueMessageEdit(draft,raw);
+      else {
+        const messages=splitMessages(raw);
+        if(!messages.length || messages.length>state.maxQueue-state.queue.length) {showToast("Not enough queue slots. Your message text is preserved.");return;}
+        if(!state.queue.length && state.reloadRecoveryCandidate?.scope===state.scopeKey) return;
+        const added=addMessages(messages,raw);
+        saved=added.length===messages.length && Boolean(await state.pendingPersist);
+      }
+      if(saved) {
+        closeQueueMessageEditor();
+        markManagerDirty();renderUi();
+        showToast(draft.id?"Queued message updated.":"Message added to queue.");
+        requestAutoRun();
+      } else showToast("Unable to save this message. Your text is preserved for review.");
+    } finally {
+      draft.busy=false;renderUi();
+    }
+  }
+
   function onManagerInput(event) {
     if (!event.isTrusted || state.queueStartEditing || state.rolloverId || state.rolloverRecovering || state.scopeSwitching || state.scopeKey!==getScopeKeyForLocation()) return;
-    if(event.target.closest("[data-cqs-rollover-message]")) {renderStartEditState(ensureManager());return;}
-    const textarea = event.target.closest("[data-cqs-item-text]");
-    if (!textarea) return;
-    const id = textarea.closest("[data-cqs-item-id]")?.dataset.cqsItemId;
-    const item = state.queue.find((candidate) => candidate.id === id);
-    if (!item || textarea.disabled || item.kind==="rollover" || ["prepared","sending","uncertain","awaiting-response"].includes(item.status)) return;
-    item.text = textarea.value;
-    storageSet(state);
-    updatePreviewFromState();
+    if(event.target.closest("[data-cqs-rollover-message]")) renderStartEditState(ensureManager());
   }
 
   function updatePreviewFromState() {
@@ -3669,7 +3800,20 @@
     }
 
     if (action === "add-current") {
-      await addCurrentComposerToQueue();
+      await addCurrentComposerToQueue(true);
+      return;
+    }
+    if (action === "edit-item") {
+      const item=state.queue.find(x=>x.id===getItemIdFromAction(actionEl));
+      if(canEditQueueMessage(item)) openQueueMessageEditor(item);
+      return;
+    }
+    if (action === "save-queue-message") {
+      await saveQueueMessageEditor();
+      return;
+    }
+    if (action === "cancel-queue-message") {
+      if(!state.queueMessageEditor?.busy) closeQueueMessageEditor();
       return;
     }
 
@@ -3872,7 +4016,7 @@
     return false;
   }
 
-  async function addCurrentComposerToQueue() {
+  async function addCurrentComposerToQueue(promptWhenEmpty=false) {
     if(manualPasteBlocksComposer()){showToast(manualAttachmentGuardMessage,{duration:8000});return false;}
     if(!state.queue.length&&state.reloadRecoveryCandidate?.scope===state.scopeKey) {showToast("Recover the preserved queue before adding messages.");return;}
     const dictation = await finishDictationBeforeQueue();
@@ -3887,7 +4031,8 @@
     const raw = getComposerText().trim();
     const messages = splitMessages(raw);
     if (!messages.length) {
-      showToast(tr("輸入框沒有內容，無法加入佇列。", "The composer is empty, so nothing can be queued."));
+      if(promptWhenEmpty) openQueueMessageEditor();
+      else showToast(tr("輸入框沒有內容，無法加入佇列。", "The composer is empty, so nothing can be queued."));
       return false;
     }
     const added = addMessages(messages, raw);

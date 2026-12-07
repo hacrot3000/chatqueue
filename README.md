@@ -116,6 +116,12 @@ Summarize the changes and remaining limitations.
 
 The extension waits for a response to complete before processing the next prompt. An enabled Send button alone does not establish completion.
 
+### Add or edit queued messages
+
+Click **+ Queue current input** to queue the native composer contents as before. If the composer is empty, a multiline editor opens in the Queue tab; enter text and choose **Add to queue**, or **Cancel**. This does not modify the native composer. Use a line containing `---` to separate multiple messages.
+
+Each unsubmitted queue row has an **Edit** button. Edit the message in the multiline editor, then choose **Save changes** or **Cancel**. Its repeat count, including Unlimited, and queue position remain unchanged. A running head, prepared or submitted message, and frozen rollover Start message cannot be edited. Later pending rows can be edited while the queue is running.
+
 ### Repeat a message
 
 Open Queue Manager and adjust **Repeat remaining** using the minus/plus buttons or the numeric input. The default is 1; enter any integer from 1 to 1,000. Changes are saved automatically; direct numeric input commits when changed, on Enter, or when leaving the field. No Save button is needed.

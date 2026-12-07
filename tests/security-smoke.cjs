@@ -491,7 +491,7 @@ async function runChecks(read, URLCtor = URL) {
   check("prepared marker is durable before insertion and actual click",content.indexOf('item.status="prepared";\n      item.submission=snapshot;')<content.indexOf("setComposerText(item.text);",content.indexOf('item.status="prepared";\n      item.submission=snapshot;'))&&content.includes('item.status="uncertain";\n      send.click();'));
   check("manual prepared send recovery saves under live lease",content.includes("async function recoverPreparedAfterManualSend()")&&content.includes("!preparedSubmissionAccepted(item)"));
   check("cleared prepared prompt may only be reinserted in the unchanged original view",preparedFixture({draft:""}).preparedViewMatches(pi)&&!preparedFixture({draft:"",key:"new"}).preparedViewMatches(pi));
-  check("pre-click marker cannot authorize edited queue text",content.includes('textarea.disabled = item.status==="prepared"')&&content.includes('if (!item || item.status==="prepared") return;'));
+  check("pre-click marker cannot authorize edited queue text",content.includes('textarea.readOnly = true;')&&content.includes('item.status==="pending" && !item.submission'));
   check("queue click does not fall back to a second Enter on delayed confirmation",content.includes('if (snapshot.prepared!==true && normalizeText(getComposerText()) === normalizeText(expectedText))'));
   check("click rechecks local lease after durable marker",content.includes('state.leaseExpiresAt<=Date.now()) {\n        markLeaseInterrupted("lease-lost");'));
   // Execute actual sendOne with a remounted Send control, not just static text.
@@ -1015,7 +1015,12 @@ async function runChecks(read, URLCtor = URL) {
     const heading=new Function(extract(content,"  function queueItemHeading(","  function renderRepeatControls(")+";return queueItemHeading;")();
     check("one-shot handoff never labeled unlimited",heading({kind:"rollover",status:"awaiting-response",repeatRemaining:"unlimited"})==="Start message · One-shot · awaiting response");
     check("live card status updates without replacing editor",extract(content,"  function renderRepeatControls(","  async function changeItemRepeat(").includes("queueItemHeading(item)"));
-    check("frozen and submitted editor cannot be modified",extract(content,"  function onManagerInput(","  function updatePreviewFromState(").includes('["prepared","sending","uncertain","awaiting-response"].includes(item.status)'));
+    const editable=new Function("state",extract(content,"  function editableQueueMessage(","  function canEditQueueMessage(")+";return editableQueueMessage;")({});
+    const row={id:"q",text:"old",status:"pending",repeatRemaining:"unlimited"};
+    check("pending queue message is editable, including a later running row",editable(row,{queue:[row],running:false})&&editable(row,{queue:[{},row],running:true}));
+    check("active, prepared, submitted, uncertain, and rollover rows are protected",!editable(row,{queue:[row],running:true})&&["prepared","sending","awaiting-response","uncertain"].every(status=>!editable({...row,status},{queue:[],running:false}))&&!editable({...row,kind:"rollover"},{queue:[],running:false})&&!editable({...row,submission:{}},{queue:[],running:false}));
+    check("empty current input opens a multiline editor without touching native composer",content.includes('await addCurrentComposerToQueue(true);')&&content.includes('if(promptWhenEmpty) openQueueMessageEditor();')&&content.includes('data-cqs-message-editor-text'));
+    check("edits check original text and scope under the lease",content.includes('item.text===draft.original')&&content.includes('const saved=await storageGet(scope);')&&content.includes('item.text=text;'));
     const src=extract(content,"  function renderStartEditState(","  function renderRolloverSettings(");
     const input={value:"Tiếp",readOnly:false},out={};
     const render=new Function("rolloverInputState","setTextIfChanged",src+";return renderStartEditState;")({get:()=>({saved:"tiếp"})},(el,v)=>el.textContent=v);
