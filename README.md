@@ -5,13 +5,13 @@
 
 **A local-first Firefox extension for sequential prompts, repeated tasks, scheduled queues, and conversation handoff on ChatGPT.**
 
-**Version 0.9.25 · Firefox Manifest V3 · Desktop-first · English / Chinese UI**
+**Version 0.9.60 · Firefox Manifest V3 · Desktop-first · English / Chinese UI**
 
-[Installation](#installation) · [Quick start](#quick-start) · [Automatic conversation handoff](#automatic-conversation-handoff) · [Privacy and security](#privacy-and-security) · [Troubleshooting](#troubleshooting)
+[GitHub repository](https://github.com/hacrot3000/chatqueue/) · [Installation](#installation) · [Quick start](#quick-start) · [Automatic conversation handoff](#automatic-conversation-handoff) · [Privacy and security](#privacy-and-security) · [Troubleshooting](#troubleshooting)
 </div>
 
 > [!NOTE]
-> This is an independently maintained third-party adaptation of [ChatGPT Queue Sender](https://github.com/hacrot3000/chatgpt-queue-sender). It is not an official OpenAI product and does not require an OpenAI API key. This repository contains the enhanced local build; the upstream Firefox Add-ons listing is a separate distribution and may not include these changes.
+> [ChatQueue](https://github.com/hacrot3000/chatqueue/) is an independently maintained third-party Firefox extension, based on ChatGPT Queue Sender. It is not an official OpenAI product and does not require an OpenAI API key. Download or build the current version from this repository; the original upstream Firefox Add-ons listing is a separate distribution and may not include these changes.
 
 ## Overview
 
@@ -60,7 +60,7 @@ bash tools/install-firefox.sh --build-only
 The build creates:
 
 - `dist/unpacked/` — the staged extension source.
-- `dist/chatgpt-queue-sender-0.9.25-local.xpi` — an unsigned local package (the filename follows the manifest version).
+- `dist/chatgpt-queue-sender-0.9.60-local.xpi` — an unsigned local package (the filename follows the manifest version).
 
 1. Open `about:debugging#/runtime/this-firefox` in Firefox.
 2. Click **Load Temporary Add-on**.
@@ -69,7 +69,7 @@ The build creates:
 5. Look for the queue button beside the composer controls.
 
 > [!IMPORTANT]
-> The locally modified XPI is unsigned. Standard Firefox release builds require a valid Mozilla signature for permanent installation. A temporary add-on must be loaded again after Firefox exits. Build from current source rather than relying on old checked-in XPI files or signatures. This repository does not claim a Mozilla-signed release of v0.9.25.
+> The locally modified XPI is unsigned. Standard Firefox release builds require a valid Mozilla signature for permanent installation. A temporary add-on must be loaded again after Firefox exits. Build from current source rather than relying on old checked-in XPI files or signatures. This repository does not claim a Mozilla-signed release of the current local build.
 
 ### Optional: launch a dedicated development profile
 
@@ -331,7 +331,7 @@ These technical notes record individual development stages; some branch instruct
 
 ## Credits
 
-Based on [hacrot3000/chatgpt-queue-sender](https://github.com/hacrot3000/chatgpt-queue-sender), with the original runtime baseline and subsequent local improvements documented in [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md). Upstream authorship and applicable rights remain with the respective rights holders; this README does not grant a new software license.
+The current project is [hacrot3000/chatqueue](https://github.com/hacrot3000/chatqueue/). Based on the original ChatGPT Queue Sender upstream project, with the original runtime baseline and subsequent local improvements documented in [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md). Upstream authorship and applicable rights remain with the respective rights holders; this README does not grant a new software license.
 
 ### Conversation export compatibility (0.9.30)
 Both Markdown and ZIP now prefer the authenticated same-origin ChatGPT conversation endpoint and traverse only the active message branch. Hidden analysis, tool messages and alternate branches are excluded from the transcript. ZIP reuses the same snapshot for attachment discovery. If the internal endpoint is unavailable, incomplete, or contains unsupported visible content, export uses the updated DOM scanner and asks before saving an unverified partial transcript. File download availability still depends on ChatGPT authorization and file lifetime. No new permissions, external services or page-world credential bridges. Live Firefox verification remains necessary.
