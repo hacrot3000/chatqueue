@@ -457,7 +457,7 @@ async function runChecks(read, URLCtor = URL) {
   const pi={status:"prepared",text:"handoff",submission:ps};
   function preparedFixture({draft="handoff",scope=ps.scopeKey,path=ps.path,key="old",sig="assistant",body="handoff",accepted=true}={}) {
     const user={closest:()=>accepted?{}:null,getAttribute:()=>null,querySelector:selector=>selector==="[data-message-id]"?null:{innerText:body}};
-    return new Function("getScopeKeyForLocation","location","getTurnIdentity","getLatestUserTurn","getLastAssistantSignature","normalizeText","getComposerText","isDraftScope","isConversationScope","sameProject","projectSegment","projectFromConversationPath",preparedCode+";return {preparedViewMatches,ownsPreparedComposer,preparedSubmissionAccepted};")(()=>scope,{pathname:path},()=>key,()=>user,()=>sig,v=>String(v||"").trim(),()=>draft,v=>v.startsWith("draft-tab:"),v=>v.startsWith("conversation:"),(a,b)=>a&&a===b,()=> "g-p-test",()=> "g-p-test");
+    return new Function("getScopeKeyForLocation","location","getTurnIdentity","getLatestUserTurn","getLastAssistantSignature","normalizeText","getComposerText","isDraftScope","isConversationScope","sameProject","projectSegment","projectFromConversationPath","composerTextMatches",preparedCode+";return {preparedViewMatches,ownsPreparedComposer,preparedSubmissionAccepted};")(()=>scope,{pathname:path},()=>key,()=>user,()=>sig,v=>String(v||"").trim(),()=>draft,v=>v.startsWith("draft-tab:"),v=>v.startsWith("conversation:"),(a,b)=>a&&a===b,()=> "g-p-test",()=> "g-p-test",v=>String(v||"").trim()===String(draft||"").trim());
   }
   check("only exact persisted prepared draft is owned",preparedFixture().ownsPreparedComposer(pi)&&!preparedFixture({draft:"user draft"}).ownsPreparedComposer(pi)&&!preparedFixture().ownsPreparedComposer({...pi,status:"pending"}));
   check("changed path or turn prevents prepared send",!preparedFixture({path:"/c/another"}).ownsPreparedComposer(pi)&&!preparedFixture({key:"new"}).ownsPreparedComposer(pi));
@@ -474,7 +474,7 @@ async function runChecks(read, URLCtor = URL) {
   const staleItem={...pi,submission:{...ps,userKeyBefore:"user:virtual:10:abcdef:5:abcdef"}};
   function staleFixture({draft="",key="user:virtual:10:123abc:5:abcdef",scope=ps.scopeKey,path=ps.path,ready=true,body="other"}={}) {
     const user={closest:()=>({}),getAttribute:()=>null,querySelector:()=>({innerText:body})};
-    return new Function("getScopeKeyForLocation","location","getTurnIdentity","getLatestUserTurn","getLastAssistantSignature","normalizeText","getComposerText","isDraftScope","isConversationScope","sameProject","projectSegment","projectFromConversationPath","getComposerInput","isConversationReadyToSubmit",staleCode+";return {preparedRetryNeedsReview,preparedRetryCanRebase,preparedSubmissionAccepted};")(()=>scope,{pathname:path},()=>key,()=>user,()=>"new assistant",v=>String(v||"").trim(),()=>draft,()=>false,()=>true,()=>false,()=>"",()=>"",()=>({}),()=>ready);
+    return new Function("getScopeKeyForLocation","location","getTurnIdentity","getLatestUserTurn","getLastAssistantSignature","normalizeText","getComposerText","isDraftScope","isConversationScope","sameProject","projectSegment","projectFromConversationPath","getComposerInput","isConversationReadyToSubmit","composerTextMatches",staleCode+";return {preparedRetryNeedsReview,preparedRetryCanRebase,preparedSubmissionAccepted};")(()=>scope,{pathname:path},()=>key,()=>user,()=>"new assistant",v=>String(v||"").trim(),()=>draft,()=>false,()=>true,()=>false,()=>"",()=>"",()=>({}),()=>ready,v=>String(v||"").trim()===String(draft||"").trim());
   }
   check("stale empty prepared draft can be reviewed on explicit Retry",staleFixture().preparedRetryCanRebase(staleItem));
   check("stale matching filled draft can be reviewed",staleFixture({draft:"handoff"}).preparedRetryCanRebase(staleItem));
@@ -789,6 +789,30 @@ async function runChecks(read, URLCtor = URL) {
     const summary=client.leaseAttemptSummary({ownerTabId:51,ownerState:"open-other-route",ownerRemainingMs:9000,token:"secret",url:"https://private.example"},"conversation:secret","owned-by-another-tab");
     check("lease diagnostics contain no token, URL or conversation identifier",!JSON.stringify(summary).includes("secret")&&!JSON.stringify(summary).includes("private.example"));
     check("manual stale retry records and reports exact acquire failure",content.includes('captureQueueDiagnostic("queue-lock-acquire-failed",reason,"acquire-lease")')&&extract(content,"  async function retryStalePrepared(","  function acceptedPromptTextMatches(").includes("leaseFailureMessage(lease)"));
+  }
+
+  {
+    const code=extract(content,"  function plainEditorText(","  function composerMismatchDiagnostic(");
+    const original="0123456789alpha\nbeta\ngamma\nend";
+    const editor={matches:()=>true,childNodes:[{nodeType:8}],innerText:"0123456789 alpha beta gamma end",textContent:original,querySelector:()=>null};
+    const norm=v=>String(v||"").replace(/\s+/g," ").trim();
+    const match=new Function("getComposerInput","normalizeText",code+";return composerComparisonMethod;")(()=>editor,norm);
+    check("Firefox raw matches but rendered separators differ",match(original)==="raw-with-rendered-whitespace-check");
+    editor.innerText="0123456789 alpha beta gamma WRONG";check("different visible letters still block Send",!match(original));
+    editor.innerText="0123456789 alpha beta gamma end";editor.textContent="0123456789alphabeta gamma end";check("raw word boundaries must match",!match(original));
+    editor.textContent=original;editor.querySelector=()=>({});check("embedded attachments cannot use raw fallback",!match(original));
+    editor.querySelector=()=>null;editor.innerText="";editor.textContent=original;check("raw fallback cannot ignore hidden text",!match(original));
+    check("same matcher used for prepared retry and final click",content.includes("preparedViewMatches(item, true) && composerTextMatches(item.text)")&&content.includes("return !draft || composerTextMatches(item.text)")&&content.includes("if (!composerTextMatches(expectedText))"));
+    const user={id:"first"},other={id:"other"},state={rolloverDraft:{id:"continuation"}};
+    let verified=user;
+    const bind=new Function("state","getTurnIdentity","isConversationScope","rolloverFirstPrompt",extract(content,"  function bindAcceptedHandoff(","  function preparedSubmissionAccepted(")+";return bindAcceptedHandoff;")(state,u=>u===user?"user:virtual:1:ab:2:cd":"user:virtual:1:ef:2:gh",s=>s.startsWith("conversation:"),()=>verified);
+    const handoff={id:"rollover-continuation",kind:"rollover",status:"prepared",text:original,repeatRemaining:1,submission:{scopeKey:"draft-tab:51",path:"/",prepared:true}};
+    check("manual first send binds accepted receipt to new conversation",bind(handoff,user,"conversation:abcdefgh","/c/abcdefgh")&&handoff.status==="awaiting-response"&&handoff.submission.scopeKey==="conversation:abcdefgh"&&handoff.submission.path==="/c/abcdefgh"&&handoff.submission.acceptedUserKey==="user:virtual:1:ab:2:cd"&&handoff.repeatRemaining===1);
+    check("following queue is not blocked by stale handoff marker",state.rolloverDraft.acceptedUserKey===handoff.submission.acceptedUserKey);
+    verified=other;check("wrong accepted turn cannot be bound",!bind(handoff,user,"conversation:abcdefgh","/c/abcdefgh"));
+    check("manual retry enters leased reconciliation even if first prompt already matches",content.includes('state.queue[0]?.kind==="rollover" && ["prepared","uncertain"].includes(state.queue[0]?.status)')&&extract(content,"  async function retryStalePrepared(","  function acceptedPromptTextMatches(").includes("bindAcceptedHandoff(item,first,scope,location.pathname)"));
+    check("automatic handoff recovery requires exact accepted text",extract(content,"  function matchingAcceptedHandoff(","  async function recoverPreparedAfterManualSend(").includes("acceptedPromptTextMatches(user,item.text)"));
+    check("standalone marker and reload receipt survive route migration",content.includes('marker.project==="standalone"?project==="standalone"')&&content.includes('acceptedUserKey:getTurnIdentity(first,"user")'));
   }
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
