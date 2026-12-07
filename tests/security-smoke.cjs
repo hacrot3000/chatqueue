@@ -982,6 +982,34 @@ async function runChecks(read, URLCtor = URL) {
     check("different completed manual command requires explicit approval before one-shot retirement",retry.includes("if(!manual) return;")&&retry.includes("if(!ready() || sameReceipt)")&&retry.includes("if(!window.confirm(message)||!unchanged()||!ready()) return;")&&retry.includes("consumeCompletedRepeat(state.queue,item.id)"));
     check("automatic mismatch retry never asks user to confirm",content.includes("await retryAwaitingResponse(false);return;"));
   }
+
+  {
+    const tabs=extract(content,"  const MANAGER_TABS=","  function ensureManager()");
+    const state={managerTab:"rollover"};
+    const panels=["queue","rollover","automation","tools"].map(name=>({dataset:{cqsTabPanel:name},hidden:false}));
+    const buttons=Object.fromEntries(panels.map(p=>[p.dataset.cqsTabPanel,{setAttribute(k,v){this[k]=v;}}]));
+    const manager={querySelectorAll:()=>panels,querySelector:s=>buttons[s.match(/tab-([^']+)/)?.[1]]};
+    const f=new Function("state",tabs+";return {normalizeManagerTab,renderManagerTabs};")(state);
+    for(const name of Object.keys(buttons)) {
+      state.managerTab=name;f.renderManagerTabs(manager);
+      check("only "+name+" panel visible and selected",panels.filter(p=>!p.hidden).length===1&&panels.find(p=>!p.hidden).dataset.cqsTabPanel===name&&buttons[name]["aria-selected"]==="true"&&buttons[name].tabIndex===0);
+    }
+    check("legacy Auto Stop tab maps to Automation",f.normalizeManagerTab("auto-stop")==="automation");
+    check("invalid tab falls back to Queue",f.normalizeManagerTab("unknown")==="queue");
+    const exportCode=load("export/conversation-export.js");
+    const embed=extract(exportCode,"  let embeddedToolsMenu=null;","  function ensureControl()");
+    const menu={parentElement:null,hidden:true,dataset:{},listeners:0,addEventListener(){this.listeners++;},removeAttribute(){},querySelectorAll:()=>[]};
+    const trigger={removeAttribute(){},setAttribute(){}},label={};
+    const control={querySelector:s=>s==="#cqs-export-menu"?menu:s===".cqs-export-trigger"?trigger:label};
+    const host={isConnected:true,appendChild(node){node.parentElement=this;}};
+    const mount=new Function("ensureControl","handleControlClick",embed+";return {mountTools,setDrawerOpen};")(()=>control,()=>{});
+    check("Tools moves existing live menu and does not duplicate listener",mount.mountTools(host)&&mount.mountTools(host)&&menu.parentElement===host&&menu.listeners===1&&!menu.hidden&&label.textContent==="Queue Manager");
+    mount.setDrawerOpen(true);check("top launcher hides when drawer is open",control.hidden===true);
+    mount.setDrawerOpen(false);check("top launcher remains available for an empty queue",control.hidden===false);
+    check("scheduled editor and rows share Automation page",content.includes('querySelector("[data-cqs-schedule-editor]").appendChild(panel)')&&content.includes("scheduledList.appendChild(card)")&&content.includes("state.scheduleEditorScope!==state.scopeKey"));
+    check("fixed drawer and reduced motion",load("content.css").includes("width:clamp(420px,43vw,660px)")&&load("content.css").includes("cqs-tab-in")&&load("content.css").includes("prefers-reduced-motion:reduce"));
+    check("existing queue action bindings preserved",["continue","stop","clear","add-current","save-rollover-message","toggle-auto-stop","export-diagnostic","copy-auto-stop-instruction","recover-rollover","return-rollover-source"].every(action=>content.includes('data-cqs-action="'+action+'"')));
+  }
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;

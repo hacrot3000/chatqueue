@@ -685,6 +685,7 @@
     }
     state.scopeSwitching = true;
     const previousScopeKey = state.scopeKey;
+    if(state.schedulePanelOpen) closeSchedulePanel();
     const previousQueueCount = state.queue.length;
     try {
       const draftRouteBecameConversation = !state.rolloverJournal?.id && isDraftScope(previousScopeKey)
@@ -2595,7 +2596,7 @@
   function positionSchedulePanel() {
     const panel = document.getElementById("cqs-schedule-panel");
     const button = document.getElementById("cqs-floating-button");
-    if (!panel || panel.hidden || !button) return;
+    if (!panel || panel.hidden || panel.closest("#cqs-manager") || !button) return;
     const rect = button.getBoundingClientRect();
     const width = Math.min(420, Math.max(300, window.innerWidth - 24));
     const left = Math.max(12, Math.min(window.innerWidth - width - 12, rect.left + rect.width / 2 - width / 2));
@@ -2630,7 +2631,11 @@
       showToast(tr("聊天室正在切換，請稍候再設定定時發送。", "The conversation is switching. Wait a moment before scheduling."));
       return;
     }
+    state.managerTab="automation";openManager(false);
     const panel = ensureSchedulePanel();
+    ensureManager().querySelector("[data-cqs-schedule-editor]").appendChild(panel);
+    panel.style.removeProperty("width");panel.style.removeProperty("left");panel.style.removeProperty("bottom");
+    state.scheduleEditorScope=state.scopeKey;
     const text = getComposerText().trim();
     state.scheduleDraftSource = text;
     const textarea = panel.querySelector("[data-cqs-schedule-text]");
@@ -2660,6 +2665,7 @@
     const createButton = panel.querySelector("[data-cqs-schedule-action='create']");
     const text = String(textarea?.value || "").trim();
     const scheduledAt = new Date(String(timeInput?.value || "")).getTime();
+    if(state.scheduleEditorScope!==state.scopeKey||state.scopeKey!==getScopeKeyForLocation()) {closeSchedulePanel();showToast("Conversation changed. Open Add schedule again.");return;}
     if (!text) {
       showToast(tr("定時訊息沒有內容。", "The scheduled message is empty."));
       textarea?.focus?.();
@@ -2700,6 +2706,7 @@
     await refreshScheduledItems({ render: false });
     closeSchedulePanel();
     state.managerOpen = true;
+    state.managerTab="automation";
     markManagerDirty();
     renderUi();
   }
@@ -2862,12 +2869,27 @@
   }
 
   function positionManager() {
-    const manager = document.getElementById("cqs-manager");
-    const root = getComposerRoot();
-    if (!manager || !root) return;
-    const rect = root.getBoundingClientRect();
-    const bottom = Math.max(12, Math.min(window.innerHeight - 96, window.innerHeight - rect.top + 12));
-    manager.style.bottom = `${Math.round(bottom)}px`;
+    const manager = getOwnedUi("cqs-manager");
+    if (!manager) return;
+    // Fixed viewport drawer, independent of composer height and host layout.
+    manager.style.removeProperty("bottom");
+  }
+
+  const MANAGER_TABS=["queue","rollover","automation","tools"];
+  function normalizeManagerTab(tab) {
+    return MANAGER_TABS.includes(tab)?tab:tab==="auto-stop"?"automation":"queue";
+  }
+
+  function renderManagerTabs(manager) {
+    const active=normalizeManagerTab(state.managerTab);
+    for(const panel of manager.querySelectorAll("[data-cqs-tab-panel]")) {
+      const hidden=panel.dataset.cqsTabPanel!==active;
+      if(panel.hidden!==hidden) panel.hidden=hidden;
+    }
+    for(const name of MANAGER_TABS) {
+      const tab=manager.querySelector("[data-cqs-action='tab-"+name+"']");
+      if(tab) {tab.setAttribute("aria-selected",String(active===name));tab.tabIndex=active===name?0:-1;}
+    }
   }
 
   function ensureManager() {
@@ -2877,39 +2899,46 @@
     manager = document.createElement("div");
     manager.id = "cqs-manager";
     ownedUi.add(manager);
+
+    manager.hidden=true;
     manager.innerHTML = `
-      <div class="cqs-manager-card" role="dialog" aria-modal="false" aria-label="${tr("佇列內容管理", "Queue manager")}">
-        <div class="cqs-manager-head">
-          <div>
-            <div class="cqs-manager-title-row">
-              <div class="cqs-manager-title">${tr("佇列內容", "Queue contents")}</div>
-              <div class="cqs-manager-badge" data-cqs-manager-count>0/${state.maxQueue}</div>
-            </div>
-            <div class="cqs-manager-subtitle">${tr("一般佇列與單次定時發送都在這裡管理；定時項目會等到指定時間才送出。", "Manage regular queued messages and one-time scheduled sends here. Scheduled items wait until their specified time.")}</div>
-          </div>
-          <button type="button" class="cqs-manager-close" data-cqs-action="close-manager" aria-label="${tr("關閉", "Close")}">×</button>
+      <div class="cqs-manager-card" role="dialog" aria-modal="false" aria-label="Queue Manager">
+        <header class="cqs-manager-head">
+          <div class="cqs-manager-title-row"><div class="cqs-manager-title">Queue Manager</div></div>
+          <span class="cqs-drawer-version" data-cqs-drawer-version></span>
+          <button type="button" class="cqs-manager-close" data-cqs-action="close-manager" aria-label="Close Queue Manager">×</button>
+        </header>
+        <div class="cqs-drawer-summary">
+          <span class="cqs-drawer-state" data-cqs-drawer-state>Idle</span>
+          <span class="cqs-manager-badge" data-cqs-manager-count>0/${state.maxQueue}</span>
+          <span class="cqs-drawer-auto" data-cqs-drawer-auto>Auto Stop Off</span>
         </div>
         <div class="cqs-manager-tabs" role="tablist" aria-label="Queue manager tabs">
-          <button type="button" role="tab" id="cqs-tab-queue" aria-controls="cqs-panel-queue" aria-selected="true" data-cqs-action="tab-queue">Queue</button>
-          <button type="button" role="tab" id="cqs-tab-auto-stop" aria-controls="cqs-panel-auto-stop" aria-selected="false" data-cqs-action="tab-auto-stop">Auto Stop</button>
+          <button type="button" role="tab" id="cqs-tab-queue" aria-controls="cqs-panel-queue" aria-selected="true" data-cqs-action="tab-queue"><span aria-hidden="true">▤</span> Queue</button>
+          <button type="button" role="tab" id="cqs-tab-rollover" aria-controls="cqs-panel-rollover" aria-selected="false" data-cqs-action="tab-rollover"><span aria-hidden="true">↻</span> Rollover</button>
+          <button type="button" role="tab" id="cqs-tab-automation" aria-controls="cqs-panel-automation" aria-selected="false" data-cqs-action="tab-automation"><span aria-hidden="true">ϟ</span> Automation</button>
+          <button type="button" role="tab" id="cqs-tab-tools" aria-controls="cqs-panel-tools" aria-selected="false" data-cqs-action="tab-tools"><span aria-hidden="true">⚙</span> Tools</button>
         </div>
         <div class="cqs-manager-body" id="cqs-panel-queue" role="tabpanel" aria-labelledby="cqs-tab-queue" data-cqs-tab-panel="queue">
-        <div class="cqs-queue-start">
-          <label class="cqs-queue-start-label">
-            <span>${tr("佇列開始時間", "Queue start time")}</span>
-            <input type="datetime-local" step="60" data-cqs-queue-start-input>
-          </label>
-          <div class="cqs-queue-start-buttons">
-            <button type="button" data-cqs-action="set-queue-start">${tr("設定開始時間", "Schedule start")}</button>
-            <button type="button" data-cqs-action="start-queue-now" hidden>${tr("立即開始", "Start now")}</button>
-            <button type="button" data-cqs-action="cancel-queue-start" hidden>${tr("取消並暫停", "Cancel & pause")}</button>
-          </div>
-          <div class="cqs-queue-start-status" data-cqs-queue-start-status role="status"></div>
+          <section class="cqs-drawer-section">
+            <h2>Queue summary</h2>
+            <p>Manage regular queued messages. One-time scheduled sends are in Automation.</p>
+            <div class="cqs-drawer-metrics">
+              <div><span>Items</span><strong data-cqs-metric-items>0</strong></div>
+              <div><span>Remaining</span><strong data-cqs-metric-remaining>0</strong></div>
+              <div><span>Scheduled</span><strong data-cqs-metric-scheduled>0</strong></div>
+              <div><span>Preserved</span><strong data-cqs-metric-preserved>0</strong></div>
+            </div>
+          </section>
+          <div class="cqs-drawer-section-head"><h2>Queue list</h2><button type="button" class="cqs-drawer-primary" data-cqs-action="add-current">+ Queue current input</button></div>
+          <div class="cqs-manager-list" data-cqs-list></div>
         </div>
+        <div class="cqs-manager-body" id="cqs-panel-rollover" role="tabpanel" aria-labelledby="cqs-tab-rollover" data-cqs-tab-panel="rollover" hidden>
+          <h2>Conversation rollover</h2><p>Automatically continue in a new chat when the context is full.</p>
         <div class="cqs-queue-start cqs-rollover-settings">
           <label class="cqs-queue-start-label">
             <span>${tr("新聊天室開始訊息", "Start new conversation messages")}</span>
-            <textarea rows="2" maxlength="20000" data-cqs-rollover-message placeholder="${tr("留空停用自動轉移", "Leave empty to disable automatic continuation")}"></textarea>
+            <textarea rows="9" maxlength="20000" data-cqs-rollover-message placeholder="${tr("留空停用自動轉移", "Leave empty to disable automatic continuation")}"></textarea>
           </label>
           <div class="cqs-queue-start-buttons">
             <button type="button" data-cqs-action="save-rollover-message">${tr("儲存", "Save")}</button>
@@ -2919,9 +2948,16 @@
           </div>
           <div class="cqs-queue-start-status" data-cqs-rollover-status></div>
         </div>
-        <div class="cqs-manager-list" data-cqs-list></div>
+
+          <section class="cqs-drawer-section"><h2>Effective Start message</h2><p>Read-only preview including the Auto Stop instruction when enabled. An in-flight handoff keeps its frozen text.</p>
+            <textarea rows="5" readonly data-cqs-effective-start aria-label="Effective Start message"></textarea>
+          </section>
+          <section class="cqs-drawer-section"><h2>Recovery policy</h2><p>Verified continuation resumes automatically. Unverified or mismatched content stays preserved for review. The Start message is always a one-shot send.</p>
+            <div class="cqs-drawer-detail" data-cqs-transfer-state></div>
+          </section>
         </div>
-        <div class="cqs-manager-body cqs-auto-stop-panel" id="cqs-panel-auto-stop" role="tabpanel" aria-labelledby="cqs-tab-auto-stop" data-cqs-tab-panel="auto-stop" hidden>
+        <div class="cqs-manager-body cqs-auto-stop-panel" id="cqs-panel-automation" role="tabpanel" aria-labelledby="cqs-tab-automation" data-cqs-tab-panel="automation" hidden>
+          <section class="cqs-drawer-section"><h2>Auto Stop</h2>
           <div class="cqs-auto-stop-toggle">
             <span class="cqs-auto-stop-title">Automatic stop for this conversation</span>
             <button type="button" data-cqs-action="toggle-auto-stop" data-cqs-auto-stop-enabled aria-pressed="false">Enable Auto Stop</button>
@@ -2935,14 +2971,39 @@
             <button type="button" data-cqs-action="copy-auto-stop-instruction">Copy instruction</button>
           </div>
           <div class="cqs-queue-start-status">For a manually started chat, include the instruction in your initial prompt. Only the exact final marker in a completed AI response stops the regular queue. Remaining messages and repeats are preserved. Resume manually to continue.</div>
+
+          </section>
+          <h2>Scheduling</h2>
+        <div class="cqs-queue-start">
+          <label class="cqs-queue-start-label">
+            <span>${tr("佇列開始時間", "Queue start time")}</span>
+            <input type="datetime-local" step="60" data-cqs-queue-start-input>
+          </label>
+          <div class="cqs-queue-start-buttons">
+            <button type="button" data-cqs-action="set-queue-start">${tr("設定開始時間", "Schedule start")}</button>
+            <button type="button" data-cqs-action="start-queue-now" hidden>${tr("立即開始", "Start now")}</button>
+            <button type="button" data-cqs-action="cancel-queue-start" hidden>${tr("取消並暫停", "Cancel & pause")}</button>
+          </div>
+          <div class="cqs-queue-start-status" data-cqs-queue-start-status role="status"></div>
         </div>
-        <div class="cqs-manager-actions" data-cqs-tab-panel="queue">
-          <button type="button" data-cqs-action="add-current">${tr("加入目前輸入並送出", "Queue current input")}</button>
-          <button type="button" data-cqs-action="export-diagnostic">${tr("匯出診斷", "Export diagnostics")}</button>
-          <button type="button" data-cqs-action="continue" hidden>${tr("繼續", "Continue")}</button>
-          <button type="button" data-cqs-action="stop" hidden>${tr("停止", "Stop")}</button>
-          <button type="button" data-cqs-action="clear">${tr("清空", "Clear")}</button>
+
+          <div class="cqs-drawer-section-head"><h2>One-time scheduled sends</h2><button type="button" data-cqs-action="add-schedule">+ Add schedule</button></div>
+          <div data-cqs-schedule-editor></div>
+          <div class="cqs-manager-list" data-cqs-scheduled-list></div>
         </div>
+        <div class="cqs-manager-body" id="cqs-panel-tools" role="tabpanel" aria-labelledby="cqs-tab-tools" data-cqs-tab-panel="tools" hidden>
+          <section class="cqs-drawer-section"><h2>Export &amp; transfer</h2><p>Download conversations, create handoffs and manage reusable prompts.</p><div data-cqs-tools-host></div></section>
+          <section class="cqs-drawer-section"><h2>Diagnostics</h2><p>Export local queue diagnostics for troubleshooting.</p><button type="button" data-cqs-action="export-diagnostic">Export diagnostics</button></section>
+        </div>
+        <footer class="cqs-drawer-footer">
+          <div class="cqs-drawer-status" data-cqs-drawer-status role="status"></div>
+          <div class="cqs-manager-actions">
+            <button type="button" class="cqs-drawer-primary" data-cqs-action="continue" hidden>Resume</button>
+            <button type="button" data-cqs-action="stop" hidden>Stop future sends</button>
+            <button type="button" data-cqs-action="open-rollover-review" hidden>Review recovery</button>
+            <details class="cqs-drawer-more"><summary>More</summary><div><button type="button" data-cqs-action="clear">Clear regular queue</button></div></details>
+          </div>
+        </footer>
       </div>
     `;
     const managerIconUrl = getExtensionUrl("icons/icon-32.png");
@@ -2963,7 +3024,15 @@
       if (input) void changeItemRepeat(getItemIdFromAction(input),Number(input.value),false);
     });
     manager.addEventListener("keydown", event => {
-      if (!event.isTrusted || event.key!=="Enter") return;
+      if (!event.isTrusted) return;
+      const tab=event.target.closest("[role='tab']");
+      if(tab && ["ArrowLeft","ArrowRight","Home","End"].includes(event.key)) {
+        event.preventDefault();const current=MANAGER_TABS.indexOf(normalizeManagerTab(state.managerTab));
+        const next=event.key==="Home"?0:event.key==="End"?MANAGER_TABS.length-1:(current+(event.key==="ArrowRight"?1:-1)+MANAGER_TABS.length)%MANAGER_TABS.length;
+        state.managerTab=MANAGER_TABS[next];renderUi();manager.querySelector("[data-cqs-action='tab-"+state.managerTab+"']")?.focus();return;
+      }
+      if(event.key==="Escape"&&!document.getElementById("cqs-export-modal")?.matches(":not([hidden])")) {event.preventDefault();closeManager();return;}
+      if (event.key!=="Enter") return;
       const input=event.target.closest("[data-cqs-repeat-input]");
       if (input) {event.preventDefault();input.blur();}
     });
@@ -2971,15 +3040,18 @@
       if (event.isTrusted) event.target.dataset.cqsEdited = "1";
     });
     document.documentElement.appendChild(manager);
+    window.__CQS_CONVERSATION_EXPORT__?.mountTools?.(manager.querySelector("[data-cqs-tools-host]"));
     return manager;
   }
 
   function renderManagerList() {
     const manager = ensureManager();
     const list = manager.querySelector("[data-cqs-list]");
-    if (!list) return;
+    const scheduledList=manager.querySelector("[data-cqs-scheduled-list]");
+    if (!list || !scheduledList) return;
 
-    list.textContent = "";
+    list.textContent = "";scheduledList.textContent="";
+    if(!state.scheduleItems.length) {const note=document.createElement("div");note.className="cqs-empty-note";note.textContent="No one-time scheduled sends.";scheduledList.appendChild(note);}
 
     const recovery=!state.queue.length&&state.reloadRecoveryCandidate?.scope===state.scopeKey?state.reloadRecoveryCandidate:null;
     if(recovery?.rows?.length) {
@@ -3000,13 +3072,13 @@
       }
     }
 
-    if (!state.queue.length && !state.scheduleItems.length) {
-      if(recovery?.rows?.length) return;
+    if (!state.queue.length) {
+      if(!recovery?.rows?.length) {
       const empty = document.createElement("div");
       empty.className = "cqs-empty-note";
-      empty.textContent = tr("還沒有佇列或定時訊息。短按加入一般佇列；長按「加入佇列」可設定單次定時發送。", "There are no queued or scheduled messages yet. Click to queue normally, or long-press Add to queue for a one-time scheduled send.");
+      empty.textContent = "No regular queued messages. Add the current chat input to begin.";
       list.appendChild(empty);
-      return;
+      }
     }
 
     const makeActionButton = (label, action, disabled = false) => {
@@ -3021,7 +3093,8 @@
     state.queue.forEach((item, index) => {
       const card = document.createElement("article");
       card.className = "cqs-item-card";
-      if (item.kind === "handoff") card.classList.add("cqs-item-handoff");
+      if (item.kind === "handoff" || item.kind==="rollover") card.classList.add("cqs-item-handoff");
+      card.dataset.cqsItemStatus=String(item.status||"pending");
       card.dataset.cqsItemId = item.id;
 
       const indexEl = document.createElement("div");
@@ -3066,6 +3139,9 @@
       const plus=makeActionButton("+","repeat-plus");
       plus.setAttribute("aria-label",tr("增加次數","Increase repeat count"));
       repeat.append(label,minus,number,plus,unlimited);
+      const heading=document.createElement("div");heading.className="cqs-item-heading";
+      heading.textContent=(item.kind==="rollover"?"Start message · One-shot":item.kind==="handoff"?"Handoff summary":item.kind==="saved-prompt"?"Saved prompt":"Queued message")+" · "+String(item.status||"pending").replace(/-/g," ");
+      body.appendChild(heading);
       body.appendChild(textarea);
       body.appendChild(repeat);
       body.appendChild(actions);
@@ -3116,12 +3192,13 @@
 
       body.append(meta, textarea, actions);
       card.append(indexEl, body);
-      list.appendChild(card);
+      scheduledList.appendChild(card);
     });
   }
 
   function openManager(focusFirst = false) {
     state.managerOpen = true;
+    if(focusFirst) state.managerTab="queue";
     markManagerDirty();
     renderUi();
     void refreshScheduledItems();
@@ -3135,6 +3212,7 @@
   }
 
   function closeManager() {
+    closeSchedulePanel();
     state.managerOpen = false;
     renderUi();
   }
@@ -3458,7 +3536,24 @@
     renderQueueStart(manager);
     renderRolloverSettings(manager);
     renderAutoStopSettings(manager);
+    const status=state.storageFault?"Storage error":state.scopeSwitching?"Switching":transferPending?"Transferring":recoveryAvailable?"Recovery needed":state.pausedReason==="condition-met"?"Task complete":state.pausedReason==="error"?"Paused · Retry":state.pausedReason==="stopped"?"Stopped":state.running?"Running":state.queueStartAt?"Scheduled":hasQueue?"Ready":"Idle";
+    const drawerState=manager.querySelector("[data-cqs-drawer-state]");
+    setTextIfChanged(drawerState,status);drawerState.dataset.running=String(state.running&&!state.pausedReason&&!state.storageFault);
+    setTextIfChanged(manager.querySelector("[data-cqs-drawer-auto]"),"Auto Stop "+((recoveryAvailable?state.reloadRecoveryCandidate.autoStopEnabled:state.autoStopEnabled)?"On":"Off"));
+    setTextIfChanged(manager.querySelector("[data-cqs-drawer-version]"),"v"+String((firefoxApi||chromeApi)?.runtime?.getManifest?.()?.version||""));
+    setTextIfChanged(manager.querySelector("[data-cqs-metric-items]"),String(state.queue.length));
+    setTextIfChanged(manager.querySelector("[data-cqs-metric-remaining]"),formatSendCount(remainingSends));
+    setTextIfChanged(manager.querySelector("[data-cqs-metric-scheduled]"),String(state.scheduleItems.length));
+    setTextIfChanged(manager.querySelector("[data-cqs-metric-preserved]"),String(recoveryAvailable?state.reloadRecoveryCandidate.count:0));
+    setTextIfChanged(manager.querySelector("[data-cqs-drawer-status]"),preview.textContent);
+    setTextIfChanged(manager.querySelector("[data-cqs-transfer-state]"),recoveryAvailable?"Preserved queue: "+state.reloadRecoveryCandidate.count+" items · "+state.reloadRecoveryStage:transferPending?"Transfer pending · "+(state.rolloverBlock||"verifying"):state.rolloverDraft?.id?"Handoff staged · "+state.draftMigrationStage:"No pending transfer");
+    const effective=manager.querySelector("[data-cqs-effective-start]");
+    const effectiveText=state.rolloverDraft?.binding?.text??composeRolloverMessage(recoveryAvailable?state.reloadRecoveryCandidate:state);
+    if(effective.value!==effectiveText) effective.value=effectiveText;
+    manager.querySelector("[data-cqs-action='open-rollover-review']").hidden=!transferPending&&!recoveryAvailable;
+    manager.querySelector("[data-cqs-action='add-schedule']").disabled=!queueScopeReadyForInput()||recoveryAvailable;
     manager.hidden = !state.managerOpen;
+    window.__CQS_CONVERSATION_EXPORT__?.setDrawerOpen?.(state.managerOpen);
     if (state.managerOpen && state.managerDirty) {
       renderManagerList();
       state.managerDirty = false;
@@ -3504,11 +3599,15 @@
     if (!actionEl) return;
     const action = actionEl.dataset.cqsAction;
 
-    if (action==="tab-queue" || action==="tab-auto-stop") {
-      state.managerTab=action==="tab-auto-stop"?"auto-stop":"queue";
+    if (action.startsWith("tab-") && MANAGER_TABS.includes(normalizeManagerTab(action.slice(4)))) {
+      const tab=action.slice(4);
+      if(!MANAGER_TABS.includes(tab)&&tab!=="auto-stop") return;
+      state.managerTab=normalizeManagerTab(tab);
       renderUi();
       return;
     }
+    if(action==="open-rollover-review") {state.managerTab="rollover";openManager(false);return;}
+    if(action==="add-schedule") {await openSchedulePanel();return;}
     if (action==="toggle-auto-stop") {
       await changeAutoStopSetting(state.autoStopEnabled!==true);
       return;
@@ -3692,7 +3791,7 @@
     }
 
     if (action === "clear") {
-      if (state.running && !confirm(tr("正在發送中，確定要清空佇列並停止後續發送嗎？", "The queue is running. Clear it and stop future messages?"))) return;
+      if (!confirm(state.running?"The queue is running. Clear regular messages and stop future sends?":"Clear all regular queued messages? One-time scheduled sends are kept.")) return;
       state.queue = [];
       state.queueStartAt = 0;
       syncRunTotal();
@@ -4185,12 +4284,7 @@
   function renderAutoStopSettings(manager) {
     const input=manager.querySelector("[data-cqs-auto-stop-enabled]");
     if (!input) return;
-    const active=state.managerTab==="auto-stop"?"auto-stop":"queue";
-    for(const panel of manager.querySelectorAll("[data-cqs-tab-panel]")) panel.hidden=panel.dataset.cqsTabPanel!==active;
-    for(const name of ["queue","auto-stop"]) {
-      const tab=manager.querySelector("[data-cqs-action='tab-"+name+"']");
-      tab?.setAttribute("aria-selected",String(active===name));
-    }
+    renderManagerTabs(manager);
     const enabled=state.autoStopEnabled===true;
     const blocker=autoStopEditBlock() || (getScopeKeyForLocation()!==state.scopeKey?"Conversation is switching.":"");
     setTextIfChanged(input,enabled?"Disable Auto Stop":"Enable Auto Stop");
@@ -6370,7 +6464,7 @@
     if (!state.initialized) {
       return { ok: false, message: tr("訊息佇列仍在載入，請稍候再試。", "The queue is still loading. Try again in a moment."), queuedAhead: 0 };
     }
-    if (!queueScopeReadyForInput()) {
+    if (!queueScopeReadyForInput() || (!state.queue.length&&state.reloadRecoveryCandidate?.scope===state.scopeKey)) {
       void switchQueueScopeIfNeeded();
       return { ok: false, message: tr("聊天室正在切換，請稍候再試。", "The conversation is switching. Try again in a moment."), queuedAhead: state.queue.length };
     }
@@ -6393,6 +6487,7 @@
   }
 
   window.__CQS_QUEUE_API__ = Object.freeze({
+    openManager(tab="queue") {state.managerTab=normalizeManagerTab(tab);openManager(false);},
     enqueueText: enqueueTextForCurrentScope,
     async enqueueTextAsync(text, options = {}) {
       if (!(await ensureQueueScopeReadyForInput())) {

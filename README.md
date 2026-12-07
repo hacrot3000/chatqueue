@@ -340,3 +340,7 @@ Open **Queue Manager → Auto Stop** and enable the feature for the current conv
 When a context-limit rollover generates the saved **Start new conversation messages** prompt, ChatQueue automatically appends the Vietnamese code-completion instruction shown on the Auto Stop tab. The original editable prompt is unchanged. The setting travels with the queue and is stored separately for each conversation. For a manually started chat, copy the instruction into the initial prompt. Use the visible **Enable Auto Stop / Disable Auto Stop** button. Settings may be changed while idle or while the regular queue is running under its valid conversation lease. An already staged or accepted handoff does not lock Auto Stop: toggling changes the live preference only, with no immediate message sent. The next automatic new chat receives the instruction if enabled. The actual source transfer, scope change, storage failure or unavailable lock temporarily disables the button and displays the reason. Real-world testing and manual actions do not count as unfinished coding work for this instruction.
 
 No additional permission or external service is required. One-time scheduled sends are independent of the regular queue.
+
+## Queue Manager redesign
+
+The unified right-side Queue Manager contains Queue, Rollover, Automation and Tools. See [QUEUE_MANAGER_UI_PLAN.md](QUEUE_MANAGER_UI_PLAN.md) for the per-control specification, implementation progress and remaining acceptance tests.

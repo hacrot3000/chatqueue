@@ -1345,3 +1345,12 @@
   background: color-mix(in srgb, var(--main-surface-secondary, #f7f7f8) 84%, var(--text-primary, #111827) 16%);
   outline: none;
 }
+
+/* Move the existing export actions into the unified drawer, retaining their
+   native trusted click listeners, saved-prompt host and export modals. */
+#cqs-export-control[hidden]{display:none!important}
+#cqs-manager #cqs-export-menu[data-cqs-embedded="true"]{position:static;inset:auto;width:100%;padding:0;border:0;background:transparent;box-shadow:none;backdrop-filter:none;display:grid;gap:8px}
+#cqs-manager #cqs-export-menu>button{border:1px solid var(--cqs-border);background:var(--cqs-panel);padding:12px;grid-template-columns:34px minmax(0,1fr);min-height:62px}
+#cqs-manager #cqs-export-menu .cqs-export-menu-copy small{white-space:normal;overflow:visible}
+#cqs-manager #cqs-export-menu .cqs-custom-prompts-section{margin-top:8px;padding:12px;border:1px solid var(--cqs-border);border-radius:10px;background:var(--cqs-panel)}
+#cqs-manager #cqs-export-menu .cqs-custom-prompts-section button{min-height:32px}

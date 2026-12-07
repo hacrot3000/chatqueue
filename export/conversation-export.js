@@ -77,6 +77,28 @@
     })[0] || document.body;
   }
 
+  let embeddedToolsMenu=null;
+  function mountTools(host) {
+    if(!host || host.isConnected===false) return false;
+    const control=ensureControl();
+    const menu=embeddedToolsMenu||control.querySelector("#cqs-export-menu");
+    if(!menu) return false;
+    if(!embeddedToolsMenu) {menu.addEventListener("click",handleControlClick,true);embeddedToolsMenu=menu;}
+    if(menu.parentElement!==host) host.appendChild(menu);
+    menu.hidden=false;menu.dataset.cqsEmbedded="true";menu.removeAttribute("role");
+    for(const button of menu.querySelectorAll("[role='menuitem']")) button.removeAttribute("role");
+    const trigger=control.querySelector(".cqs-export-trigger");
+    trigger?.removeAttribute("aria-haspopup");trigger?.setAttribute("aria-controls","cqs-manager");
+    if(trigger) trigger.title="Open Queue Manager";
+    const label=control.querySelector(".cqs-export-trigger-label");if(label)label.textContent="Queue Manager";
+    return true;
+  }
+  function setDrawerOpen(open) {
+    const control=ensureControl();
+    control.hidden=Boolean(open);
+    control.querySelector(".cqs-export-trigger")?.setAttribute("aria-expanded",String(Boolean(open)));
+  }
+
   function ensureControl() {
     let control = getOwnedUi("cqs-export-control");
     if (control) return control;
@@ -321,6 +343,7 @@
     state.menuOpen = Boolean(open);
     const control = ensureControl();
     const menu = control.querySelector("#cqs-export-menu");
+    if(embeddedToolsMenu?.isConnected) {embeddedToolsMenu.hidden=false;return;}
     const trigger = control.querySelector(".cqs-export-trigger");
     control.dataset.menuOpen = state.menuOpen ? "true" : "false";
     if (menu) menu.hidden = !state.menuOpen;
@@ -415,7 +438,8 @@
     if (!actionElement) return;
     const action = actionElement.dataset.cqsExportAction;
     if (action === "toggle-menu") {
-      setMenuOpen(!state.menuOpen);
+      if(window.__CQS_QUEUE_API__?.openManager) window.__CQS_QUEUE_API__.openManager("tools");
+      else setMenuOpen(!state.menuOpen);
       return;
     }
     setMenuOpen(false);
@@ -1400,6 +1424,8 @@
   window.matchMedia?.("(prefers-color-scheme: dark)")?.addEventListener?.("change", syncControlTheme);
 
   window.__CQS_CONVERSATION_EXPORT__ = Object.freeze({
+    mountTools,
+    setDrawerOpen,
     openModal,
     closeModal,
     showToast: showExportToast,
