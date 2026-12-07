@@ -221,6 +221,10 @@ This is not a claim of a complete network sandbox or a formal security audit. Ex
 
 See [Security and web compatibility](SECURITY_WEB_COMPAT.md) for the review record. **The existing `PRIVACY.md` describes an earlier imported extension, not the current runtime; this section documents the active implementation.**
 
+## Manual paste recovery
+
+ChatQueue handles trusted plain-text paste events only in recognized ChatGPT composers. Up to 4,000 characters and 80 lines are inserted as plain text at the current selection; larger pastes become a UTF-8 TXT file without filling the editor. Actual clipboard files/images remain native. If one compatible native file input is available in the current composer, the extension hands the TXT to it once; verify the attachment chip. Otherwise use **Save TXT** and the native + upload button. The local backup remains until dismissed; save it before reloading. The text-only queue/scheduled sender does not send manual attachments. Dismiss the backup after the file has been handled and retry the queue. Clipboard content is not stored in extension storage or diagnostics. If the plain-text native insertion command is unsupported and has not edited the draft, the original paste is left to ChatGPT.
+
 ## Troubleshooting
 
 | Symptom / status | Action |

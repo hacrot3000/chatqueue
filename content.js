@@ -2281,6 +2281,7 @@
   function setComposerText(text) {
     const input=getComposerInput();
     const value=String(text??"");
+    if(value && manualPasteBlocksComposer()) throw new Error(manualAttachmentGuardMessage);
     if(!input) throw new Error(tr("找不到 ChatGPT 輸入框。","The ChatGPT composer could not be found."));
     input.focus();
     if(input.isConnected===false||getComposerInput()!==input) throw new Error("The composer changed before insertion");
@@ -2319,6 +2320,138 @@
       input.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:value?"insertText":"deleteContentBackward",data:value}));
     }
     return input;
+  }
+
+
+  // BEGIN CQS MANUAL PASTE POLICY (pure helpers covered by regression test)
+  function classifyManualPaste(clipboard) {
+    if (!clipboard || (clipboard.files?.length || 0) > 0
+      || [...(clipboard.items || [])].some(item => item.kind === "file")
+      || [...(clipboard.types || [])].includes("Files")) return null;
+    const text = clipboard.getData("text/plain");
+    if (typeof text !== "string" || !text.length) return null;
+    const lines = text.split(/\r\n|\r|\n/).length;
+    return { text, kind: text.length > 4000 || lines > 80 ? "file" : "text" };
+  }
+  
+  function acceptsManualTextFile(input) {
+    if (!input || input.disabled || input.isConnected === false
+      || input.closest?.("[inert],[aria-disabled='true'],fieldset[disabled]")
+      || (input.files?.length || 0) > 0) return false;
+    const accepted = String(input.accept || "").toLowerCase().split(",").map(s => s.trim()).filter(Boolean);
+    return !accepted.length || accepted.some(s => [".txt","text/plain","text/*","*/*"].includes(s));
+  }
+  
+  function selectManualTextFileInput(roots) {
+    const candidates = [...new Set(roots.filter(Boolean).flatMap(root => [...root.querySelectorAll("input[type='file']")]))];
+    const eligible = candidates.filter(acceptsManualTextFile);
+    return eligible.length === 1 ? eligible[0] : null;
+  }
+  // END CQS MANUAL PASTE POLICY
+
+  // Volatile, tab-local backup. Never persist clipboard contents, include
+  // them in diagnostics, or submit an attachment via the text-only queue.
+  const manualPasteBackups = new Set();
+  function manualAttachmentPresent() {
+    const input=getComposerInput();
+    const roots=[getComposerContainer(input),input?.closest("form[data-chatgpt-composer],form[data-thread-find-composer]")];
+    const selectors="[data-testid*='attachment-preview'],[data-testid*='file-preview'],[data-testid*='image-preview'],[data-testid*='attachment-chip'],button[aria-label*='Remove attachment' i],button[aria-label*='Remove file' i]";
+    return roots.filter(Boolean).some(root=>[...root.querySelectorAll(selectors)].some(isVisible)
+      || [...root.querySelectorAll("input[type='file']")].some(node=>node.files?.length>0));
+  }
+  function manualPasteBlocksComposer() {
+    const scope=getScopeKeyForLocation(),page=location.pathname;
+    return [...manualPasteBackups].some(item=>item.scope===scope&&item.page===page)
+      || manualAttachmentPresent();
+  }
+  const manualAttachmentGuardMessage="An unqueued attachment is already in the composer or a pasted file needs review. Send or remove it manually, then dismiss the paste backup before retrying the queue.";
+
+  function retainManualPasteFile(file, input) {
+    const item={scope:getScopeKeyForLocation(),page:location.pathname};
+    const panel=document.createElement("section");
+    panel.id="cqs-paste-"+Date.now()+"-"+manualPasteBackups.size;
+    panel.className="cqs-paste-backup";
+    panel.setAttribute("role","status");
+    ownedUi.add(panel);
+    const summary=document.createElement("strong");
+    summary.textContent="Long paste: "+file.name+" ("+file.size.toLocaleString()+" bytes)";
+    const status=document.createElement("div");
+    status.textContent="TXT ready locally. Save the file and attach it using ChatGPT's + button.";
+    const save=document.createElement("button");
+    save.type="button";save.textContent="Save TXT";
+    save.addEventListener("click",event=>{
+      if(!event.isTrusted)return;
+      const url=URL.createObjectURL(file);
+      const link=document.createElement("a");
+      link.href=url;link.download=file.name;
+      document.documentElement.appendChild(link);link.click();link.remove();
+      setTimeout(()=>URL.revokeObjectURL(url),60000);
+      status.textContent="Save requested. Attach the TXT with ChatGPT's + button if it is not already attached.";
+    });
+    const done=document.createElement("button");
+    done.type="button";done.textContent="Dismiss backup";
+    done.addEventListener("click",event=>{
+      if(!event.isTrusted)return;
+      if(!window.confirm("Dismiss this local paste backup? First make sure the TXT was saved or attached as intended. ChatQueue will not send the file."))return;
+      manualPasteBackups.delete(item);panel.remove();renderUi();requestAutoRun();
+    });
+    panel.append(summary,status,save,done);
+    document.documentElement.appendChild(panel);
+    manualPasteBackups.add(item);
+    // Only a uniquely scoped native file control can receive the File.
+    // Do not fake a text paste, click Send, invoke an internal upload API,
+    // change a global file input, or retry an uncertain upload.
+    if(state.running||state.runPromise||state.scheduledSendActive||state.scopeSwitching
+      ||state.rolloverRecovering||state.rolloverId||state.rolloverJournal?.id
+      ||getComposerInput()!==input||getScopeKeyForLocation()!==item.scope||file.size>10*1024*1024)return;
+    const target=selectManualTextFileInput([getComposerContainer(input),input.closest("form[data-chatgpt-composer],form[data-thread-find-composer]")]);
+    if(!target||typeof DataTransfer!=="function")return;
+    try {
+      const transfer=new DataTransfer();
+      transfer.items.add(file);
+      target.files=transfer.files;
+      if(target.files?.length!==1||target.files[0].name!==file.name||target.files[0].size!==file.size)return;
+      target.dispatchEvent(new Event("change",{bubbles:true}));
+      status.textContent="TXT passed to the native file control. Verify the attachment chip before sending. Save the local backup if it did not appear.";
+    } catch (_) {
+      status.textContent="Automatic attachment could not be confirmed. Check the composer before saving and attaching the TXT manually.";
+    }
+  }
+
+  function onManualComposerPaste(event) {
+    if(!event.isTrusted||event.defaultPrevented||!event.cancelable||isCqsUi(event.target))return;
+    const input=getComposerInput();
+    if(!input||input.disabled||input.readOnly||!input.contains(event.target)
+      ||input.closest("[inert],[aria-disabled='true'],fieldset[disabled]")
+      ||!(input.matches("#prompt-textarea,[data-composer-markdown],textarea[data-id='root']")
+        ||input.closest("form[data-chatgpt-composer],form[data-thread-find-composer],[data-composer-surface-variant]")))return;
+    let payload;
+    try {payload=classifyManualPaste(event.clipboardData);}catch(_){return;}
+    if(!payload)return;
+    if(payload.kind==="file"){
+      // Capture only after the complete original string is backed up.
+      try {
+        const file=new File([payload.text],"Pasted-text-"+Date.now()+".txt",{type:"text/plain",endings:"transparent"});
+        retainManualPasteFile(file,input);
+      } catch(_){return;}
+      event.preventDefault();event.stopImmediatePropagation();
+      return;
+    }
+    // Exactly one native editing transaction at the user's current selection.
+    // Short paths, code and URLs are plain text, not a synthetic paste/file.
+    if(typeof document.execCommand!=="function")return;
+    if(!("value" in input)){
+      const selection=window.getSelection();
+      if(!selection?.rangeCount||!input.contains(selection.anchorNode)||!input.contains(selection.focusNode))return;
+    }
+    const before=readComposerInputText(input);
+    let applied=false;
+    try {applied=document.execCommand("insertText",false,payload.text)===true;}catch(_){}
+    if(applied||readComposerInputText(input)!==before){
+      event.preventDefault();event.stopImmediatePropagation();
+    }
+    // Native paste remains available when the plain insertion command is
+    // unsupported and has made no edit; never delete or replace the draft.
   }
 
   function clearComposerText() {
@@ -2492,6 +2625,7 @@
 
   async function openSchedulePanel() {
     if (!state.initialized) return;
+    if(manualPasteBlocksComposer()){showToast(manualAttachmentGuardMessage,{duration:8000});return;}
     if (!(await ensureQueueScopeReadyForInput())) {
       showToast(tr("聊天室正在切換，請稍候再設定定時發送。", "The conversation is switching. Wait a moment before scheduling."));
       return;
@@ -3625,6 +3759,7 @@
   }
 
   async function addCurrentComposerToQueue() {
+    if(manualPasteBlocksComposer()){showToast(manualAttachmentGuardMessage,{duration:8000});return false;}
     if(!state.queue.length&&state.reloadRecoveryCandidate?.scope===state.scopeKey) {showToast("Recover the preserved queue before adding messages.");return;}
     const dictation = await finishDictationBeforeQueue();
     if (!dictation.ok) return false;
@@ -3634,6 +3769,7 @@
       void switchQueueScopeIfNeeded();
       return false;
     }
+    if(manualPasteBlocksComposer()){showToast(manualAttachmentGuardMessage,{duration:8000});return false;}
     const raw = getComposerText().trim();
     const messages = splitMessages(raw);
     if (!messages.length) {
@@ -4895,6 +5031,7 @@
     while (Date.now() - start < timeoutMs) {
       throwIfAborted();
       throwIfConversationLimit();
+      if (manualPasteBlocksComposer()) throw new Error(manualAttachmentGuardMessage);
       if (normalizeText(getComposerText()) && !ownsPreparedComposer(preparedItem)) {
         if (preparedItem?.status === "prepared" && composerTextMatches(preparedItem.text)) {
           throw new Error("Prepared composer view state changed before submission; the draft and queue were preserved.");
@@ -5240,6 +5377,7 @@
   }
 
   function assertReadyForSubmission(snapshot, expectedText) {
+    if (manualPasteBlocksComposer()) throw new Error(manualAttachmentGuardMessage);
     throwIfConversationLimit();
     if (state.storageFault) throw new Error("Extension storage unavailable; submission blocked");
     throwIfAborted();
@@ -6111,6 +6249,7 @@
     // Cover settings changed between initial read and listener registration.
     await refreshQueueLimit();
 
+    window.addEventListener("paste", onManualComposerPaste, {capture:true});
     document.addEventListener("pointerdown", prepareCompletionAudio, { passive: true });
     document.addEventListener("keydown", prepareCompletionAudio, { passive: true });
     document.addEventListener("cqs:direct-download-status", (event) => {

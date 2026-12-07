@@ -952,3 +952,15 @@ button#cqs-floating-button[data-cqs-theme="dark"] {
 }
 #cqs-manager button[data-cqs-auto-stop-enabled]:disabled { opacity: .55; cursor: not-allowed; }
 #cqs-manager .cqs-auto-stop-panel textarea { width: 100%; box-sizing: border-box; resize: vertical; }
+
+
+/* A long paste remains recoverable without touching the native editor. */
+.cqs-paste-backup {
+  position: fixed; top: 72px; right: 20px; z-index: 2147483646;
+  max-width: min(420px, calc(100vw - 40px)); padding: 12px;
+  border: 1px solid #888; border-radius: 12px;
+  background: #fff; color: #222; box-shadow: 0 4px 20px #0003;
+  font: 13px/1.5 system-ui, sans-serif; overflow-wrap: anywhere;
+}
+.cqs-paste-backup button { margin: 8px 8px 0 0; padding: 5px 9px; border: 1px solid #888; border-radius: 6px; cursor: pointer; }
+@media (prefers-color-scheme: dark) { .cqs-paste-backup { background: #262626; color: #eee; } }
