@@ -7,8 +7,38 @@
 
 **Version 0.9.61 · Manifest V3 · Desktop-first · English / Chinese UI**
 
-[GitHub repository](https://github.com/hacrot3000/chatqueue/) · [Installation](#installation) · [Quick start](#quick-start) · [Automatic conversation handoff](#automatic-conversation-handoff) · [Privacy and security](#privacy-and-security) · [Troubleshooting](#troubleshooting)
+[GitHub repository](https://github.com/hacrot3000/chatqueue/) · [Screenshots](#screenshots) · [Installation](#installation) · [Quick start](#quick-start) · [Automatic conversation handoff](#automatic-conversation-handoff) · [Privacy and security](#privacy-and-security) · [Troubleshooting](#troubleshooting)
 </div>
+
+## Screenshots
+
+The unified Queue Manager brings queued prompts, automatic conversation rollover, scheduling, Auto Stop, and export tools into a single drawer. Click any image to view it at full resolution.
+
+<table>
+  <tr>
+    <td align="center" width="50%"><strong>Queue</strong><br>Sequential prompts, repeat counts and Unlimited</td>
+    <td align="center" width="50%"><strong>Automation</strong><br>Auto Stop, queue start time and scheduled sends</td>
+  </tr>
+  <tr>
+    <td align="center"><a href="./docs/screenshots/queue.png"><img src="./docs/screenshots/queue.png" alt="Queue Manager: queued messages and repeat controls" width="380"></a></td>
+    <td align="center"><a href="./docs/screenshots/automation.png"><img src="./docs/screenshots/automation.png" alt="Automation: Auto Stop and scheduling controls" width="380"></a></td>
+  </tr>
+  <tr>
+    <td align="center"><strong>Rollover</strong><br>Continuation prompt and recovery policy</td>
+    <td align="center"><strong>Tools</strong><br>Markdown, ZIP, saved prompts and diagnostics</td>
+  </tr>
+  <tr>
+    <td align="center"><a href="./docs/screenshots/rollover.png"><img src="./docs/screenshots/rollover.png" alt="Rollover: Start message editor and effective prompt" width="380"></a></td>
+    <td align="center"><a href="./docs/screenshots/tools.png"><img src="./docs/screenshots/tools.png" alt="Tools: exports, saved prompts and diagnostics" width="380"></a></td>
+  </tr>
+</table>
+
+<details>
+  <summary>Dark mode screenshot</summary>
+  <p align="center"><a href="./docs/screenshots/queue-dark.png"><img src="./docs/screenshots/queue-dark.png" alt="Queue Manager in dark mode" width="380"></a></p>
+</details>
+
+*Captured from the v0.9.61 production UI code in Chromium using an isolated, offline demo fixture with sample prompts and schedules. These are not design mockups or live ChatGPT account screenshots. The [capture script](tools/capture-readme-screenshots.mjs) documents how to regenerate the images.*
 
 > [!NOTE]
 > [ChatQueue](https://github.com/hacrot3000/chatqueue/) is an independently maintained third-party Firefox extension, based on ChatGPT Queue Sender. It is not an official OpenAI product and does not require an OpenAI API key. Download or build the current version from this repository; the original upstream Firefox Add-ons listing is a separate distribution and may not include these changes.
