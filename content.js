@@ -523,7 +523,7 @@
   function storageSet(value, scopeKey = state.scopeKey) {
     const key = getScopedStorageKey(scopeKey);
     const safeValue = serializeQueueState(value, scopeKey);
-    const guarded = state.running && state.activeRunScope === scopeKey;
+    const guarded = (state.running && state.activeRunScope === scopeKey) || Boolean(state.leaseToken && state.leaseScope===scopeKey);
     const token = guarded ? state.leaseToken : "";
     state.pendingPersist = Promise.resolve(state.pendingPersist)
       .catch(() => undefined)
@@ -633,6 +633,7 @@
       if (!target||state.storageFault||getScopeKeyForLocation()!==newScopeKey||state.scopeKey!==oldScopeKey
         ||target.queue?.length||target.newConversationMessage||target.autoStopEnabled===true||target.pausedReason==="condition-met"||target.queueStartAt||target.rolloverId||target.rolloverDraft?.id) return false;
       const head=state.queue[0];
+      if(state.rolloverDraft?.id && (head?.status!=="awaiting-response" || !rolloverBindingMatches(state,state.rolloverDraft) || !rolloverDraftMatchesConversation(state.rolloverDraft))) return false;
       if(head?.status==="awaiting-response") {
         const accepted=acceptedSubmissionKey(head);
         if(!accepted) return false;
@@ -2298,7 +2299,9 @@
     range.selectNodeContents(input);
     selection.removeAllRanges();
     selection.addRange(range);
-    if(selection.anchorNode&&input.contains&&!input.contains(selection.anchorNode)) throw new Error("The composer changed before insertion");
+    if((document.activeElement && document.activeElement!==input && !input.contains?.(document.activeElement))
+      || (selection.anchorNode&&input.contains&&!input.contains(selection.anchorNode))
+      || (selection.focusNode&&input.contains&&!input.contains(selection.focusNode))) throw new Error("The composer changed before insertion");
     if(rich) {
       // Exactly one native editing transaction. Synthetic paste may invoke
       // transformations or an asynchronous second insertion. Never write
@@ -3883,8 +3886,26 @@
       ? raw+"\n\n"+instruction : raw;
   }
 
-  function planRollover(saved, id, newScope) {
-    const text = composeRolloverMessage(saved);
+  // A transaction owns an immutable copy of its source configuration.
+  // Do not derive the outgoing prompt from the DOM, the latest chat or a
+  // different tab's settings after navigation.
+  function makeRolloverBinding(value,scope) {
+    return {scope,raw:String(value.newConversationMessage||""),autoStopEnabled:value.autoStopEnabled===true,text:composeRolloverMessage(value)};
+  }
+
+  function rolloverBindingMatches(value,marker) {
+    const binding=marker?.binding;
+    if(!binding) return true; // legacy journals remain recoverable
+    return Boolean(binding.scope===marker.scope && typeof binding.raw==="string"
+      && typeof binding.text==="string" && binding.text.trim()
+      && binding.raw===String(value.newConversationMessage||"")
+      && binding.autoStopEnabled===(value.autoStopEnabled===true)
+      && binding.text===composeRolloverMessage(value));
+  }
+
+  function planRollover(saved, id, newScope, marker=null) {
+    if(marker && (marker.id!==id || saved.scopeKey!==marker.scope || !rolloverBindingMatches(saved,marker))) return null;
+    const text = marker?.binding?.text ?? composeRolloverMessage(saved);
     if (!text || saved.rolloverId !== id || saved.pausedReason !== "error" || !Array.isArray(saved.queue)
       || saved.queue.some(item => item.kind === "rollover")) return null;
     const retained=[], pending=[];
@@ -4054,7 +4075,7 @@
       rolloverInputState.set(input, {scope:state.scopeKey,saved:displayed});
     }
     input.readOnly=Boolean(recovery);
-    input.disabled = state.storageFault || Boolean(state.rolloverId) || state.rolloverRecovering || state.queueStartEditing || state.scopeSwitching;
+    input.disabled = state.storageFault || Boolean(state.rolloverId || state.rolloverDraft?.id) || state.rolloverRecovering || state.queueStartEditing || state.scopeSwitching || getScopeKeyForLocation()!==state.scopeKey;
     manager.querySelector("[data-cqs-action='save-rollover-message']").disabled = input.disabled || Boolean(recovery);
     const cancel = manager.querySelector("[data-cqs-action='cancel-rollover']");
     cancel.hidden = !state.rolloverId;
@@ -4068,10 +4089,15 @@
     if(!state.queue.length&&state.reloadRecoveryCandidate?.scope===state.scopeKey) {showToast("Recover the preserved queue before changing its Start message.");return;}
     if (!manager || state.storageFault || state.scopeSwitching || state.rolloverRecovering || getScopeKeyForLocation() !== state.scopeKey) return;
     const scope = state.scopeKey;
-    const message = manager.querySelector("[data-cqs-rollover-message]").value.trim().slice(0,20000);
+    const input=manager.querySelector("[data-cqs-rollover-message]");
+    const inputOwner=rolloverInputState.get(input);
+    if(!inputOwner || inputOwner.scope!==scope || inputOwner.saved!==state.newConversationMessage || input.readOnly) {
+      renderUi();showToast("Start message editor changed conversation. Review the saved text and save again.");return;
+    }
+    const message = input.value.trim().slice(0,20000);
     if (state.queueStartEditing || state.scheduledSendActive) return;
     if (state.running) {
-      if (action === "cancel-rollover" || state.rolloverId || !state.leaseToken || state.activeRunScope !== scope) return;
+      if (action === "cancel-rollover" || state.rolloverId || state.rolloverDraft?.id || !state.leaseToken || state.activeRunScope !== scope) return;
       state.newConversationMessage = message;
       if (await storageSet(state,scope)) showToast("Continuation settings saved.");
       renderUi();
@@ -4088,7 +4114,8 @@
       if (!lease.ok) { showToast(leaseFailureMessage(lease),{duration:8000}); return; }
       acquired=true;
       const saved=await storageGet(scope);
-      if (!saved || getScopeKeyForLocation()!==scope) return;
+      if (!saved || getScopeKeyForLocation()!==scope || state.scopeKey!==scope || (saved.scopeKey&&saved.scopeKey!==scope)) return;
+      if(action!=="cancel-rollover" && String(saved.newConversationMessage||"")!==inputOwner.saved) {applySavedQueueState(saved);showToast("Saved Start message changed; review before saving.");return;}
       applySavedQueueState(saved);
       if (action === "cancel-rollover") {
         if (!state.rolloverId) return;
@@ -4099,7 +4126,7 @@
         if (!(await storageSet(state,scope))) return;
         if (state.tabId>=0) await storageRemoveKey(rolloverJournalKey());
       } else {
-        if (state.rolloverId) return;
+        if (state.rolloverId || state.rolloverDraft?.id) return;
         state.newConversationMessage=message;
         if (!(await storageSet(state,scope))) return;
       }
@@ -4140,9 +4167,18 @@
     state.rolloverNavigationAttempts=0;
     const id = uid();
     if(project!=="standalone") state.standaloneRolloverConfirmed=false;
-    const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now(), navigationIntent:true, cleanProjectRoute:true, ...(project==="standalone"?{standaloneConfirmed:true}:{})};
+    // A stale same-tab journal must not be overwritten by a new task.
+    const prior=await storageReadKey(rolloverJournalKey());
+    if(state.storageFault || state.scopeKey!==scope || getScopeKeyForLocation()!==scope || state.abort || state.rolloverId || state.rolloverJournal?.id) return false;
+    if(prior?.id) return blockRollover("transfer-already-pending");
+    const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now(), navigationIntent:true, cleanProjectRoute:true, binding:makeRolloverBinding(state,scope), ...(project==="standalone"?{standaloneConfirmed:true}:{})};
     state.rolloverId = id;
     if (!(await storageSet(state,scope))) return false;
+    const persisted=await storageGet(scope);
+    if(!persisted || persisted.scopeKey!==scope || persisted.rolloverId!==id || !rolloverBindingMatches(persisted,journal)
+      || state.scopeKey!==scope || getScopeKeyForLocation()!==scope || state.storageFault || state.abort) {
+      state.rolloverId="";await storageSet(state,scope);return blockRollover("source-plan-invalid");
+    }
     if (!(await storageWriteKey(rolloverJournalKey(),journal))) return false;
     state.rolloverJournal = journal;
     return true;
@@ -4230,7 +4266,7 @@
     try {
       const stored=await storageReadKey(rolloverJournalKey());
       const source=await storageGet(journal.scope), target=await storageGet("draft-tab:"+state.tabId);
-      if (!validRolloverJournal(stored) || stored.id!==journal.id || !planRollover(source||{},journal.id,"draft-tab:"+state.tabId)
+      if (!validRolloverJournal(stored) || stored.id!==journal.id || !planRollover(source||{},journal.id,"draft-tab:"+state.tabId,stored)
         || state.storageFault || location.pathname!==journal.sourcePath || normalizeText(getComposerText()) || rolloverSourceBusy(findConversationLimitNotice())) return;
       if (!compatibleRolloverDraft(target,source)) {
         await openCleanRolloverTab(journal);
@@ -4283,7 +4319,7 @@
       if (stored?.id!==journal.id || !saved || !compatibleRolloverDraft(target,saved)
         || targetScope!==getScopeKeyForLocation() || !isVerifiedProjectDraft(location.pathname,journal.project)
         || normalizeText(getComposerText()) || getConversationTurns().length || hasBusyEvidence()) return blockRollover("target-state-changed");
-      const plan = planRollover(saved,journal.id,targetScope);
+      const plan = planRollover(saved,journal.id,targetScope,stored);
       if (!plan || (journal.project==="standalone"&&saved.standaloneRolloverConfirmed!==true)) return blockRollover("source-plan-invalid");
       if (locks.some(lock=>lock.expiresAt<=Date.now()+1000)) return blockRollover("transfer-lock-expiring");
       plan.target.standaloneRolloverConfirmed=journal.project==="standalone"&&journal.standaloneConfirmed===true;
@@ -4379,9 +4415,10 @@
     if(fromJournal) {
       if(source.scopeKey!==marker.scope || source.rolloverId!==marker.id || source.failureCode!=="conversation-length-limit"
         || (marker.project==="standalone" && source.standaloneRolloverConfirmed!==true)) return null;
-      return planRollover(source,marker.id,scope);
+      return planRollover(source,marker.id,scope,marker);
     }
-    if(source.rolloverDraft?.id!==marker.id || source.queue[0]?.kind!=="rollover") return null;
+    if(source.rolloverDraft?.id!==marker.id || source.queue[0]?.kind!=="rollover" || source.queue[0].id!=="rollover-"+marker.id
+      || (marker.binding && (!rolloverBindingMatches(source,marker)||source.queue[0].text!==marker.binding.text))) return null;
     return {source:null,target:{...source,queue:source.queue.map(row=>({...row,submission:row.submission?{...row.submission}:null}))}};
   }
 
@@ -4423,7 +4460,9 @@
       if(JSON.stringify(state.reloadRecoveryCandidate)!==JSON.stringify(candidate)) {state.reloadRecoveryCandidate=candidate;markManagerDirty();}
       state.reloadRecoveryStage="candidate-found";
       if(!manual&&(fromJournal||!evidence.exact)) {state.reloadRecoveryStage="confirmation-required";return false;}
-      if(manual&&!window.confirm("Recover the preserved queue into THIS conversation? Confirm that the first message here belongs to this continuation, even if its formatting was corrupted. That attempt will not be sent again. All remaining messages, repetitions and settings will be kept.")) return false;
+      if(manual&&!window.confirm(evidence.exact
+        ?"Recover the preserved queue into THIS conversation? The first message is verified and will not be resent."
+        :"The first message DOES NOT MATCH the saved Start message. Recover the queue and settings into this conversation WITHOUT resuming? Check the task and send the correct Start message manually before Retry. No message will be sent automatically.")) return false;
       for(const key of [sourceScope,scope]) {
         const lease=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_ACQUIRE",scopeKey:key});
         if(!lease?.ok||!lease.token||!Number.isFinite(lease.expiresAt)||lease.expiresAt<=Date.now()+1000) {state.reloadRecoveryStage="lock-unavailable";return false;}
@@ -4439,15 +4478,16 @@
       if(!accepted||accepted.key!==evidence.key||(!manual&&!accepted.exact)) return false;
       head.status="awaiting-response";
       head.submission={...(head.submission||{}),prepared:false,scopeKey:scope,path,userKeyBefore:"",knownUserKeyBefore:"",userCountBefore:0,assistantCountBefore:0,assistantSignatureBefore:"",acceptedUserKey:accepted.key};
+      const exact=accepted.exact && acceptedPromptTextMatches(accepted.user,head.text);
       const snapshot={...plan.target,scopeKey:scope,conversationId:scope.slice("conversation:".length),savedPath:path,rolloverDraft:null,
-        pausedReason:plan.target.pausedReason==="stopped"?"stopped":"",failureCode:"",rolloverId:""};
+        pausedReason:exact?(plan.target.pausedReason==="stopped"?"stopped":""):"error",failureCode:exact?"":"handoff-text-mismatch",rolloverId:""};
       const writes={[getScopedStorageKey(scope)]:snapshot,[getScopedStorageKey(sourceScope)]:plan.source};
       if(fromJournal) writes[rolloverJournalKey()]=null;
       await firefoxApi.storage.local.set(writes);
       state.rolloverJournal=null;state.rolloverBlock="";state.reloadRecoveryCandidate=null;state.reloadRecoveryStage="recovered";
       applySavedQueueState(snapshot);
       resetResponseMonitor({keepBusy:true});markManagerDirty();
-      showToast("Queue recovered. Waiting for the already accepted response; no handoff will be resent.");
+      showToast(exact?"Queue recovered. Waiting for the already accepted response; no handoff will be resent.":"Queue recovered and PAUSED. The first message differs from the saved Start message. Correct it manually before Retry.",{duration:8000});
       return true;
     } catch (_) {storageFailure();return false;}
     finally {
@@ -4702,6 +4742,8 @@
           runStage:state.runStage, handoffMarkerPresent:Boolean(state.rolloverDraft?.id), handoffMarkerAccepted:Boolean(state.rolloverDraft?.acceptedUserKey),
           reloadRecoveryStage:state.reloadRecoveryStage, reloadRecoveryCandidateCount:state.reloadRecoveryCandidate?.scope===state.scopeKey?state.reloadRecoveryCandidate.count:0,
           headKind:state.queue[0]?.kind||"ordinary",
+          handoffBindingPresent:Boolean(state.rolloverDraft?.binding||state.rolloverJournal?.binding),
+          handoffBindingMatches:state.rolloverDraft?.binding?rolloverBindingMatches(state,state.rolloverDraft):null,
           acceptedReceiptPresent:Boolean(state.queue[0]?.submission?.acceptedUserKey),
           acceptedReceiptRouteMatches:Boolean(state.queue[0]?.submission&&draftSubmissionRouteMatches(state.queue[0].submission)),
           hasLease: Boolean(state.leaseToken),
@@ -4912,7 +4954,16 @@
       const item=state.queue[0];
       if (!state.pausedReason || state.rolloverId || item?.id!==initial.id || item.text!==initial.text || item.status!=="awaiting-response" || !item.submission) return;
       const ready=()=>!normalizeText(getComposerText()) && isConversationReadyToSubmit() && Boolean(getAssistantCompletionControl());
-      const decision=retryAwaitingDecision(item,ready(),acceptedSubmissionKey(item));
+      const correctionRequired=item.kind==="rollover" && state.lastFailureCode==="handoff-text-mismatch";
+      if(correctionRequired) {
+        const user=getLatestUserTurn(),key=getTurnIdentity(user,"user"),wanted=composeRolloverMessage(state);
+        if(!ready() || !/^user:(?:id|virtual):/.test(key) || key===item.submission.acceptedUserKey || !acceptedPromptTextMatches(user,wanted)) {
+          showToast("Start message mismatch. Send the correct saved Start message manually and wait for its response before Retry.",{duration:8000});return;
+        }
+        if(!window.confirm("The latest message matches the saved Start message. Resume the preserved queue in this conversation?") || scope!==getScopeKeyForLocation() || !ready() || getTurnIdentity(getLatestUserTurn(),"user")!==key || state.leaseExpiresAt<=Date.now()) return;
+        consumeCompletedRepeat(state.queue,item.id);
+      }
+      const decision=correctionRequired?"corrected":retryAwaitingDecision(item,ready(),acceptedSubmissionKey(item));
       if (decision==="blocked") return;
       if (decision==="confirm-one") {
         // An old receipt may point to a response no longer mounted. The user
@@ -4928,7 +4979,8 @@
       state.leaseRetryTimer=null;
       const result=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_SAVE",scopeKey:scope,token:state.leaseToken,snapshot:serializeQueueState(state,scope)});
       if (!result.ok) {applySavedQueueState(saved);showToast("Retry was not saved; queue preserved.");return;}
-      if (decision==="confirm-one") showToast("Counted one completed send. All remaining repetitions are preserved.");
+      if (decision==="corrected") showToast("Corrected Start message verified. Remaining queue preserved.");
+      else if (decision==="confirm-one") showToast("Counted one completed send. All remaining repetitions are preserved.");
       else if (decision==="wait") showToast("Waiting for the submitted response to finish. No message will be sent again.");
     } finally {
       if (acquired) await releaseQueueLease(scope);
@@ -5658,6 +5710,7 @@
     if (state.storageFault) { await releaseQueueLease(runScope); return; }
     const latestSaved = await storageGet(runScope);
     if (!latestSaved) { await releaseQueueLease(runScope); return; }
+    if(state.scopeKey!==runScope || getScopeKeyForLocation()!==runScope || state.scopeSwitching || (latestSaved.scopeKey && latestSaved.scopeKey!==runScope)) {await releaseQueueLease(runScope);return;}
     if (latestSaved && Array.isArray(latestSaved.queue)) applySavedQueueState(latestSaved);
     if (state.rolloverJournal?.id || state.rolloverId || state.pausedReason || state.queue.some(item => item.status === "uncertain") || queueStartPending()) { await releaseQueueLease(runScope); renderUi(); return; }
     if (!state.queue.length) {
@@ -5720,7 +5773,9 @@
         if (state.rolloverDraft?.id && current.kind!=="rollover" && !state.rolloverDraft.acceptedUserKey) {
           throw new Error("Continuation handoff not yet verified; ordinary queue send blocked");
         }
-        if (state.rolloverDraft?.id && current.kind==="rollover" && current.text.trim()!==composeRolloverMessage(state)) {
+        if (current.kind==="rollover" && state.rolloverDraft?.id && (current.id!=="rollover-"+state.rolloverDraft.id
+          || !rolloverBindingMatches(state,state.rolloverDraft) || current.text.trim()!==(state.rolloverDraft.binding?.text ?? composeRolloverMessage(state))
+          || (isDraftScope(state.scopeKey)&&!isVerifiedProjectDraft(location.pathname,state.rolloverDraft.project)))) {
           throw new Error("Continuation handoff differs from saved Start new conversation message; send blocked");
         }
         state.runStage="send-or-wait";

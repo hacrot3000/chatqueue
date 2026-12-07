@@ -1220,7 +1220,7 @@
         || (journal.cleanTabAttempted && message.manual!==true)) return {ok:false,reason:"invalid-transfer-journal"};
       const key=scope=>"cqs_queue_sender_state_v5:"+encodeURIComponent(scope);
       const source=await storageGet(key(journal.scope));
-      if (!source || source.rolloverId!==journal.id || source.pausedReason!=="error" || (standalone&&source.standaloneRolloverConfirmed!==true) || !String(source.newConversationMessage||"").trim()
+      if (!source || source.scopeKey!==journal.scope || (journal.binding && (journal.binding.scope!==journal.scope || journal.binding.raw!==source.newConversationMessage || journal.binding.autoStopEnabled!==(source.autoStopEnabled===true))) || source.rolloverId!==journal.id || source.pausedReason!=="error" || (standalone&&source.standaloneRolloverConfirmed!==true) || !String(source.newConversationMessage||"").trim()
         || !Array.isArray(source.queue) || source.queue.some(item=>item.kind==="rollover")) return {ok:false,reason:"source-plan-invalid"};
       const oldDraft="draft-tab:"+tabId;
       const {leases}=await readQueueLeaseState();

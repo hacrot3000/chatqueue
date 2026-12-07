@@ -868,7 +868,7 @@ async function runChecks(read, URLCtor = URL) {
     const source={scopeKey:marker.scope,rolloverId:marker.id,failureCode:"conversation-length-limit",queue:[next]};
     check("pending journal must match exact durable source transaction",!!f.reloadRecoveryPlan(source,marker,scope,path,true)&&!f.reloadRecoveryPlan({...source,rolloverId:"different"},marker,scope,path,true));
     const recovery=extract(content,"  async function recoverRolloverDraftAfterReload(","  async function checkRolloverRecovery(");
-    check("uncommitted journal or unmatched text requires explicit user approval",recovery.includes("if(!manual&&(fromJournal||!evidence.exact)) return false;")&&recovery.includes("if(manual&&!window.confirm("));
+    check("uncommitted journal or unmatched text requires explicit user approval",recovery.includes("if(!manual&&(fromJournal||!evidence.exact))")&&recovery.includes("if(manual&&!window.confirm("));
     check("recovery rereads both scopes under locks and saves accepted receipt without resend",recovery.includes("JSON.stringify(latest)!==JSON.stringify(source)")&&recovery.includes('head.status="awaiting-response"')&&recovery.includes("await firefoxApi.storage.local.set(writes)")&&!recovery.includes("send.click("));
   }
 
@@ -931,6 +931,26 @@ async function runChecks(read, URLCtor = URL) {
     check("preserved queue preview retains full Unicode and unlimited repeats",view.rows[0].text===original&&view.rows[1].repeatRemaining==="unlimited"&&view.newConversationMessage===original&&view.autoStopEnabled);
     view.rows[1].text="changed";check("display preview cannot mutate durable queue rows",target.queue[1].text==="tiếp");
     check("preserved rows are read-only and not assigned to active queue",content.includes("textarea.readOnly=true;textarea.value=row.text")&&content.includes('setTextIfChanged(count,"Preserved "+state.reloadRecoveryCandidate.count)')&&!content.includes("state.queue=state.reloadRecoveryCandidate.rows"));
+  }
+
+  {
+    const source=extract(content,"  function autoStopInstruction(","  // Identical handoff-only draft settings");
+    const f=new Function("normalizeRepeatRemaining",source+";return {makeRolloverBinding,rolloverBindingMatches,planRollover};")(v=>v);
+    const ble={scopeKey:"conversation:ble12345",rolloverId:"a",pausedReason:"error",newConversationMessage:"Tiếp tục BLE P0–P8, improve/new-ble-fllow",autoStopEnabled:false,queue:[{id:"b",text:"tiếp",repeatRemaining:"unlimited",status:"pending"}]};
+    const marker={id:"a",scope:ble.scopeKey,binding:f.makeRolloverBinding(ble,ble.scopeKey)};
+    const vcu={...ble,scopeKey:"conversation:vcu12345",newConversationMessage:"tiếp tục [VCU](https://example.com) develop"};
+    check("transaction freezes source text and unlimited repetitions",f.planRollover(ble,"a","draft-tab:1",marker).target.queue[0].text===ble.newConversationMessage&&f.planRollover(ble,"a","draft-tab:1",marker).target.queue[1].repeatRemaining==="unlimited");
+    check("wrong source conversation rejected even if transaction ID same",!f.planRollover(vcu,"a","draft-tab:1",marker));
+    check("wrong task text rejected even if scope same",!f.planRollover({...ble,newConversationMessage:vcu.newConversationMessage},"a","draft-tab:1",marker));
+    check("Auto Stop changes cannot change a frozen handoff",!f.planRollover({...ble,autoStopEnabled:true},"a","draft-tab:1",marker));
+    check("legacy plan remains compatible without binding",!!f.planRollover(ble,"a","draft-tab:1"));
+    const recovery=extract(content,"  async function recoverRolloverDraftAfterReload(","  async function checkRolloverRecovery(");
+    check("mismatched recovery preserves error pause and exact accepted receipt",recovery.includes('failureCode:exact?"":"handoff-text-mismatch"')&&recovery.includes('pausedReason:exact?')&&recovery.includes('acceptedUserKey:accepted.key'));
+    const retry=extract(content,"  async function retryAwaitingResponse(","  // Explicit Retry");
+    check("mismatched recovery retry needs a new native matching completed prompt",retry.includes('key===item.submission.acceptedUserKey')&&retry.includes('!acceptedPromptTextMatches(user,wanted)')&&retry.includes('!ready()')&&retry.includes('correctionRequired?"corrected"'));
+    check("editor owner and authoritative storage both verified on save",content.includes("inputOwner.scope!==scope")&&content.includes('String(saved.newConversationMessage||"")!==inputOwner.saved'));
+    check("scope is rechecked after asynchronous queue load",content.includes("state.scopeKey!==runScope || getScopeKeyForLocation()!==runScope || state.scopeSwitching"));
+    check("handoff cannot execute in another project draft",content.includes("!isVerifiedProjectDraft(location.pathname,state.rolloverDraft.project)"));
   }
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
