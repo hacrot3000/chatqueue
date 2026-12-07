@@ -328,3 +328,11 @@ Both Markdown and ZIP now prefer the authenticated same-origin ChatGPT conversat
 
 ### High reasoning effort
 The extension selects High through ChatGPT's native reasoning menu on new idle drafts and before queued (including rollover handoff) and scheduled submissions. It verifies the current composer attribute before clicking Send, does not choose Extra High or switch models, and preserves queued messages if a recognized picker cannot be set to High. Legacy layouts without an observed reasoning picker remain compatible. No DOM attribute spoofing or internal model APIs are used.
+
+### Conditional automatic stop
+
+Open **Queue Manager → Auto Stop** and enable the feature for the current conversation (off by default). The exact `[CHATQUEUE:DONE]` marker must be the final standalone line of the newly completed assistant response. The queue stops future regular sends, not the active AI generation; unused messages and repeat counts (including Unlimited) remain available for manual Resume. A response without the marker follows normal queue behavior. Code blocks, quotations, and old turns are not stop signals. This is an AI-reported completion signal, not independent verification.
+
+When a context-limit rollover generates the saved **Start new conversation messages** prompt, ChatQueue automatically appends the Vietnamese code-completion instruction shown on the Auto Stop tab. The original editable prompt is unchanged. The setting travels with the queue and is stored separately for each conversation. For a manually started chat, copy the instruction into the initial prompt. Settings may be changed while the regular queue is idle and no transfer is in progress. Real-world testing and manual actions do not count as unfinished coding work for this instruction.
+
+No additional permission or external service is required. One-time scheduled sends are independent of the regular queue.

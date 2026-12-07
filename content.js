@@ -28,6 +28,8 @@
     queue: [],
     queueStartAt: 0,
     newConversationMessage: "",
+    autoStopEnabled: false,
+    managerTab: "queue",
     rolloverId: "",
     rolloverJournal: null,
     rolloverRecovering: false,
@@ -485,10 +487,11 @@
       scopeKey: normalizedScopeKey,
       conversationId: normalizedScopeKey.startsWith("conversation:") ? normalizedScopeKey.slice("conversation:".length) : "",
       savedPath: String(location.pathname || ""),
-      pausedReason: value.pausedReason === "stopped" || value.pausedReason === "error" ? value.pausedReason : "",
+      pausedReason: ["stopped","error","condition-met"].includes(value.pausedReason) ? value.pausedReason : "",
       failureCode: safeFailureCode(value.lastFailureCode),
       queueStartAt: Number.isSafeInteger(value.queueStartAt) && value.queueStartAt > 0 ? value.queueStartAt : 0,
       newConversationMessage: String(value.newConversationMessage || "").slice(0, 20000),
+      autoStopEnabled: value.autoStopEnabled === true,
       rolloverId: String(value.rolloverId || ""),
       standaloneRolloverConfirmed: value.standaloneRolloverConfirmed===true,
       rolloverDraft: value.rolloverDraft?.id && (normalizedScopeKey.startsWith("draft-tab:") || value.queue[0]?.kind==="rollover" && !value.rolloverDraft.acceptedUserKey) ? value.rolloverDraft : null,
@@ -543,10 +546,11 @@
   }
 
   function applySavedQueueState(saved = {}) {
-    state.pausedReason = saved.pausedReason === "stopped" || saved.pausedReason === "error" ? saved.pausedReason : "";
+    state.pausedReason = ["stopped","error","condition-met"].includes(saved.pausedReason) ? saved.pausedReason : "";
     state.lastFailureCode = safeFailureCode(saved.failureCode);
     state.queueStartAt = Number.isSafeInteger(saved.queueStartAt) && saved.queueStartAt > 0 ? saved.queueStartAt : 0;
     state.newConversationMessage = String(saved.newConversationMessage || "").slice(0, 20000);
+    state.autoStopEnabled = saved.autoStopEnabled === true;
     state.rolloverId = String(saved.rolloverId || "");
     state.standaloneRolloverConfirmed=saved.standaloneRolloverConfirmed===true;
     state.rolloverDraft = saved.rolloverDraft?.id ? saved.rolloverDraft : null;
@@ -627,7 +631,7 @@
       // conversation queue or copy an accepted prompt into an unrelated chat.
       const target=await storageGet(newScopeKey);
       if (!target||state.storageFault||getScopeKeyForLocation()!==newScopeKey||state.scopeKey!==oldScopeKey
-        ||target.queue?.length||target.newConversationMessage||target.queueStartAt||target.rolloverId||target.rolloverDraft?.id) return false;
+        ||target.queue?.length||target.newConversationMessage||target.autoStopEnabled===true||target.pausedReason==="condition-met"||target.queueStartAt||target.rolloverId||target.rolloverDraft?.id) return false;
       const head=state.queue[0];
       if(head?.status==="awaiting-response") {
         const accepted=acceptedSubmissionKey(head);
@@ -2768,7 +2772,11 @@
           </div>
           <button type="button" class="cqs-manager-close" data-cqs-action="close-manager" aria-label="${tr("關閉", "Close")}">×</button>
         </div>
-        <div class="cqs-manager-body">
+        <div class="cqs-manager-tabs" role="tablist" aria-label="Queue manager tabs">
+          <button type="button" role="tab" id="cqs-tab-queue" aria-controls="cqs-panel-queue" aria-selected="true" data-cqs-action="tab-queue">Queue</button>
+          <button type="button" role="tab" id="cqs-tab-auto-stop" aria-controls="cqs-panel-auto-stop" aria-selected="false" data-cqs-action="tab-auto-stop">Auto Stop</button>
+        </div>
+        <div class="cqs-manager-body" id="cqs-panel-queue" role="tabpanel" aria-labelledby="cqs-tab-queue" data-cqs-tab-panel="queue">
         <div class="cqs-queue-start">
           <label class="cqs-queue-start-label">
             <span>${tr("佇列開始時間", "Queue start time")}</span>
@@ -2796,7 +2804,19 @@
         </div>
         <div class="cqs-manager-list" data-cqs-list></div>
         </div>
-        <div class="cqs-manager-actions">
+        <div class="cqs-manager-body cqs-auto-stop-panel" id="cqs-panel-auto-stop" role="tabpanel" aria-labelledby="cqs-tab-auto-stop" data-cqs-tab-panel="auto-stop" hidden>
+          <label class="cqs-auto-stop-toggle"><input type="checkbox" data-cqs-auto-stop-enabled> Enable automatic stop for this conversation</label>
+          <div class="cqs-queue-start-status" data-cqs-auto-stop-status role="status"></div>
+          <label class="cqs-queue-start-label">
+            <span>Instruction automatically appended to Start new conversation messages</span>
+            <textarea rows="5" readonly data-cqs-auto-stop-instruction></textarea>
+          </label>
+          <div class="cqs-queue-start-buttons">
+            <button type="button" data-cqs-action="copy-auto-stop-instruction">Copy instruction</button>
+          </div>
+          <div class="cqs-queue-start-status">For a manually started chat, include the instruction in your initial prompt. Only the exact final marker in a completed AI response stops the regular queue. Remaining messages and repeats are preserved. Resume manually to continue.</div>
+        </div>
+        <div class="cqs-manager-actions" data-cqs-tab-panel="queue">
           <button type="button" data-cqs-action="add-current">${tr("加入目前輸入並送出", "Queue current input")}</button>
           <button type="button" data-cqs-action="export-diagnostic">${tr("匯出診斷", "Export diagnostics")}</button>
           <button type="button" data-cqs-action="continue" hidden>${tr("繼續", "Continue")}</button>
@@ -2821,6 +2841,8 @@
       if (!event.isTrusted) return;
       const input=event.target.closest("[data-cqs-repeat-input]");
       if (input) void changeItemRepeat(getItemIdFromAction(input),Number(input.value),false);
+      const autoStop=event.target.closest("[data-cqs-auto-stop-enabled]");
+      if (autoStop) void changeAutoStopSetting(autoStop.checked);
     });
     manager.addEventListener("keydown", event => {
       if (!event.isTrusted || event.key!=="Enter") return;
@@ -3194,7 +3216,7 @@
     const hasScheduled = state.scheduleItems.length > 0;
     const transferPending=Boolean(state.rolloverJournal?.id || state.rolloverId);
     const recoveryAvailable=Boolean(state.reloadRecoveryCandidate?.scope===state.scopeKey && !hasQueue);
-    const hasPending = hasQueue || hasScheduled || state.queueStartAt > 0 || transferPending || recoveryAvailable;
+    const hasPending = hasQueue || hasScheduled || state.queueStartAt > 0 || transferPending || recoveryAvailable || state.pausedReason==="condition-met";
     bar.classList.toggle("cqs-empty", !hasPending);
     bar.classList.toggle("cqs-running", state.running);
     bar.hidden = !hasPending;
@@ -3216,6 +3238,8 @@
       setTextIfChanged(preview, `${statusText} ${runCurrent}/${formatSendCount(runTotal)}：${shorten(state.queue[0]?.text || "")}`);
     } else if (recoveryAvailable && !transferPending) {
       setTextIfChanged(preview,"Preserved continuation queue — Recover queue after checking the first message");
+    } else if (state.pausedReason==="condition-met") {
+      setTextIfChanged(preview, "Auto Stop: task complete [CHATQUEUE:DONE] — remaining queue preserved");
     } else if (hasQueue) {
       if (state.storageFault) {
         setTextIfChanged(preview, "Extension storage failed — copy unsaved messages before reload");
@@ -3293,6 +3317,7 @@
     }
     renderQueueStart(manager);
     renderRolloverSettings(manager);
+    renderAutoStopSettings(manager);
     manager.hidden = !state.managerOpen;
     if (state.managerOpen && state.managerDirty) {
       renderManagerList();
@@ -3328,7 +3353,7 @@
       setTextIfChanged(preview, `${getQueueStatusText(state.queue[0]?.status)} ${getRunCurrentIndex()}/${formatSendCount(getRunTotal())}：${shorten(state.queue[0]?.text || "")}`);
     } else if (state.queue.length) {
       if (state.queueStartAt > 0) { renderUi(); return; }
-      const prefix = state.pausedReason === "error" ? tr("發送暫停，請重試", "Sending paused. Retry") : state.pausedReason === "stopped" ? tr("已停止後續發送", "Future sending stopped") : tr("下一則", "Next");
+      const prefix = state.pausedReason === "condition-met" ? "Auto Stop: task complete" : state.pausedReason === "error" ? tr("發送暫停，請重試", "Sending paused. Retry") : state.pausedReason === "stopped" ? tr("已停止後續發送", "Future sending stopped") : tr("下一則", "Next");
       setTextIfChanged(preview, `${prefix}：${shorten(state.queue[0]?.text || "")}`);
     }
   }
@@ -3338,6 +3363,17 @@
     const actionEl = event.target.closest("[data-cqs-action]");
     if (!actionEl) return;
     const action = actionEl.dataset.cqsAction;
+
+    if (action==="tab-queue" || action==="tab-auto-stop") {
+      state.managerTab=action==="tab-auto-stop"?"auto-stop":"queue";
+      renderUi();
+      return;
+    }
+    if (action==="copy-auto-stop-instruction") {
+      try { await navigator.clipboard.writeText(autoStopInstruction()); showToast("Auto Stop instruction copied."); }
+      catch (_) { showToast("Select and copy the instruction manually."); }
+      return;
+    }
 
     if (action === "recover-rollover" || action === "return-rollover-source") {
       if(action==="recover-rollover" && isConversationScope(state.scopeKey) && !state.queue.length) {
@@ -3469,6 +3505,7 @@
         await retryConversationRollover(true);
         return;
       }
+      if (state.pausedReason==="condition-met") { await changeAutoStopSetting(undefined,true); return; }
       if (state.queue[0]?.status==="awaiting-response") {
         autoRetry.count=0;autoRetry.exhausted=false;autoRetry.observedKey="";autoRetry.observedAt=0;
         await retryAwaitingResponse();
@@ -3831,8 +3868,21 @@
 
   function rolloverJournalKey() { return "cqs_rollover_tab_v1:" + state.tabId; }
 
+  function autoStopInstruction() {
+    return "Khi tất cả công việc đã thực sự hoàn tất về mặt code (tức không tính các yêu cầu kiểm thử thực tế hoặc cần thao tác thủ công), hãy ghi `[CHATQUEUE:DONE]` trên một dòng riêng ở cuối câu trả lời. Không sử dụng mã này khi vẫn còn công việc chưa hoàn thành.";
+  }
+
+  // Preserve the editable start message; only the generated outgoing handoff
+  // gets the instruction. Repeated rollover must never accumulate suffixes.
+  function composeRolloverMessage(value) {
+    const raw=String(value.newConversationMessage || "").trim();
+    const instruction=autoStopInstruction();
+    return raw && value.autoStopEnabled===true && !raw.endsWith(instruction)
+      ? raw+"\n\n"+instruction : raw;
+  }
+
   function planRollover(saved, id, newScope) {
-    const text = String(saved.newConversationMessage || "").trim();
+    const text = composeRolloverMessage(saved);
     if (!text || saved.rolloverId !== id || saved.pausedReason !== "error" || !Array.isArray(saved.queue)
       || saved.queue.some(item => item.kind === "rollover")) return null;
     const retained=[], pending=[];
@@ -3847,7 +3897,7 @@
     }
     return {
       source: {...saved, rolloverId:"", queue:retained, pausedReason:"error", failureCode:"conversation-length-limit", queueStartAt:0},
-      target: {...saved, scopeKey:newScope, conversationId:"", savedPath:"", rolloverId:"", pausedReason:"", failureCode:"",
+      target: {...saved, scopeKey:newScope, conversationId:"", savedPath:"", rolloverId:"", pausedReason:"", failureCode:"", autoStopEnabled:saved.autoStopEnabled===true,
         queue:[{id:"rollover-"+id,text,kind:"rollover",repeatRemaining:1,status:"pending",submission:null},...pending]},
     };
   }
@@ -3855,6 +3905,7 @@
   // Identical handoff-only draft settings are not an occupied queue.
   function compatibleRolloverDraft(target, source) {
     return Boolean(target && source && !target.queue?.length && !target.queueStartAt && !target.rolloverId && !target.rolloverDraft?.id
+      && target.pausedReason!=="condition-met" && (target.autoStopEnabled!==true || source.autoStopEnabled===true)
       && (!target.newConversationMessage || target.newConversationMessage === source.newConversationMessage));
   }
 
@@ -3927,6 +3978,69 @@
   }
 
   const rolloverInputState = new WeakMap();
+  function autoStopEditable(value=state) {
+    return Boolean(value.initialized && value.scopeKey && !value.running && !value.runPromise
+      && !value.storageFault && !value.scopeSwitching && !value.queueStartEditing
+      && !value.rolloverId && !value.rolloverJournal?.id && !value.rolloverRecovering
+      && !value.scheduledSendActive && !value.queue.some(item=>item.kind==="rollover"));
+  }
+
+  function renderAutoStopSettings(manager) {
+    const input=manager.querySelector("[data-cqs-auto-stop-enabled]");
+    if (!input) return;
+    const active=state.managerTab==="auto-stop"?"auto-stop":"queue";
+    for(const panel of manager.querySelectorAll("[data-cqs-tab-panel]")) panel.hidden=panel.dataset.cqsTabPanel!==active;
+    for(const name of ["queue","auto-stop"]) {
+      const tab=manager.querySelector("[data-cqs-action='tab-"+name+"']");
+      tab?.setAttribute("aria-selected",String(active===name));
+    }
+    input.checked=state.autoStopEnabled===true;
+    input.disabled=!autoStopEditable();
+    const instruction=manager.querySelector("[data-cqs-auto-stop-instruction]");
+    if(instruction.value!==autoStopInstruction()) instruction.value=autoStopInstruction();
+    const status=state.pausedReason==="condition-met"?"Condition met — queue stopped. Resume from the Queue tab."
+      : state.autoStopEnabled?"Enabled — waiting for [CHATQUEUE:DONE].":"Disabled — regular queue behavior.";
+    setTextIfChanged(manager.querySelector("[data-cqs-auto-stop-status]"),status+(input.disabled?" Stop the active queue or finish its handoff before changing this setting.":""));
+  }
+
+  // Use the same conversation lease as queue execution. Never change a
+  // generated/in-flight handoff or overwrite a newer snapshot from another tab.
+  async function changeAutoStopSetting(enabled,resume=false) {
+    if(!autoStopEditable() || getScopeKeyForLocation()!==state.scopeKey) {renderUi();return;}
+    const scope=state.scopeKey;
+    state.queueStartEditing=true;
+    state.autoRunArmed=false;
+    renderUi();
+    let acquired=false;
+    try {
+      await state.pendingPersist;
+      if(state.storageFault||state.scopeKey!==scope||getScopeKeyForLocation()!==scope) return;
+      const lease=await acquireQueueLease(scope);
+      if(!lease.ok) {showToast(leaseFailureMessage(lease),{duration:8000});return;}
+      acquired=true;
+      const saved=await storageGet(scope);
+      if(!saved||state.storageFault||state.scopeKey!==scope||getScopeKeyForLocation()!==scope) return;
+      applySavedQueueState(saved);
+      if(state.rolloverId||state.rolloverJournal?.id||state.queue.some(item=>item.kind==="rollover")) return;
+      if(resume) {
+        if(state.pausedReason!=="condition-met"||state.queue.some(item=>item.status==="uncertain")) return;
+        state.pausedReason="";
+        state.lastError="";
+        state.lastFailureCode="";
+        state.userStopped=false;
+      } else state.autoStopEnabled=enabled===true;
+      const result=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_SAVE",scopeKey:scope,token:state.leaseToken,snapshot:serializeQueueState(state,scope)});
+      if(!result.ok) {applySavedQueueState(saved);showToast("Auto Stop settings were not saved.");return;}
+      showToast(resume?"Queue resumed.":"Auto Stop settings saved.");
+    } finally {
+      if(acquired) await releaseQueueLease(scope);
+      state.queueStartEditing=false;
+      markManagerDirty();
+      renderUi();
+      requestAutoRun();
+    }
+  }
+
   function renderRolloverSettings(manager) {
     const input = manager.querySelector("[data-cqs-rollover-message]");
     if (!input) return;
@@ -3942,7 +4056,7 @@
     cancel.disabled = state.running || state.rolloverRecovering || state.storageFault;
     setTextIfChanged(manager.querySelector("[data-cqs-rollover-status]"), (state.rolloverId || state.rolloverJournal?.id)
       ? "Original queue preserved; Recover queue opens the verified project. Original chat returns to the source." + (state.rolloverBlock ? " [" + state.rolloverBlock + "]" : "")
-      : state.newConversationMessage ? "Enabled for this queue; only conversation length errors trigger continuation." : "Disabled. Save a handoff message to enable.");
+      : state.newConversationMessage ? "Enabled for this queue; only conversation length errors trigger continuation."+(state.autoStopEnabled?" Auto Stop instruction will be appended automatically.":"") : "Disabled. Save a handoff message to enable.");
   }
 
   async function changeRolloverSettings(action, manager) {
@@ -4007,6 +4121,7 @@
     if (!findConversationLimitNotice()) return blockRollover("notice-missing");
     if (!project) return blockRollover("source-project-unverified");
     if (state.tabId < 0) return blockRollover("tab-unavailable");
+    if (state.pausedReason==="condition-met") return false;
     if (!state.newConversationMessage.trim()) return blockRollover("handoff-missing");
     if (!state.queue.length) return false;
     if (state.abort || state.storageFault || getScopeKeyForLocation() !== scope) return blockRollover("source-state-changed");
@@ -4055,7 +4170,12 @@
         if (getScopeKeyForLocation()!==scope||location.pathname!==path||state.storageFault||!findConversationLimitNotice()||state.leaseExpiresAt<=Date.now()) return;
         state.standaloneRolloverConfirmed=true;
       }
-      reconcileLengthLimitedHead();
+      if(reconcileLengthLimitedHead()) {
+        const result=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_SAVE",scopeKey:scope,token:state.leaseToken,snapshot:serializeQueueState(state,scope)});
+        if(!result.ok) {applySavedQueueState(saved);showToast("Auto Stop could not be saved; queue preserved.");return;}
+        showToast("Auto Stop: task complete. Remaining queue preserved.");
+        return;
+      }
       prepared=await prepareConversationRollover(scope);
       if (!prepared) showToast("Continuation blocked: confirm project route, empty composer, and handoff settings.");
     } finally {
@@ -4357,7 +4477,7 @@
       return;
     }
     const blankAllocated = canRecoverBlankRolloverRoute(state.rolloverJournal,location.pathname,state.rolloverNavigationAt)
-      && !state.queue.length && !state.queueStartAt && !state.newConversationMessage && !state.scheduleItems.length && rolloverDraftReady();
+      && !state.queue.length && !state.queueStartAt && !state.newConversationMessage && !state.autoStopEnabled && state.pausedReason!=="condition-met" && !state.scheduleItems.length && rolloverDraftReady();
     if (blankAllocated) {
       if (state.rolloverBlankPath!==location.pathname) {state.rolloverBlankPath=location.pathname;state.rolloverBlankSince=Date.now();}
       else if (Date.now()-state.rolloverBlankSince>=2500) await openRolloverProject(false);
@@ -4418,11 +4538,11 @@
       }
       if (getScopeKeyForLocation()!==scope || location.pathname!==path || state.running || state.storageFault
         || normalizeText(getComposerText()) || hasBusyEvidence() || getActiveDictationControl() || getTranscriptionIndicator()) return;
-      if (isDraftScope(scope) && state.newConversationMessage && state.newConversationMessage!==source.newConversationMessage) {
+      if (isDraftScope(scope) && ((state.newConversationMessage && state.newConversationMessage!==source.newConversationMessage) || (state.autoStopEnabled && source.autoStopEnabled!==true) || state.pausedReason==="condition-met")) {
         blockRollover("target-settings-conflict");return;
       }
       const verifiedBlankAllocated=canRecoverBlankRolloverRoute(stored,path,state.rolloverNavigationAt) && state.rolloverBlankPath===path
-        && Date.now()-state.rolloverBlankSince>=2500 && !state.queue.length && !state.queueStartAt && !state.newConversationMessage && !state.scheduleItems.length;
+        && Date.now()-state.rolloverBlankSince>=2500 && !state.queue.length && !state.queueStartAt && !state.newConversationMessage && !state.autoStopEnabled && state.pausedReason!=="condition-met" && !state.scheduleItems.length;
       if (!manual && (!(canFallbackToProject(stored,path) || verifiedBlankAllocated) || !rolloverDraftReady())) return;
       if (manual && !returnToSource && isVerifiedProjectDraft(path,stored.project) && rolloverDraftReady()) {
         const refreshed={...stored,createdAt:Date.now(),navigationIntent:true,fallbackAt:0};
@@ -4558,7 +4678,7 @@
         version: (firefoxApi || chromeApi)?.runtime?.getManifest?.().version || "unknown",
         trigger, reason: reason || "unknown", phase: phase || "unknown",
         waitMs: state.queueWaitSince ? Date.now() - state.queueWaitSince : 0,
-        queue: { count: state.queue.length, remainingSends: queueRemainingSends(state.queue)===Infinity?"unlimited":queueRemainingSends(state.queue), running: state.running, pausedReason: state.pausedReason,
+        queue: { count: state.queue.length, autoStopEnabled: state.autoStopEnabled===true, remainingSends: queueRemainingSends(state.queue)===Infinity?"unlimited":queueRemainingSends(state.queue), running: state.running, pausedReason: state.pausedReason,
           startScheduled: state.queueStartAt > 0, startPending: queueStartPending(),
           status: state.queue[0]?.status || "", failureCode: safeFailureCode(state.lastFailureCode), scheduled: state.scheduledSendActive,
           scopeMatches: state.scopeKey === getScopeKeyForLocation(), scopeSwitching:state.scopeSwitching,
@@ -5418,6 +5538,35 @@
     if (index >= 0) state.queue.splice(index, 1);
   }
 
+  // Marker must be the final rendered line of actual assistant prose, not
+  // an occurrence in an example, quoted text, tool/activity output or history.
+  function hasAutoStopMarker(turn) {
+    if(!turn || !isVisible(turn) || isCqsUi(turn)) return false;
+    const excluded="pre,blockquote,li,table,details,button,[role='button'],[data-message-author-role='tool'],[data-message-role='tool'],[data-tool-call],[class~='group/activity-header']";
+    const isFinalLine=value=>String(value||"").trimEnd().split(/\r?\n/).at(-1)?.trim()==="[CHATQUEUE:DONE]";
+    const roots=[...turn.querySelectorAll(".markdown,[data-markdown-text-style='assistant-message']")].filter(n=>isVisible(n)&&!n.closest(excluded)&&!isCqsUi(n));
+    const root=roots.at(-1)||turn;
+    if(!isFinalLine(root.innerText)) return false;
+    const blocks=[root,...root.querySelectorAll("p,div")];
+    return blocks.some(node=>isVisible(node)&&!isCqsUi(node)&&!node.closest(excluded)
+      && !node.querySelector("p,div,"+excluded) && isFinalLine(node.innerText));
+  }
+
+  function autoStopMatchesItem(item) {
+    if(state.autoStopEnabled!==true || !item?.submission || state.scopeKey!==getScopeKeyForLocation()
+      || !isConversationViewCurrent() || !getAssistantCompletionControl()) return false;
+    const accepted=acceptedSubmissionKey(item);
+    return Boolean(accepted && accepted===getTurnIdentity(getLatestUserTurn(),"user")
+      && hasAutoStopMarker(getLatestAssistantTurn()));
+  }
+
+  function markAutoStopReached(value) {
+    value.pausedReason="condition-met";
+    value.lastFailureCode="";
+    value.lastError="Auto Stop: task complete [CHATQUEUE:DONE]";
+    value.autoRunArmed=false;
+  }
+
   function lengthLimitedHeadCompleted(item) {
     if (!item?.submission || !["awaiting-response","uncertain","sending"].includes(item.status)) return false;
     const accepted=acceptedSubmissionKey(item);
@@ -5433,8 +5582,11 @@
     const item=state.queue[0];
     if (!item||!["sending","uncertain","awaiting-response"].includes(item.status)) return;
     if (lengthLimitedHeadCompleted(item)) {
+      const matched=state.autoStopEnabled===true && autoStopMatchesItem(item);
+      if(matched) retireCompletedHandoff(state,item,{submitted:true,completed:true},getScopeKeyForLocation());
       consumeCompletedRepeat(state.queue,item.id);
       syncRunTotal();
+      if(matched) {markAutoStopReached(state);return true;}
     } else {
       // Keep receipt: later native completion can resolve this exact attempt.
       item.status="uncertain";
@@ -5547,13 +5699,13 @@
       // Persist before any send; retries/reload do not delay later messages.
       state.queueStartAt = 0;
       if (!(await storageSet(state))) throw new Error("Extension storage unavailable; queue start blocked");
-      while (state.queue.length > 0 && !state.abort && !state.storageFault && !state.rolloverJournal?.id) {
+      while (state.queue.length > 0 && !state.abort && !state.storageFault && !state.rolloverJournal?.id && state.pausedReason!=="condition-met") {
         const current = state.queue[0];
         state.runStage="handoff-guard";
         if (state.rolloverDraft?.id && current.kind!=="rollover" && !state.rolloverDraft.acceptedUserKey) {
           throw new Error("Continuation handoff not yet verified; ordinary queue send blocked");
         }
-        if (state.rolloverDraft?.id && current.kind==="rollover" && current.text.trim()!==state.newConversationMessage.trim()) {
+        if (state.rolloverDraft?.id && current.kind==="rollover" && current.text.trim()!==composeRolloverMessage(state)) {
           throw new Error("Continuation handoff differs from saved Start new conversation message; send blocked");
         }
         state.runStage="send-or-wait";
@@ -5563,8 +5715,10 @@
         // Losing a lease or stopping while waiting must not consume that head.
         if (outcome.submitted && outcome.completed) {
           state.runStage="commit-completion";
+          const autoStopReached=state.autoStopEnabled===true && autoStopMatchesItem(current);
           retireCompletedHandoff(state,current,outcome,getScopeKeyForLocation());
           consumeCompletedRepeat(state.queue,current.id);
+          if(autoStopReached) markAutoStopReached(state);
           state.runDone += 1;
           syncRunTotal();
           if (!(await storageSet(state))) throw new Error("Completed repetition could not be saved; queue paused");
@@ -5580,6 +5734,7 @@
           state.runStage="between-sends";
           markManagerDirty();
           renderUi();
+          if(autoStopReached) {showToast("Auto Stop: task complete. Remaining queue preserved.",{duration:8000});break;}
         }
 
         if (!outcome.completed || state.abort) {
@@ -5590,7 +5745,9 @@
       }
 
       stopped = stopped || state.abort || state.storageFault || Boolean(state.rolloverJournal?.id);
-      if (!stopped && state.queue.length === 0) {
+      if (state.pausedReason==="condition-met") {
+        // The completion and stop were saved together under the active lease.
+      } else if (!stopped && state.queue.length === 0) {
         state.pausedReason = "";
         state.lastError = tr("佇列已全部送出。", "All queued messages were sent.");
         showToast(state.lastError);
@@ -5604,9 +5761,13 @@
         state.lastFailureCode = "conversation-length-limit";
         state.lastError = "Conversation length limit reached";
         captureQueueDiagnostic("conversation-length-limit", state.lastFailureCode);
-        reconcileLengthLimitedHead();
-        rolloverPrepared = await prepareConversationRollover(state.activeRunScope || runScope);
-        if (!rolloverPrepared) showToast("Conversation limit: queue preserved [" + (state.rolloverBlock || "rollover-blocked") + "].", {duration: 8000});
+        if(reconcileLengthLimitedHead()) {
+          if(!(await storageSet(state))) throw new Error("Auto Stop completion could not be saved");
+          showToast("Auto Stop: task complete. Remaining queue preserved.",{duration:8000});
+        } else {
+          rolloverPrepared = await prepareConversationRollover(state.activeRunScope || runScope);
+          if (!rolloverPrepared) showToast("Conversation limit: queue preserved [" + (state.rolloverBlock || "rollover-blocked") + "].", {duration: 8000});
+        }
       } else if (error instanceof QueueAbortError) {
         stopped = true;
         if (state.queue[0] && !["uncertain", "awaiting-response", "prepared"].includes(state.queue[0].status)) {
@@ -5640,7 +5801,7 @@
       }
     } finally {
       const finalRunScope = state.activeRunScope || runScope;
-      const shouldRestartForRace = !failed && !stopped && !state.abort && !state.storageFault && state.queue.length > 0;
+      const shouldRestartForRace = !failed && !stopped && !state.abort && !state.storageFault && !state.pausedReason && state.queue.length > 0;
       state.queueWaitReason = "";
       state.queueWaitPhase = "";
       state.autoRunArmed = false;
