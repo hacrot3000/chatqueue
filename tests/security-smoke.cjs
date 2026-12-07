@@ -646,7 +646,7 @@ async function runChecks(read, URLCtor = URL) {
   let routeScope="conversation:fixture-new",routePath="/g/g-p-test/c/fixture-new",scopeNow=0,scopeSwitchCount=0,scopeMode="complete";
   const scopeState={activeRunScope:"draft-tab:1",scopeKey:"draft-tab:1",leaseScope:"draft-tab:1",scopeSwitching:false,abort:false,userStopped:false};
   const scopeReceipt={scopeKey:"draft-tab:1",path:"/g/g-p-test/project",acceptedUserKey:"user:id:fixture"};
-  const scopeContext={state:scopeState,location:{get pathname(){return routePath;}},getScopeKeyForLocation:()=>routeScope,isDraftScope:v=>String(v).startsWith("draft-tab:"),isConversationScope:v=>String(v).startsWith("conversation:"),projectSegment:p=>p.match(/\/g\/([^/]+)/)?.[1]||"",projectFromConversationPath:p=>p.match(/\/g\/([^/]+)\/c\//)?.[1]||"",sameProject:(a,b)=>!!a&&a===b,reportQueueWait:()=>{},Date:{now:()=>scopeNow},switchQueueScopeIfNeeded:async()=>{scopeSwitchCount++;scopeState.scopeSwitching=true;},wait:async ms=>{scopeNow+=scopeMode==="sleep"?60000:ms;if((scopeMode==="complete"&&scopeNow>=450)||(scopeMode==="sleep"&&scopeNow>=60000)){scopeState.scopeKey=routeScope;scopeState.activeRunScope=routeScope;scopeState.leaseScope=routeScope;scopeState.scopeSwitching=false;}if(scopeMode==="stop")scopeState.userStopped=true;if(scopeMode==="lease-failed")scopeState.leaseInterrupted=true;if(scopeMode==="navigate")routeScope="conversation:foreign";}};
+  const scopeContext={state:scopeState,location:{get pathname(){return routePath;}},getScopeKeyForLocation:()=>routeScope,isDraftScope:v=>String(v).startsWith("draft-tab:"),isConversationScope:v=>String(v).startsWith("conversation:"),projectSegment:p=>p.match(/\/g\/([^/]+)/)?.[1]||"",projectFromConversationPath:p=>p.match(/\/g\/([^/]+)\/c\//)?.[1]||"",sameProject:(a,b)=>!!a&&a===b,reportQueueWait:()=>{},Date:{now:()=>scopeNow},completedHandoffNeedsScopeReview:()=>false,switchQueueScopeIfNeeded:async()=>{scopeSwitchCount++;scopeState.scopeSwitching=true;},wait:async ms=>{scopeNow+=scopeMode==="sleep"?60000:ms;if((scopeMode==="complete"&&scopeNow>=450)||(scopeMode==="sleep"&&scopeNow>=60000)){scopeState.scopeKey=routeScope;scopeState.activeRunScope=routeScope;scopeState.leaseScope=routeScope;scopeState.scopeSwitching=false;}if(scopeMode==="stop")scopeState.userStopped=true;if(scopeMode==="lease-failed")scopeState.leaseInterrupted=true;if(scopeMode==="navigate")routeScope="conversation:foreign";}};
   const scopeFn=new Function(...Object.keys(scopeContext),routeSource+scopeBarrierSource+";return {waitForActiveResponseScope,draftSubmissionRouteMatches};")(...Object.values(scopeContext));
   const resetScope=()=>{Object.assign(scopeState,{activeRunScope:"draft-tab:1",scopeKey:"draft-tab:1",leaseScope:"draft-tab:1",scopeSwitching:false,abort:false,userStopped:false,leaseInterrupted:false,runStopCause:""});scopeNow=0;scopeSwitchCount=0;scopeMode="complete";routeScope="conversation:fixture-new";routePath="/g/g-p-test/c/fixture-new";};
   resetScope();check("accepted draft-to-conversation response waits for the full scope/lease transfer",await scopeFn.waitForActiveResponseScope(scopeReceipt)&&scopeSwitchCount===1&&!scopeState.abort&&scopeState.leaseScope===routeScope);
@@ -870,6 +870,43 @@ async function runChecks(read, URLCtor = URL) {
     const recovery=extract(content,"  async function recoverRolloverDraftAfterReload(","  async function checkRolloverRecovery(");
     check("uncommitted journal or unmatched text requires explicit user approval",recovery.includes("if(!manual&&(fromJournal||!evidence.exact)) return false;")&&recovery.includes("if(manual&&!window.confirm("));
     check("recovery rereads both scopes under locks and saves accepted receipt without resend",recovery.includes("JSON.stringify(latest)!==JSON.stringify(source)")&&recovery.includes('head.status="awaiting-response"')&&recovery.includes("await firefoxApi.storage.local.set(writes)")&&!recovery.includes("send.click("));
+  }
+
+  {
+    const evidenceSource=extract(content,"  function acceptedPromptTextMatches(","  // For the first handoff");
+    const norm=v=>String(v||"").replace(/\s+/g," ").trim();
+    const match=new Function("normalizeText",evidenceSource+";return acceptedPromptTextEvidence;")(norm);
+    const tone={innerText:"start new conversation",textContent:"start new conversation"};
+    const wrapper={innerText:"start new conversation Copy message",textContent:"start new conversationCopy message",querySelectorAll:s=>s.includes("text-tone")?[tone]:[],querySelector:()=>null};
+    check("modern user text-tone body matches despite copy control",match(wrapper,"start new conversation").matched);
+    check("different message content rejected",!match(wrapper,"another message").matched);
+    wrapper.querySelectorAll=s=>s.includes("text-tone")?[tone,{innerText:"additional",textContent:"additional"}]:[];
+    check("multiple sibling bodies cannot be selected by partial match",!match(wrapper,"start new conversation").matched);
+    wrapper.querySelectorAll=()=>[];wrapper.querySelector=()=>({});
+    wrapper.cloneNode=()=>({querySelectorAll:()=>[{remove(){}}],textContent:"start new conversation"});
+    check("native action regions excluded from detached clone",match(wrapper,"start new conversation").method==="user-wrapper-without-actions-raw");
+    check("diagnostic excludes message text",!JSON.stringify(match(wrapper,"secret prompt")).includes("secret prompt"));
+    const marker={id:"x"},submission={scopeKey:"draft-tab:1"},head={id:"rollover-x",kind:"rollover",status:"awaiting-response",submission};
+    const owner={},user={closest:()=>owner},assistant={closest:()=>owner};
+    const state={queue:[head,{repeatRemaining:"unlimited"}],rolloverDraft:marker,draftMigrationStage:"waiting-accepted-prompt"};
+    let accepted="",complete=true,busy=false;
+    const ctx={draftSubmissionRouteMatches:()=>true,acceptedSubmissionKey:()=>accepted,rolloverFirstPrompt:()=>user,getLatestAssistantTurn:()=>assistant,
+      isConversationViewCurrent:()=>true,getModernTurnEvidence:()=>({complete}),getNativeStopButton:()=>busy,getStreamingIndicator:()=>false,getActiveWorkIndicator:()=>false,
+      getActiveDictationControl:()=>false,getTranscriptionIndicator:()=>false,findErrorRetryButton:()=>false};
+    const review=new Function(...Object.keys(ctx),extract(content,"  function completedHandoffNeedsScopeReview(","  async function waitForActiveResponseScope(")+";return completedHandoffNeedsScopeReview;")(...Object.values(ctx));
+    check("complete first response with missing receipt requires scope review",review(state,"conversation:abcdefgh",submission));
+    accepted="user:id:verified";check("valid acceptance proceeds to migration not review",!review(state,"conversation:abcdefgh",submission));accepted="";
+    complete=false;check("in-progress response never retired",!review(state,"conversation:abcdefgh",submission));complete=true;
+    busy=true;check("real Stop control prevents terminal review",!review(state,"conversation:abcdefgh",submission));busy=false;
+    state.scopeSwitching=true;check("in-flight migration not interrupted",!review(state,"conversation:abcdefgh",submission));state.scopeSwitching=false;
+    check("foreign marker cannot trigger recovery",!review({...state,rolloverDraft:{id:"other"}},"conversation:abcdefgh",submission));
+    const barrier=extract(content,"  async function waitForActiveResponseScope(","  async function waitForResponseFinished(");
+    const waitState={activeRunScope:"draft-tab:1",scopeKey:"draft-tab:1",leaseScope:"draft-tab:1"};
+    let ticks=0,captured="";
+    const bctx={state:waitState,getScopeKeyForLocation:()=>"conversation:abcdefgh",draftSubmissionRouteMatches:()=>true,isDraftScope:()=>true,
+      completedHandoffNeedsScopeReview:()=>true,reportQueueWait:()=>{},captureQueueDiagnostic:(a,b)=>{captured=b;},switchQueueScopeIfNeeded:async()=>{},wait:async()=>{ticks++;if(ticks>6)throw Error("unbounded fixture");}};
+    const waitForScope=new Function(...Object.keys(bctx),barrier+";return waitForActiveResponseScope;")(...Object.values(bctx));
+    check("stable terminal unverified handoff exits wait without consuming or replay",!await waitForScope(submission)&&ticks===2&&waitState.abort&&captured==="scope-acceptance-unverified"&&head.status==="awaiting-response"&&state.queue[1].repeatRemaining==="unlimited");
   }
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));

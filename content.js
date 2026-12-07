@@ -3214,6 +3214,8 @@
     if (state.running) {
       const statusText = getQueueStatusText(state.queue[0]?.status) + (state.queueWaitReason ? " [" + state.queueWaitReason + "]" : "");
       setTextIfChanged(preview, `${statusText} ${runCurrent}/${formatSendCount(runTotal)}：${shorten(state.queue[0]?.text || "")}`);
+    } else if (recoveryAvailable && !transferPending) {
+      setTextIfChanged(preview,"Preserved continuation queue — Recover queue after checking the first message");
     } else if (hasQueue) {
       if (state.storageFault) {
         setTextIfChanged(preview, "Extension storage failed — copy unsaved messages before reload");
@@ -4285,7 +4287,7 @@
       if(!evidence) {state.reloadRecoveryStage="accepted-turn-not-verified";return false;}
       state.reloadRecoveryCandidate={scope,count:initial.target.queue.length,fromJournal};
       state.reloadRecoveryStage="candidate-found";
-      if(!manual&&(fromJournal||!evidence.exact)) return false;
+      if(!manual&&(fromJournal||!evidence.exact)) {state.reloadRecoveryStage="confirmation-required";return false;}
       if(manual&&!window.confirm("Recover the preserved queue into THIS conversation? Confirm that the first message here is the Start new conversation message for that queue. It will not be sent again; remaining repetitions and settings will be kept.")) return false;
       for(const key of [sourceScope,scope]) {
         const lease=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_ACQUIRE",scopeKey:key});
@@ -4467,7 +4469,7 @@
   }
 
   function safeFailureCode(value) {
-    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete|background-unavailable|runtime-disconnected|lease-storage-unavailable|lease-migration-wait|owned-by-another-tab|invalid-context|lease-lost|target-owned|lease-invalid-reply|lease-timeout|native-response-error|native-retry-exhausted|native-retry-click|reasoning-high-unavailable|scope-migration-wait|prepared-composer-wait|send-control-disabled|send-control-missing|handoff-unverified|handoff-text-mismatch|completion-save-failed)$/.test(String(value || "")) ? String(value) : "";
+    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete|background-unavailable|runtime-disconnected|lease-storage-unavailable|lease-migration-wait|owned-by-another-tab|invalid-context|lease-lost|target-owned|lease-invalid-reply|lease-timeout|native-response-error|native-retry-exhausted|native-retry-click|reasoning-high-unavailable|scope-migration-wait|prepared-composer-wait|send-control-disabled|send-control-missing|handoff-unverified|handoff-text-mismatch|completion-save-failed|scope-acceptance-unverified)$/.test(String(value || "")) ? String(value) : "";
   }
 
   function classifyQueueError(error, reason, storageFault = false) {
@@ -4565,6 +4567,8 @@
           runStage:state.runStage, handoffMarkerPresent:Boolean(state.rolloverDraft?.id), handoffMarkerAccepted:Boolean(state.rolloverDraft?.acceptedUserKey),
           reloadRecoveryStage:state.reloadRecoveryStage, reloadRecoveryCandidateCount:state.reloadRecoveryCandidate?.scope===state.scopeKey?state.reloadRecoveryCandidate.count:0,
           headKind:state.queue[0]?.kind||"ordinary",
+          acceptedReceiptPresent:Boolean(state.queue[0]?.submission?.acceptedUserKey),
+          acceptedReceiptRouteMatches:Boolean(state.queue[0]?.submission&&draftSubmissionRouteMatches(state.queue[0].submission)),
           hasLease: Boolean(state.leaseToken),
           leaseFailure: state.leaseFailure ? normalizeLeaseFailure(state.leaseFailure) : "",
           lastLeaseAttempt:state.lastLeaseAttemptScope===state.scopeKey?state.lastLeaseAttempt:null,
@@ -4588,6 +4592,7 @@
           preparedAssistantTurnMatches: state.queue[0]?.status === "prepared" && preparedAssistantMatches(state.queue[0].submission,true),
           preparedRetryNeedsReview: preparedRetryNeedsReview(state.queue[0]),
           preparedManualSubmissionAccepted: preparedSubmissionAccepted(state.queue[0]),
+          acceptedPromptComparison:state.queue[0]?.submission?acceptedPromptTextEvidence(getLatestUserTurn(),state.queue[0].text):null,
           rolloverNavigationAttempts: state.rolloverNavigationAttempts,
           rolloverDraftRouteVerified: Boolean(state.rolloverJournal?.id && isVerifiedProjectDraft(location.pathname,state.rolloverJournal.project)),
           rolloverSameProject: Boolean(state.rolloverJournal?.id && sameProject(projectSegment(location.pathname),state.rolloverJournal.project)),
@@ -4890,17 +4895,51 @@
   // A newly accepted prompt may render line breaks differently from the
   // composer. Check the native message body, not its action buttons.
   function acceptedPromptTextMatches(user,text) {
-    if (!user) return false;
-    const bodies=[
-      user.querySelector?.("[data-markdown-text-style='user-message']"),
-      user.querySelector?.("[data-user-message-bubble]"),
-      user.querySelector?.("[data-message-author-role='user']"),
-      user.querySelector?.("[data-markdown-copy='include']"),
-      user
-    ].filter(Boolean);
+    return acceptedPromptTextEvidence(user,text).matched;
+  }
+
+  // Scope comparison to the native accepted user turn. Do not treat
+  // whitespace-stripped equality or a cleared editor as acceptance.
+  function acceptedPromptTextEvidence(user,text) {
     const expected=normalizeText(text);
-    return Boolean(expected && bodies.some(body=>[body.innerText,body.textContent].some(value=>normalizeText(value)===expected)
-      || (body.matches?.("[data-markdown-text-style='user-message'],[data-user-message-bubble]") && typeof plainEditorText==="function" && normalizeText(plainEditorText(body))===expected)));
+    const result={matched:false,method:"none",expectedLength:expected.length,candidateLengths:[]};
+    if(!user||!expected) return result;
+    const selectors=[
+      "[data-markdown-text-style='user-message']",
+      "[data-markdown-text-tone='user-message']",
+      "[data-user-message-bubble]",
+      "[data-message-author-role='user']",
+      "[data-message-role='user']",
+      "[data-author-role='user']",
+      "[data-markdown-copy='include']"
+    ];
+    const seen=new Set(),candidates=[];
+    for(const selector of selectors) {
+      const matches=user.querySelectorAll?[...user.querySelectorAll(selector)]:[user.querySelector?.(selector)].filter(Boolean);
+      if(user.matches?.(selector)) matches.unshift(user);
+      if(matches.length!==1) continue;
+      const body=matches[0];
+      if(!body||seen.has(body)||body.closest?.("[data-markdown-copy='exclude'],[hidden],[aria-hidden='true'],[inert]")) continue;
+      seen.add(body);candidates.push({body,method:"message-body"});
+    }
+    if(!seen.has(user)) candidates.push({body:user,method:"user-wrapper"});
+    for(const {body,method} of candidates) {
+      const readings=[["rendered",body.innerText],["raw",body.textContent]];
+      if(typeof plainEditorText==="function") readings.push(["structured",plainEditorText(body)]);
+      // Remove only explicit native action regions from a detached clone.
+      if(body.cloneNode && body.querySelector?.("[data-markdown-copy='exclude'],[data-message-actions]")) {
+        const clone=body.cloneNode(true);
+        for(const node of clone.querySelectorAll("[data-markdown-copy='exclude'],[data-message-actions]")) node.remove();
+        readings.push(["without-actions-raw",clone.textContent]);
+        if(typeof plainEditorText==="function") readings.push(["without-actions-structured",plainEditorText(clone)]);
+      }
+      for(const [kind,value] of readings) {
+        const actual=normalizeText(value);
+        if(result.candidateLengths.length<32) result.candidateLengths.push(actual.length);
+        if(actual===expected) {result.matched=true;result.method=method+"-"+kind;return result;}
+      }
+    }
+    return result;
   }
 
   // For the first handoff, the journal/snapshot identifies the original
@@ -5042,6 +5081,22 @@
   // The URL can change immediately after the first accepted prompt, before
   // the asynchronous scope observer commits the new queue/lease. Do not
   // interpret that short interval as a user Stop or send another prompt.
+  // A positively terminal first handoff with an unverified receipt is
+  // not ongoing model work. Preserve the draft for same-tab recovery.
+  function completedHandoffNeedsScopeReview(value,target,submission) {
+    const head=value.queue?.[0],marker=value.rolloverDraft;
+    if(value.scopeSwitching||value.leaseTransferInFlight||value.storageFault||value.leaseInterrupted||value.userStopped
+      ||value.draftMigrationStage!=="waiting-accepted-prompt"||head?.kind!=="rollover"||head.status!=="awaiting-response"
+      ||head.submission!==submission||!marker?.id||head.id!=="rollover-"+marker.id
+      ||!draftSubmissionRouteMatches(submission,target)||acceptedSubmissionKey(head)) return false;
+    const user=rolloverFirstPrompt(head,marker),assistant=getLatestAssistantTurn();
+    const owner=user?.closest?.("[data-talvt-turn-state]");
+    return Boolean(owner&&owner===assistant?.closest?.("[data-talvt-turn-state]")
+      &&isConversationViewCurrent()&&getModernTurnEvidence(assistant)?.complete
+      &&!getNativeStopButton()&&!getStreamingIndicator()&&!getActiveWorkIndicator()
+      &&!getActiveDictationControl()&&!getTranscriptionIndicator()&&!findErrorRetryButton());
+  }
+
   async function waitForActiveResponseScope(submission) {
     const source=state.activeRunScope;
     if (!source||getScopeKeyForLocation()===source) return true;
@@ -5056,6 +5111,7 @@
     // Background tabs can sleep longer than any wall-clock deadline.
     // Migration completion and explicit failure, not elapsed time, decide
     // the outcome. Keep the already-submitted receipt and never send here.
+    let terminalReviewTicks=0;
     while(true) {
       if(state.abort||state.userStopped||state.storageFault||state.leaseInterrupted||state.rolloverJournal?.id) return false;
       if(getScopeKeyForLocation()!==target
@@ -5067,6 +5123,15 @@
         return false;
       }
       if(state.activeRunScope===target&&state.scopeKey===target&&state.leaseScope===target&&!state.scopeSwitching&&!state.leaseTransferInFlight) return true;
+      if(completedHandoffNeedsScopeReview(state,target,submission)) {
+        if(++terminalReviewTicks>=3) {
+          state.draftMigrationStage="completed-handoff-needs-review";
+          state.runStopCause="scope-acceptance-unverified";
+          captureQueueDiagnostic("scope-review-required","scope-acceptance-unverified","after-send");
+          state.abort=true;
+          return false;
+        }
+      } else terminalReviewTicks=0;
       if(!state.scopeSwitching&&!state.leaseTransferInFlight) void switchQueueScopeIfNeeded();
       await wait(150);
     }
