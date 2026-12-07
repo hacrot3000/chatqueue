@@ -868,7 +868,7 @@ async function runChecks(read, URLCtor = URL) {
     const source={scopeKey:marker.scope,rolloverId:marker.id,failureCode:"conversation-length-limit",queue:[next]};
     check("pending journal must match exact durable source transaction",!!f.reloadRecoveryPlan(source,marker,scope,path,true)&&!f.reloadRecoveryPlan({...source,rolloverId:"different"},marker,scope,path,true));
     const recovery=extract(content,"  async function recoverRolloverDraftAfterReload(","  async function checkRolloverRecovery(");
-    check("uncommitted journal or unmatched text requires explicit user approval",recovery.includes("if(!manual&&(fromJournal||!evidence.exact))")&&recovery.includes("if(manual&&!window.confirm("));
+    check("uncommitted journal or unmatched text requires explicit user approval",recovery.includes("if(!manual&&(fromJournal||!acceptedPromptTextMatches(")&&recovery.includes("if(manual&&!window.confirm("));
     check("recovery rereads both scopes under locks and saves accepted receipt without resend",recovery.includes("JSON.stringify(latest)!==JSON.stringify(source)")&&recovery.includes('head.status="awaiting-response"')&&recovery.includes("await firefoxApi.storage.local.set(writes)")&&!recovery.includes("send.click("));
   }
 
@@ -947,10 +947,40 @@ async function runChecks(read, URLCtor = URL) {
     const recovery=extract(content,"  async function recoverRolloverDraftAfterReload(","  async function checkRolloverRecovery(");
     check("mismatched recovery preserves error pause and exact accepted receipt",recovery.includes('failureCode:exact?"":"handoff-text-mismatch"')&&recovery.includes('pausedReason:exact?')&&recovery.includes('acceptedUserKey:accepted.key'));
     const retry=extract(content,"  async function retryAwaitingResponse(","  // Explicit Retry");
-    check("mismatched recovery retry needs a new native matching completed prompt",retry.includes('key===item.submission.acceptedUserKey')&&retry.includes('!acceptedPromptTextMatches(user,wanted)')&&retry.includes('!ready()')&&retry.includes('correctionRequired?"corrected"'));
+    check("mismatched recovery retry needs a new native matching completed prompt",retry.includes('key===item.submission.acceptedUserKey')&&retry.includes('verifyOriginalPrompt(user,wanted,sameReceipt,manual)')&&retry.includes('!ready()')&&retry.includes('correctionRequired?(originalVerified?"resume":"corrected")'));
     check("editor owner and authoritative storage both verified on save",content.includes("inputOwner.scope!==scope")&&content.includes('String(saved.newConversationMessage||"")!==inputOwner.saved'));
     check("scope is rechecked after asynchronous queue load",content.includes("state.scopeKey!==runScope || getScopeKeyForLocation()!==runScope || state.scopeSwitching"));
     check("handoff cannot execute in another project draft",content.includes("!isVerifiedProjectDraft(location.pathname,state.rolloverDraft.project)"));
+  }
+
+  {
+    const apiSource=load("export/conversation-api.js");
+    const raw=extract(apiSource,"  function originalUserPromptMatches(","  async function verifyOriginalUserPrompt(");
+    const branch=extract(apiSource,"  function readActiveBranch(","  function activeMessageEntries(");
+    const f=new Function("normalizeText",branch+raw+";return originalUserPromptMatches;")(v=>String(v||"").replace(/\s+/g," ").trim());
+    const expected="Tiếp tục BLE [link](https://example.com)\n\n[CHATQUEUE:DONE]";
+    const user={author:{role:"user"},content:{content_type:"text",parts:[expected]}};
+    const data={current_node:"a",mapping:{u:{parent:null,message:user},a:{parent:"u",message:{author:{role:"assistant"}}}}};
+    check("original server text matches despite rendered markdown differences",f(data,expected));
+    check("foreign task never verified by length alone",!f(data,"VCU "+expected));
+    check("incomplete active branch cannot verify",!f({...data,current_node:"missing"},expected));
+    const second={...data,current_node:"b",mapping:{...data.mapping,b:{parent:"a",message:user}}};
+    check("first handoff requires exactly one user turn",!f(second,expected)&&f(second,expected,false));
+    check("attachment prompt rejected",!f({...data,mapping:{...data.mapping,u:{parent:null,message:{...user,metadata:{attachments:[{}]}}}}},expected));
+    const src=extract(content,"  let originalPromptProof=null","  function acceptedPromptTextMatches(");
+    let key="user:id:abc:1:ff",count=1,called=0,match=true,scope="conversation:abcdefgh";
+    const node={},loc={pathname:"/c/abcdefgh"};
+    const ctx={location:loc,getScopeKeyForLocation:()=>scope,getLatestUserTurn:()=>node,getTurnIdentity:()=>key,getConversationTurns:()=>Array.from({length:count},()=>({role:"user"})),getComposerText:()=>"",normalizeText:v=>String(v||"").trim(),isConversationScope:s=>s.startsWith("conversation:"),window:{__CQS_CONVERSATION_API__:{verifyOriginalUserPrompt:async()=>{called++;return match;}}}};
+    const proof=new Function(...Object.keys(ctx),src+";return {verifyOriginalPrompt,hasOriginalPromptProof};")(...Object.values(ctx));
+    check("server proof is cached for exact current native user and text",await proof.verifyOriginalPrompt(node,expected)&&proof.hasOriginalPromptProof(node,expected)&&called===1);
+    check("cached proof cannot authorize another task",!proof.hasOriginalPromptProof(node,"VCU"));
+    key="user:id:other:1:ff";check("edited or replaced turn invalidates proof",!proof.hasOriginalPromptProof(node,expected));
+    count=2;check("automatic first prompt verification refuses multiple turns",!await proof.verifyOriginalPrompt(node,expected)&&called===1);
+    count=1;match=false;check("negative server proof remains blocked",!await proof.verifyOriginalPrompt(node,expected,true,true));
+    const retry=extract(content,"  async function retryAwaitingResponse(","  // Explicit Retry");
+    check("same accepted original can resume without new message or confirm",retry.includes("if(sameReceipt&&exact) originalVerified=true")&&retry.includes('originalVerified?"resume":"corrected"'));
+    check("different completed manual command requires explicit approval before one-shot retirement",retry.includes("if(!manual) return;")&&retry.includes("if(!ready() || sameReceipt)")&&retry.includes("if(!window.confirm(message)||!unchanged()||!ready()) return;")&&retry.includes("consumeCompletedRepeat(state.queue,item.id)"));
+    check("automatic mismatch retry never asks user to confirm",content.includes("await retryAwaitingResponse(false);return;"));
   }
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));

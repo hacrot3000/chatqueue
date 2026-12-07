@@ -484,6 +484,27 @@
     return {...context,ok:true,conversationData};
   }
 
+  // Exact original text from the current active branch; no DOM Markdown
+  // conversion, arbitrary similarity, or attachment interpretation.
+  function originalUserPromptMatches(data,expected,firstOnly=true) {
+    const branch=readActiveBranch(data);
+    if(!branch.complete || !normalizeText(expected)) return false;
+    const users=branch.entries.filter(({message})=>message.author?.role==="user"
+      && !message.metadata?.is_visually_hidden_from_conversation && !message.metadata?.is_hidden && !message.metadata?.is_user_system_message);
+    if(!users.length || (firstOnly&&users.length!==1)) return false;
+    const msg=users.at(-1).message,content=msg.content;
+    return Boolean(content?.content_type==="text" && Array.isArray(content.parts) && content.parts.length===1
+      && typeof content.parts[0]==="string" && !msg.metadata?.attachments?.length
+      && normalizeText(content.parts[0])===normalizeText(expected));
+  }
+
+  async function verifyOriginalUserPrompt(conversationId,expected,firstOnly=true) {
+    if(!conversationId || conversationId!==getConversationId()) return false;
+    const result=await readConversation();
+    return Boolean(result.ok && result.conversationId===conversationId && getConversationId()===conversationId
+      && originalUserPromptMatches(result.conversationData,expected,firstOnly));
+  }
+
   function authHeaders(context) {
     const headers = {
       "Oai-Device-Id": REQUEST_DEVICE_ID,
@@ -743,6 +764,7 @@
     extractFileId,
     activeMessages,
     readConversation,
+    verifyOriginalUserPrompt,
     visibleTranscript,
     scanMessageForFileRefs,
     collectAttachments,

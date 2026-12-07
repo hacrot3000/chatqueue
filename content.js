@@ -4645,7 +4645,12 @@
       const source=fromJournal?await storageGet(sourceScope):draft;
       const initial=reloadRecoveryPlan(source,marker,scope,path,fromJournal);
       if(!initial||!unchanged()) {state.reloadRecoveryStage="source-plan-invalid";return false;}
-      const evidence=reloadRecoveryFirstPrompt(marker,initial.target.queue[0],path,scope);
+      let evidence=reloadRecoveryFirstPrompt(marker,initial.target.queue[0],path,scope);
+      if(evidence && !acceptedPromptTextMatches(evidence.user,initial.target.queue[0].text)) {
+        await verifyOriginalPrompt(evidence.user,initial.target.queue[0].text,true,manual);
+        if(!unchanged()) return false;
+        evidence=reloadRecoveryFirstPrompt(marker,initial.target.queue[0],path,scope);
+      }
       if(!evidence) {
         if(state.reloadRecoveryCandidate?.scope===scope) {state.reloadRecoveryCandidate=null;markManagerDirty();}
         state.reloadRecoveryStage="accepted-turn-not-verified";return false;
@@ -4653,7 +4658,7 @@
       const candidate=makeRecoveryPreview(initial.target,scope,fromJournal);
       if(JSON.stringify(state.reloadRecoveryCandidate)!==JSON.stringify(candidate)) {state.reloadRecoveryCandidate=candidate;markManagerDirty();}
       state.reloadRecoveryStage="candidate-found";
-      if(!manual&&(fromJournal||!evidence.exact)) {state.reloadRecoveryStage="confirmation-required";return false;}
+      if(!manual&&(fromJournal||!acceptedPromptTextMatches(evidence.user,initial.target.queue[0].text))) {state.reloadRecoveryStage="confirmation-required";return false;}
       if(manual&&!window.confirm(evidence.exact
         ?"Recover the preserved queue into THIS conversation? The first message is verified and will not be resent."
         :"The first message DOES NOT MATCH the saved Start message. Recover the queue and settings into this conversation WITHOUT resuming? Check the task and send the correct Start message manually before Retry. No message will be sent automatically.")) return false;
@@ -4669,7 +4674,7 @@
       const plan=reloadRecoveryPlan(latest,marker,scope,path,fromJournal);
       const head=plan?.target.queue[0];
       const accepted=reloadRecoveryFirstPrompt(marker,head,path,scope);
-      if(!accepted||accepted.key!==evidence.key||(!manual&&!accepted.exact)) return false;
+      if(!accepted||accepted.key!==evidence.key||(!manual&&!acceptedPromptTextMatches(accepted.user,head.text))) return false;
       head.status="awaiting-response";
       head.submission={...(head.submission||{}),prepared:false,scopeKey:scope,path,userKeyBefore:"",knownUserKeyBefore:"",userCountBefore:0,assistantCountBefore:0,assistantSignatureBefore:"",acceptedUserKey:accepted.key};
       const exact=accepted.exact && acceptedPromptTextMatches(accepted.user,head.text);
@@ -4694,6 +4699,11 @@
   async function checkRolloverRecovery() {
     if (!state.initialized || state.scopeSwitching || state.running || state.runPromise || state.queueStartEditing || state.scheduledSendActive || state.rolloverRecovering || state.storageFault || state.userStopped) return;
     if (state.scopeKey !== getScopeKeyForLocation()) return;
+    if (isConversationScope(state.scopeKey) && state.pausedReason==="error" && state.lastFailureCode==="handoff-text-mismatch"
+      && state.queue[0]?.kind==="rollover" && state.queue[0].status==="awaiting-response" && Date.now()>=(state.originalHandoffRetryAt||0)) {
+      state.originalHandoffRetryAt=Date.now()+15000;
+      await retryAwaitingResponse(false);return;
+    }
     if (isConversationScope(state.scopeKey) && !state.queue.length && await recoverRolloverDraftAfterReload()) return;
     if (!state.rolloverJournal?.id) {
       if (state.pausedReason==="error" && state.lastFailureCode==="conversation-length-limit" && !state.rolloverId
@@ -5133,7 +5143,7 @@
     return "confirm-one";
   }
 
-  async function retryAwaitingResponse() {
+  async function retryAwaitingResponse(manual=true) {
     const scope=state.scopeKey,initial=state.queue[0];
     if (!getQueueResumeState(state).enabled || scope!==getScopeKeyForLocation() || initial?.status!=="awaiting-response") return;
     state.queueStartEditing=true;
@@ -5151,15 +5161,30 @@
       if (!state.pausedReason || state.rolloverId || item?.id!==initial.id || item.text!==initial.text || item.status!=="awaiting-response" || !item.submission) return;
       const ready=()=>!normalizeText(getComposerText()) && isConversationReadyToSubmit() && Boolean(getAssistantCompletionControl());
       const correctionRequired=item.kind==="rollover" && state.lastFailureCode==="handoff-text-mismatch";
+      let originalVerified=false;
       if(correctionRequired) {
         const user=getLatestUserTurn(),key=getTurnIdentity(user,"user"),wanted=item.text;
-        if(!ready() || !/^user:(?:id|virtual):/.test(key) || key===item.submission.acceptedUserKey || !acceptedPromptTextMatches(user,wanted)) {
-          showToast("Start message mismatch. Send the correct saved Start message manually and wait for its response before Retry.",{duration:8000});return;
+        if(!/^user:(?:id|virtual):/.test(key) || item.submission.scopeKey!==scope || item.submission.path!==location.pathname) return;
+        const sameReceipt=key===item.submission.acceptedUserKey;
+        const exact=acceptedPromptTextMatches(user,wanted)||await verifyOriginalPrompt(user,wanted,sameReceipt,manual);
+        const unchanged=()=>scope===getScopeKeyForLocation()&&state.scopeKey===scope&&state.queue[0]===item
+          &&state.leaseScope===scope&&state.leaseExpiresAt>Date.now()&&!state.storageFault
+          &&getTurnIdentity(getLatestUserTurn(),"user")===key&&!normalizeText(getComposerText());
+        if(!unchanged()) return;
+        if(sameReceipt&&exact) originalVerified=true;
+        else {
+          if(!manual) return;
+          if(!ready() || sameReceipt) {
+            showToast("Start message not verified. Wait for completion or send a corrected instruction; queue preserved.",{duration:8000});return;
+          }
+          const message=exact?"Corrected Start message verified. Continue the remaining queue?"
+            :"A newer manual message has completed, but it differs from the saved Start message. Continue ONLY if you have checked this is the correct task. OK skips just the one-shot Start message; every remaining queued message and repeat is preserved. Cancel leaves the queue paused.";
+          if(!window.confirm(message)||!unchanged()||!ready()) return;
+          if(state.autoStopEnabled===true && hasAutoStopMarker(getLatestAssistantTurn())) markAutoStopReached(state);
+          consumeCompletedRepeat(state.queue,item.id);
         }
-        if(!window.confirm("The latest message matches the saved Start message. Resume the preserved queue in this conversation?") || scope!==getScopeKeyForLocation() || !ready() || getTurnIdentity(getLatestUserTurn(),"user")!==key || state.leaseExpiresAt<=Date.now()) return;
-        consumeCompletedRepeat(state.queue,item.id);
       }
-      const decision=correctionRequired?"corrected":retryAwaitingDecision(item,ready(),acceptedSubmissionKey(item));
+      const decision=correctionRequired?(originalVerified?"resume":"corrected"):retryAwaitingDecision(item,ready(),acceptedSubmissionKey(item));
       if (decision==="blocked") return;
       if (decision==="confirm-one") {
         // An old receipt may point to a response no longer mounted. The user
@@ -5169,13 +5194,15 @@
         if (scope!==getScopeKeyForLocation() || !ready() || state.leaseScope!==scope || state.leaseExpiresAt<=Date.now()) return;
         consumeCompletedRepeat(state.queue,item.id);
       }
-      state.pausedReason="";state.lastFailureCode="";state.lastError="";state.userStopped=false;
+      if(state.pausedReason!=="condition-met") {state.pausedReason="";state.lastFailureCode="";state.lastError="";}
+      state.userStopped=false;
       state.leaseFailure="";state.leaseFailureCount=0;state.leaseRetryAt=0;
       if (state.leaseRetryTimer) clearTimeout(state.leaseRetryTimer);
       state.leaseRetryTimer=null;
       const result=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_SAVE",scopeKey:scope,token:state.leaseToken,snapshot:serializeQueueState(state,scope)});
       if (!result.ok) {applySavedQueueState(saved);showToast("Retry was not saved; queue preserved.");return;}
-      if (decision==="corrected") showToast("Corrected Start message verified. Remaining queue preserved.");
+      if (originalVerified) showToast("Original Start message verified. Resuming without resending.");
+      else if (decision==="corrected") showToast("One-shot Start message resolved. Remaining queue preserved.");
       else if (decision==="confirm-one") showToast("Counted one completed send. All remaining repetitions are preserved.");
       else if (decision==="wait") showToast("Waiting for the submitted response to finish. No message will be sent again.");
     } finally {
@@ -5277,8 +5304,42 @@
 
   // A newly accepted prompt may render line breaks differently from the
   // composer. Check the native message body, not its action buttons.
+  let originalPromptProof=null, originalPromptProbe=null;
+
+  function hasOriginalPromptProof(user,text) {
+    const p=originalPromptProof;
+    return Boolean(p && user && p.path===location.pathname && p.scope===getScopeKeyForLocation()
+      && p.text===String(text||"") && user===getLatestUserTurn() && p.key===getTurnIdentity(user,"user")
+      && p.count===getConversationTurns().filter(turn=>turn.role==="user").length);
+  }
+
+  async function verifyOriginalPrompt(user,text,firstOnly=true,manual=false) {
+    if(!user || !String(text||"").trim()) return false;
+    const scope=getScopeKeyForLocation(),path=location.pathname,key=getTurnIdentity(user,"user");
+    const count=getConversationTurns().filter(turn=>turn.role==="user").length;
+    const current=()=>scope===getScopeKeyForLocation()&&path===location.pathname
+      && getTurnIdentity(getLatestUserTurn(),"user")===key
+      && getConversationTurns().filter(turn=>turn.role==="user").length===count
+      && !normalizeText(getComposerText());
+    if(!isConversationScope(scope)||!/^user:(?:id|virtual):/.test(key)||!count||(firstOnly&&count!==1)||!current()) return false;
+    if(hasOriginalPromptProof(user,text)) return true;
+    if(originalPromptProbe?.pending) return false;
+    if(!manual&&originalPromptProbe?.scope===scope&&originalPromptProbe.key===key&&originalPromptProbe.text===text
+      &&Date.now()-originalPromptProbe.at<15000) return false;
+    const probe={scope,key,text,at:Date.now(),pending:true};
+    originalPromptProbe=probe;
+    try {
+      const api=window.__CQS_CONVERSATION_API__;
+      if(typeof api?.verifyOriginalUserPrompt!=="function") return false;
+      if(!await api.verifyOriginalUserPrompt(scope.slice("conversation:".length),text,firstOnly)||!current()) return false;
+      originalPromptProof={scope,path,key,count,text:String(text||"")};
+      return true;
+    } catch (_) {return false;}
+    finally {probe.pending=false;probe.at=Date.now();}
+  }
+
   function acceptedPromptTextMatches(user,text) {
-    return acceptedPromptTextEvidence(user,text).matched;
+    return hasOriginalPromptProof(user,text)||acceptedPromptTextEvidence(user,text).matched;
   }
 
   // Scope comparison to the native accepted user turn. Do not treat
@@ -5508,6 +5569,15 @@
       }
       if(state.activeRunScope===target&&state.scopeKey===target&&state.leaseScope===target&&!state.scopeSwitching&&!state.leaseTransferInFlight) return true;
       if(completedHandoffNeedsScopeReview(state,target,submission)) {
+        if(typeof verifyOriginalPrompt==="function") {
+          const head=state.queue[0],user=getLatestUserTurn();
+          if(await verifyOriginalPrompt(user,head.text,true)) {
+            if(state.abort||state.userStopped||state.storageFault||state.leaseInterrupted) return false;
+            terminalReviewTicks=0;
+            await switchQueueScopeIfNeeded();
+            continue;
+          }
+        }
         if(++terminalReviewTicks>=3) {
           state.draftMigrationStage="completed-handoff-needs-review";
           state.runStopCause="scope-acceptance-unverified";
