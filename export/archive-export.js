@@ -596,8 +596,10 @@
             const bytes = message.buffer instanceof ArrayBuffer
               ? new Uint8Array(message.buffer)
               : new Uint8Array(message.buffer?.data || message.buffer || []);
+            const nextLoaded=Number(message.loaded);
+            if(!Number.isSafeInteger(nextLoaded)||nextLoaded!==loaded+bytes.byteLength) throw new Error("Invalid archive chunk length");
             chunks.push(bytes);
-            loaded = Number(message.loaded || (loaded + bytes.byteLength));
+            loaded = nextLoaded;
             progress(tr("正在下載：{name}（{size}）", "Downloading: {name} ({size})", { name: item.name, size: formatBytes(loaded) }), { phase: "download", loaded, total: Number(meta?.contentLength || 0) });
           } catch (error) {
             abort();
@@ -608,6 +610,7 @@
         if (message.type === "done") {
           try {
             if (state.cancelRequested) throw new Error(archiveCancelled());
+            if(Number(message.loaded)!==loaded) throw new Error("Incomplete archive download");
             const blob = new Blob(chunks, { type: meta?.contentType || "application/octet-stream" });
             const finalResult = finalizeDownloadedBlob(item, blob, warningState);
             if (finalResult?.skipped) {

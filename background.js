@@ -1,5 +1,6 @@
 (() => {
-  const api = globalThis.browser || globalThis.chrome;
+  const chromeWorker = globalThis.CQS_CHROME_WORKER === true;
+  const api = chromeWorker ? globalThis.chrome : (globalThis.browser || globalThis.chrome);
   const tr = globalThis.CQS_I18N?.t || ((zhTW, _en, values = {}) => String(zhTW ?? "").replace(/\{([A-Za-z0-9_]+)\}/g, (match, key) => values?.[key] ?? match));
   if (!api?.runtime) return;
 
@@ -956,7 +957,7 @@
     };
     const headers = directDownloadHeaders(resolved);
     if (headers.length) options.headers = headers;
-    if (sender?.tab?.incognito) options.incognito = true;
+    if (sender?.tab?.incognito && !chromeWorker) options.incognito = true;
     // Do not pass cookieStoreId without the Firefox cookies permission. Firefox already
     // uses the normal browsing cookie store when cookieStoreId is omitted, while passing
     // even "firefox-default" explicitly causes downloads.download() to reject with
@@ -973,6 +974,7 @@
       return api.downloads.download(options);
     }
     if (!trustedChatOrigin(resolved.url)) throw new Error("Untrusted authenticated download origin");
+    if (chromeWorker) return globalThis.CQS_CHROME_DOWNLOAD.start(resolved, filename, options);
     // The download manager does not expose redirect policy. Fetch authenticated
     // content with a strict redirect boundary, then give it a local Blob URL.
     const response = await fetch(resolved.url, {
@@ -1045,6 +1047,17 @@
         reason: "download-failed",
         message: tr("Firefox 無法開始下載：{error}", "Firefox could not start the download: {error}", { error: firstError?.message || tr("未知錯誤", "Unknown error") }),
       };
+    }
+  }
+
+  // Chrome ports serialize JSON, not structured-cloned ArrayBuffers.
+  // Use bounded JSON chunks; Firefox retains its existing binary path.
+  function* archiveChunkMessages(buffer, loadedBefore, jsonTransport) {
+    if (!jsonTransport) {yield {type:"chunk",buffer,loaded:loadedBefore+buffer.byteLength};return;}
+    const bytes=new Uint8Array(buffer);
+    for(let offset=0;offset<bytes.length;offset+=65536) {
+      const part=bytes.subarray(offset,offset+65536);
+      yield {type:"chunk",buffer:{data:Array.from(part)},loaded:loadedBefore+offset+part.length};
     }
   }
 
@@ -1165,8 +1178,10 @@
                 if (disconnected) throw new DOMException("Cancelled", "AbortError");
                 const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
                 const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+                for(const chunk of archiveChunkMessages(buffer,loaded,chromeWorker)) {
+                  if(!post(chunk)) throw new DOMException("Disconnected", "AbortError");
+                }
                 loaded += bytes.byteLength;
-                if (!post({ type: "chunk", buffer, loaded })) throw new DOMException("Disconnected", "AbortError");
               }
             } finally {
               try { await reader.cancel(); } catch (_) {}
@@ -1174,8 +1189,10 @@
             }
           } else {
             const buffer = await response.arrayBuffer();
+            for(const chunk of archiveChunkMessages(buffer,0,chromeWorker)) {
+              if(!post(chunk)) return;
+            }
             loaded = buffer.byteLength;
-            if (!post({ type: "chunk", buffer, loaded })) return;
           }
           post({ type: "done", loaded });
         } catch (error) {
@@ -1252,7 +1269,7 @@
     return Promise.resolve(task).catch(() => ({ok:false,reason:"lease-storage-unavailable",retryAfterMs:3000}));
   }
 
-  api.runtime.onMessage.addListener((message, sender) => {
+  function handleRuntimeMessage(message, sender) {
     if (!message || typeof message !== "object") return undefined;
     if (message.type === "CQS_GET_TAB_CONTEXT") {
       return Promise.resolve({ tabId: senderTabId(sender) });
@@ -1279,16 +1296,16 @@
       return queueLeaseReply(saveQueueUnderLease(message, sender));
     }
     if (message.type === "CQS_SCHEDULE_CREATE") {
-      return createScheduledMessage(message, sender);
+      return scheduleStartup.then(()=>createScheduledMessage(message, sender));
     }
     if (message.type === "CQS_SCHEDULE_LIST") {
-      return listScheduledMessages(message, sender);
+      return scheduleStartup.then(()=>listScheduledMessages(message, sender));
     }
     if (message.type === "CQS_SCHEDULE_CANCEL") {
-      return cancelScheduledMessage(message, sender);
+      return scheduleStartup.then(()=>cancelScheduledMessage(message, sender));
     }
     if (message.type === "CQS_SCHEDULE_SCOPE_TRANSFER") {
-      return transferScheduledScope(message, sender);
+      return scheduleStartup.then(()=>transferScheduledScope(message, sender));
     }
     if (message.type === "CQS_RESPONSE_COMPLETE") {
       return createCompletionNotification(message, sender);
@@ -1300,6 +1317,13 @@
       return createTestNotification();
     }
     return undefined;
+  }
+
+  api.runtime.onMessage.addListener((message,sender,sendResponse) => {
+    const task=handleRuntimeMessage(message,sender);
+    if(task===undefined || !chromeWorker) return task;
+    Promise.resolve(task).then(sendResponse,()=>sendResponse({ok:false,reason:"background-operation-failed"}));
+    return true;
   });
 
   let clickListenerRegistered = false;
@@ -1343,11 +1367,12 @@
       const name = String(alarm?.name || "");
       if (!name.startsWith(SCHEDULE_ALARM_PREFIX)) return;
       const id = name.slice(SCHEDULE_ALARM_PREFIX.length);
-      if (id) void fireScheduledItem(id);
+      if (id) void scheduleStartup.then(()=>fireScheduledItem(id));
     });
   } catch (_) {}
 
-  void syncScheduledAlarms().catch((error) => console.error("[CQS] scheduled alarm sync failed", error));
+  // Gate incoming schedule actions on startup reconciliation.
+  const scheduleStartup=syncScheduledAlarms().catch((error) => console.error("[CQS] scheduled alarm sync failed", error));
 
   registerNotificationClickListener();
   registerArchiveDownloadPort();

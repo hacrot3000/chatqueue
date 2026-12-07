@@ -6,6 +6,14 @@ async function runChecks(read, URLCtor = URL) {
   const js = ["background.js","content.js","export/conversation-api.js","export/recent-files.js","export/direct-download.js","export/archive-export.js","export/conversation-export.js","export/handoff-prompt.js","export/custom-prompts.js","export/markdown-converter.js","export/zip-writer.js","i18n.js","queue-settings.js","popup/popup.js"];
   for (const path of js) { new Function(load(path)); check("syntax " + path, true); }
   const bg = load("background.js"), content = load("content.js"), capi = load("export/conversation-api.js");
+  const chromeChunks=new Function(extract(bg,"  function* archiveChunkMessages(","  function registerArchiveDownloadPort(")+";return archiveChunkMessages;")();
+  const binary=Uint8Array.from({length:150123},(_,i)=>i%256).buffer;
+  const jsonChunks=JSON.parse(JSON.stringify([...chromeChunks(binary,0,true)]));
+  const recovered=Uint8Array.from(jsonChunks.flatMap(chunk=>chunk.buffer.data));
+  check("Chrome archive JSON chunk roundtrip",jsonChunks.length===3&&recovered.length===binary.byteLength&&recovered.every((v,i)=>v===i%256)&&jsonChunks.at(-1).loaded===binary.byteLength);
+  const nativeChunk=[...chromeChunks(binary,7,false)][0];
+  check("Firefox retains ArrayBuffer transport",nativeChunk.buffer===binary&&nativeChunk.loaded===binary.byteLength+7);
+
   function extract(source, first, next) {
     const a = source.indexOf(first), b = source.indexOf(next, a + first.length);
     if (a < 0 || b < 0) throw new Error("fixture anchor missing: " + first);
@@ -869,7 +877,7 @@ async function runChecks(read, URLCtor = URL) {
     check("pending journal must match exact durable source transaction",!!f.reloadRecoveryPlan(source,marker,scope,path,true)&&!f.reloadRecoveryPlan({...source,rolloverId:"different"},marker,scope,path,true));
     const recovery=extract(content,"  async function recoverRolloverDraftAfterReload(","  async function checkRolloverRecovery(");
     check("uncommitted journal or unmatched text requires explicit user approval",recovery.includes("if(!manual&&(fromJournal||!acceptedPromptTextMatches(")&&recovery.includes("if(manual&&!window.confirm("));
-    check("recovery rereads both scopes under locks and saves accepted receipt without resend",recovery.includes("JSON.stringify(latest)!==JSON.stringify(source)")&&recovery.includes('head.status="awaiting-response"')&&recovery.includes("await firefoxApi.storage.local.set(writes)")&&!recovery.includes("send.click("));
+    check("recovery rereads both scopes under locks and saves accepted receipt without resend",recovery.includes("JSON.stringify(latest)!==JSON.stringify(source)")&&recovery.includes('head.status="awaiting-response"')&&recovery.includes("await (firefoxApi||chromeApi).storage.local.set(writes)")&&!recovery.includes("send.click("));
   }
 
   {

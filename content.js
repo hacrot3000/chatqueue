@@ -23,6 +23,7 @@
   const SPLIT_RE = /\n\s*---+\s*\n/g;
   const firefoxApi = globalThis.browser || null;
   const chromeApi = globalThis.chrome || null;
+  const isChromiumBuild=Boolean(chromeApi?.runtime?.getManifest?.()?.background?.service_worker);
 
   const state = {
     queue: [],
@@ -643,9 +644,9 @@
         markVerifiedHandoff(state,head,accepted);
       }
       const snapshot=serializeQueueState(state,newScopeKey);
-      if (firefoxApi?.storage?.local) {
+      if ((firefoxApi||chromeApi)?.storage?.local) {
         try {
-          await firefoxApi.storage.local.set({[getScopedStorageKey(newScopeKey)]:snapshot,[getScopedStorageKey(oldScopeKey)]:null});
+          await (firefoxApi||chromeApi).storage.local.set({[getScopedStorageKey(newScopeKey)]:snapshot,[getScopedStorageKey(oldScopeKey)]:null});
         } catch (_) { storageFailure(); return false; }
       } else {
         if (!(await storageWriteKey(getScopedStorageKey(newScopeKey),snapshot))) return false;
@@ -4813,7 +4814,7 @@
 
   async function recoverConversationRollover(targetScope) {
     const journal = state.rolloverJournal;
-    if (!journal?.id || state.rolloverRecovering || state.storageFault || !firefoxApi?.storage?.local) return false;
+    if (!journal?.id || state.rolloverRecovering || state.storageFault || !(firefoxApi||chromeApi)?.storage?.local) return false;
     if (!validRolloverJournal(journal)) return blockRollover("invalid-transfer-journal");
     // Hidden/discarded tabs may resume hours later. The durable source
     // transaction and exact project, checked under locks, establish validity.
@@ -4844,7 +4845,7 @@
       plan.target.rolloverDraft={...journal,createdAt:Date.now(),acceptedUserKey:""};
       // One extension-storage write: transfer plus source update plus journal
       // completion. No website storage, network or duplicate active queue.
-      await firefoxApi.storage.local.set({
+      await (firefoxApi||chromeApi).storage.local.set({
         [getScopedStorageKey(journal.scope)]:plan.source,
         [getScopedStorageKey(targetScope)]:plan.target,
         [rolloverJournalKey()]:null,
@@ -4947,7 +4948,7 @@
   async function recoverRolloverDraftAfterReload(manual=false) {
     if (!state.initialized || state.storageFault || state.scopeSwitching || state.running || state.runPromise || state.rolloverRecovering || state.queueStartEditing || state.scheduledSendActive
       || state.queue.length || state.queueStartAt || !isConversationScope(state.scopeKey)
-      || state.scopeKey!==getScopeKeyForLocation() || state.tabId<0 || !firefoxApi?.storage?.local || (!manual&&Date.now()<state.rolloverDraftCheckAt)) return false;
+      || state.scopeKey!==getScopeKeyForLocation() || state.tabId<0 || !(firefoxApi||chromeApi)?.storage?.local || (!manual&&Date.now()<state.rolloverDraftCheckAt)) return false;
     state.rolloverDraftCheckAt=Date.now()+5000;
     state.rolloverRecovering=true;
     const scope=state.scopeKey,path=location.pathname,draftScope="draft-tab:"+state.tabId;
@@ -5005,7 +5006,7 @@
         pausedReason:exact?(plan.target.pausedReason==="stopped"?"stopped":""):"error",failureCode:exact?"":"handoff-text-mismatch",rolloverId:""};
       const writes={[getScopedStorageKey(scope)]:snapshot,[getScopedStorageKey(sourceScope)]:plan.source};
       if(fromJournal) writes[rolloverJournalKey()]=null;
-      await firefoxApi.storage.local.set(writes);
+      await (firefoxApi||chromeApi).storage.local.set(writes);
       state.rolloverJournal=null;state.rolloverBlock="";state.reloadRecoveryCandidate=null;state.reloadRecoveryStage="recovered";
       applySavedQueueState(snapshot);
       resetResponseMonitor({keepBusy:true});markManagerDirty();
@@ -5340,7 +5341,7 @@
   async function exportQueueDiagnostic() {
     let previous = state.lastQueueDiagnostic;
     try {
-      if (!previous && firefoxApi?.storage?.local && state.tabId>=0) previous = (await firefoxApi.storage.local.get(QUEUE_DIAGNOSTIC_KEY+":"+state.tabId))[QUEUE_DIAGNOSTIC_KEY+":"+state.tabId];
+      if (!previous && (firefoxApi||chromeApi)?.storage?.local && state.tabId>=0) previous = (await (firefoxApi||chromeApi).storage.local.get(QUEUE_DIAGNOSTIC_KEY+":"+state.tabId))[QUEUE_DIAGNOSTIC_KEY+":"+state.tabId];
     } catch (_) {}
     const current = captureQueueDiagnostic("manual", state.queueWaitReason || getConversationWaitReason(), state.queueWaitPhase);
     const blob = new Blob([JSON.stringify({ previous: previous || null, current }, null, 2)], { type: "application/json" });
@@ -6589,7 +6590,7 @@
       const task = sendScheduledText(message).finally(() => {
         setTimeout(() => { void refreshScheduledItems(); }, 250);
       });
-      if (firefoxApi) return task;
+      if (firefoxApi && !isChromiumBuild) return task;
       task.then(sendResponse, (error) => sendResponse({
         ok: false,
         message: error?.message || tr("定時發送失敗。", "Scheduled send failed."),

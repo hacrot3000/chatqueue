@@ -15,8 +15,14 @@ jobs:
         with:
           node-version: '22'
       - run: npm install --no-save --package-lock=false playwright@1.56.1
-      - run: npx playwright install --with-deps chromium
-      - run: node tools/capture-readme-screenshots.mjs
+      - name: Render with the runner's Chrome (install fallback if absent)
+        run: |
+          if command -v google-chrome >/dev/null; then
+            export CQS_CAPTURE_CHROME="$(command -v google-chrome)"
+          else
+            npx playwright install --with-deps chromium
+          fi
+          node tools/capture-readme-screenshots.mjs
       - name: Commit generated screenshots on the docs branch only
         run: |
           git config user.name "github-actions[bot]"

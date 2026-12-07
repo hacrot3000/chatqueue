@@ -5,7 +5,7 @@
 
 **A local-first Firefox extension for sequential prompts, repeated tasks, scheduled queues, and conversation handoff on ChatGPT.**
 
-**Version 0.9.60 · Firefox Manifest V3 · Desktop-first · English / Chinese UI**
+**Version 0.9.61 · Manifest V3 · Desktop-first · English / Chinese UI**
 
 [GitHub repository](https://github.com/hacrot3000/chatqueue/) · [Installation](#installation) · [Quick start](#quick-start) · [Automatic conversation handoff](#automatic-conversation-handoff) · [Privacy and security](#privacy-and-security) · [Troubleshooting](#troubleshooting)
 </div>
@@ -62,7 +62,7 @@ bash tools/install-firefox.sh --build-only
 The build creates:
 
 - `dist/unpacked/` — the staged extension source.
-- `dist/chatgpt-queue-sender-0.9.60-local.xpi` — an unsigned local package (the filename follows the manifest version).
+- `dist/chatgpt-queue-sender-0.9.61-local.xpi` — an unsigned local package (the filename follows the manifest version).
 
 1. Open `about:debugging#/runtime/this-firefox` in Firefox.
 2. Click **Load Temporary Add-on**.
@@ -72,6 +72,23 @@ The build creates:
 
 > [!IMPORTANT]
 > The locally modified XPI is unsigned. Standard Firefox release builds require a valid Mozilla signature for permanent installation. A temporary add-on must be loaded again after Firefox exits. Build from current source rather than relying on old checked-in XPI files or signatures. This repository does not claim a Mozilla-signed release of the current local build.
+
+### Build Firefox and Chrome together
+
+From the existing checkout, run:
+
+```bash
+bash update-then-build.sh
+```
+
+This fast-forward updates the current branch and builds both targets from the same manifest version. Existing Firefox paths are unchanged. Chrome 116+ uses a separate generated manifest, service worker and private offscreen download helper.
+
+| Target | Package | Unpacked directory |
+| --- | --- | --- |
+| Firefox | `dist/chatgpt-queue-sender-0.9.61-local.xpi` | `dist/unpacked/` |
+| Chrome / Chromium | `dist/chatgpt-queue-sender-0.9.61-chrome.zip` | `dist/chrome-unpacked/` |
+
+To build only Chrome, run `bash tools/install-chrome.sh --build-only`. Open `chrome://extensions`, enable **Developer mode**, select **Load unpacked**, and choose `dist/chrome-unpacked/`. After updates, use the extension's Reload control and refresh ChatGPT. The ZIP is an unsigned package, not a signed Chrome Web Store release. Browser storage is separate; existing Firefox queues are not automatically imported. Chrome incognito is disabled pending dedicated isolation testing. The Chrome-only offscreen permission prepares authenticated file downloads with redirects rejected; it is not added to Firefox. Chrome support is preliminary until live browser acceptance tests pass.
 
 ### Optional: launch a dedicated development profile
 

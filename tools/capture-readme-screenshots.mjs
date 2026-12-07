@@ -1,4 +1,4 @@
-// Capture the production drawer in an offline browser fixture.
+// Capture the current production drawer in an offline browser fixture.
 // Run: npm install --no-save --package-lock=false playwright && npx playwright install chromium
 //      node tools/capture-readme-screenshots.mjs
 import { chromium } from "playwright";
@@ -10,7 +10,7 @@ const read = p => readFile(resolve(root, p), "utf8");
 const manifest = JSON.parse(await read("manifest.json"));
 const output = resolve(root, "docs/screenshots");
 await mkdir(output, { recursive: true });
-const browser = await chromium.launch({ headless: true });
+const browser = await chromium.launch({ headless: true, ...(process.env.CQS_CAPTURE_CHROME ? { executablePath: process.env.CQS_CAPTURE_CHROME } : {}) });
 try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1320 }, deviceScaleFactor: 1.5, locale: "en-US", timezoneId: "UTC", colorScheme: "light" });
   const errors = [];
