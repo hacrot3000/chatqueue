@@ -814,6 +814,34 @@ async function runChecks(read, URLCtor = URL) {
     check("automatic handoff recovery requires exact accepted text",extract(content,"  function matchingAcceptedHandoff(","  async function recoverPreparedAfterManualSend(").includes("acceptedPromptTextMatches(user,item.text)"));
     check("standalone marker and reload receipt survive route migration",content.includes('marker.project==="standalone"?project==="standalone"')&&content.includes('acceptedUserKey:getTurnIdentity(first,"user")'));
   }
+
+  {
+    const helperSource=extract(content,"  function markVerifiedHandoff(","  function rememberRolloverAcceptance(");
+    const helper=new Function("isConversationScope",helperSource+";return {markVerifiedHandoff,retireCompletedHandoff};")(s=>s.startsWith("conversation:"));
+    const first={id:"rollover-case1",kind:"rollover",status:"awaiting-response",submission:{acceptedUserKey:"user:id:fixture:1:aa"}};
+    const next={id:"repeat",kind:"",status:"pending",repeatRemaining:"unlimited"};
+    const marker={id:"case1",acceptedUserKey:""};
+    const fixture={queue:[first,next],rolloverDraft:{...marker},scopeKey:"conversation:abcdefgh"};
+    const outcome={submitted:true,completed:true};
+    check("late accepted native receipt updates the exact handoff marker",helper.markVerifiedHandoff(fixture,first,first.submission.acceptedUserKey)&&fixture.rolloverDraft.acceptedUserKey===first.submission.acceptedUserKey);
+    check("existing acceptance cannot be replaced by a different turn",!helper.markVerifiedHandoff(fixture,first,"user:id:other:1:bb"));
+    fixture.rolloverDraft={...marker};
+    check("completed handoff clears an unpopulated marker before next send",helper.retireCompletedHandoff(fixture,first,outcome,fixture.scopeKey)&&fixture.rolloverDraft===null&&fixture.queue[1].repeatRemaining==="unlimited");
+    fixture.rolloverDraft={...marker};
+    check("unfinished response keeps the handoff guard",!helper.retireCompletedHandoff(fixture,first,{submitted:true,completed:false},fixture.scopeKey)&&fixture.rolloverDraft.id==="case1");
+    check("unrelated row or scope cannot clear marker",!helper.retireCompletedHandoff(fixture,next,outcome,fixture.scopeKey)&&!helper.retireCompletedHandoff(fixture,first,outcome,"conversation:other123"));
+    fixture.rolloverDraft={id:"different",acceptedUserKey:""};
+    check("foreign marker cannot be accepted or retired",!helper.markVerifiedHandoff(fixture,first,first.submission.acceptedUserKey)&&!helper.retireCompletedHandoff(fixture,first,outcome,fixture.scopeKey));
+    const run=extract(content,"  async function startQueue(","  let scheduled = false;");
+    const guard='throw new Error("Continuation handoff not yet verified; ordinary queue send blocked")';
+    const block=run.slice(run.indexOf("if (outcome.submitted && outcome.completed)"),run.indexOf("if (!outcome.completed || state.abort)"));
+    check("retire marker and consume repeat before durable save",block.indexOf("retireCompletedHandoff(")<block.indexOf("consumeCompletedRepeat(")&&block.indexOf("consumeCompletedRepeat(")<block.indexOf("await storageSet(state)")&&run.includes(guard));
+    check("optional completion callback occurs after durable save and cannot stop run",block.indexOf("await storageSet(state)")<block.indexOf("onQueueItemCompleted")&&block.includes(".catch(()=>{})")&&block.includes("catch (_) {}"));
+    const migration=extract(content,"  async function migrateDraftScopeToConversation(","  async function switchQueueScopeIfNeeded(");
+    check("both migration paths synchronize acceptance before serialization",migration.split("markVerifiedHandoff(state,head,accepted)").length===3&&migration.indexOf("markVerifiedHandoff(state,head,accepted)")<migration.indexOf("await storageSet(state,oldScopeKey)"));
+    const classify=new Function(extract(content,"  function safeFailureCode(","  function getConversationWaitReason(")+";return classifyQueueError;")();
+    check("guard and completion failures have distinct diagnostics",classify(Error("Continuation handoff not yet verified; ordinary queue send blocked"),"")==="handoff-unverified"&&classify(Error("Continuation handoff differs from saved Start new conversation message; send blocked"),"")==="handoff-text-mismatch"&&classify(Error("Completed repetition could not be saved; queue paused"),"")==="completion-save-failed");
+  }
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;

@@ -68,6 +68,7 @@
     scopeSwitching: false,
     leaseTransferInFlight: false,
     draftMigrationStage: "idle",
+    runStage: "idle",
     runStopCause: "",
     runPromise: null,
     activeRunScope: "",
@@ -605,6 +606,9 @@
       const accepted=head?.status==="awaiting-response" && acceptedSubmissionKey(head);
       if (!accepted || state.abort || state.leaseInterrupted) return false;
       head.submission.acceptedUserKey=accepted;
+      // The route observer may be the first to see the accepted handoff.
+      // Update the journal marker from that same verified native receipt.
+      markVerifiedHandoff(state,head,accepted);
       // Persist the accepted identity under the old lease BEFORE taking a
       // snapshot. No sender or response waiter may advance during transfer.
       if (!(await storageSet(state,oldScopeKey))) {markLeaseInterrupted("lease-lost");return false;}
@@ -621,7 +625,13 @@
       const target=await storageGet(newScopeKey);
       if (!target||state.storageFault||getScopeKeyForLocation()!==newScopeKey||state.scopeKey!==oldScopeKey
         ||target.queue?.length||target.newConversationMessage||target.queueStartAt||target.rolloverId||target.rolloverDraft?.id) return false;
-      if (state.queue[0]?.status==="awaiting-response"&&!acceptedSubmissionKey(state.queue[0])) return false;
+      const head=state.queue[0];
+      if(head?.status==="awaiting-response") {
+        const accepted=acceptedSubmissionKey(head);
+        if(!accepted) return false;
+        head.submission.acceptedUserKey=accepted;
+        markVerifiedHandoff(state,head,accepted);
+      }
       const snapshot=serializeQueueState(state,newScopeKey);
       if (firefoxApi?.storage?.local) {
         try {
@@ -4173,14 +4183,39 @@
     return users.length===1 && getTurnIdentity(users[0].node,"user")===marker.acceptedUserKey;
   }
 
+  // Match the exact one-shot handoff to its own durable marker.
+  function markVerifiedHandoff(value,item,acceptedKey) {
+    if(item?.kind!=="rollover" || !value.rolloverDraft?.id || item.id!=="rollover-"+value.rolloverDraft.id
+      || !/^user:(?:id|virtual):/.test(acceptedKey||"")) return false;
+    const prior=value.rolloverDraft.acceptedUserKey;
+    if(prior && prior!==acceptedKey) return false;
+    value.rolloverDraft={...value.rolloverDraft,acceptedUserKey:acceptedKey};
+    return true;
+  }
+
+  // Called only after the existing response waiter positively completes
+  // this exact queue row. Retire its marker before persisting the next row,
+  // even if the acceptance marker was never populated during DOM mounting.
+  function retireCompletedHandoff(value,item,outcome,currentScope) {
+    if(!outcome?.submitted || !outcome.completed || item?.kind!=="rollover"
+      || !value.rolloverDraft?.id || item.id!=="rollover-"+value.rolloverDraft.id
+      || value.queue[0]!==item || value.scopeKey!==currentScope
+      || !isConversationScope(currentScope)) return false;
+    value.rolloverDraft=null;
+    return true;
+  }
+
   function rememberRolloverAcceptance(item) {
     const accepted=acceptedSubmissionKey(item);
-    if (accepted) item.submission.acceptedUserKey=accepted;
+    if (accepted) {
+      item.submission.acceptedUserKey=accepted;
+      markVerifiedHandoff(state,item,accepted);
+    }
     if (item?.kind!=="rollover" || !state.rolloverDraft?.id) return;
     const user=getLatestUserTurn();
     const key=getTurnIdentity(user,"user");
     if (!user || !/^user:(?:id|virtual):/.test(key) || key===item.submission?.userKeyBefore) return;
-    if (acceptedPromptTextMatches(user,item.text)) state.rolloverDraft={...state.rolloverDraft,acceptedUserKey:key};
+    if (acceptedPromptTextMatches(user,item.text)) markVerifiedHandoff(state,item,key);
   }
 
   // Full document reload may skip the SPA draft-to-conversation observer.
@@ -4385,7 +4420,7 @@
   }
 
   function safeFailureCode(value) {
-    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete|background-unavailable|runtime-disconnected|lease-storage-unavailable|lease-migration-wait|owned-by-another-tab|invalid-context|lease-lost|target-owned|lease-invalid-reply|lease-timeout|native-response-error|native-retry-exhausted|native-retry-click|reasoning-high-unavailable|scope-migration-wait|prepared-composer-wait|send-control-disabled|send-control-missing)$/.test(String(value || "")) ? String(value) : "";
+    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete|background-unavailable|runtime-disconnected|lease-storage-unavailable|lease-migration-wait|owned-by-another-tab|invalid-context|lease-lost|target-owned|lease-invalid-reply|lease-timeout|native-response-error|native-retry-exhausted|native-retry-click|reasoning-high-unavailable|scope-migration-wait|prepared-composer-wait|send-control-disabled|send-control-missing|handoff-unverified|handoff-text-mismatch|completion-save-failed)$/.test(String(value || "")) ? String(value) : "";
   }
 
   function classifyQueueError(error, reason, storageFault = false) {
@@ -4394,6 +4429,9 @@
     if (/dead object|deadobject|context invalid|extension context|disconnected port|invalidated/i.test(message)) return "extension-context-invalid";
     if (storageFault) return "storage-unavailable";
     if (/queue lease lost/i.test(message)) return "lease-lost";
+    if (/Continuation handoff not yet verified/i.test(message)) return "handoff-unverified";
+    if (/Continuation handoff differs/i.test(message)) return "handoff-text-mismatch";
+    if (/Completed repetition could not be saved/i.test(message)) return "completion-save-failed";
     if (/Native response Retry exhausted/i.test(message)) return "native-retry-exhausted";
     if (/High reasoning effort could not be confirmed/i.test(message)) return "reasoning-high-unavailable";
     if (/completion could not be confirmed/i.test(message)) return safeFailureCode(reason) || "completion-timeout";
@@ -4477,6 +4515,8 @@
           scopeMatches: state.scopeKey === getScopeKeyForLocation(), scopeSwitching:state.scopeSwitching,
           activeScopeMatches:state.activeRunScope===getScopeKeyForLocation(), leaseScopeMatches:state.leaseScope===getScopeKeyForLocation(),
           draftMigrationStage:state.draftMigrationStage, runStopCause:safeFailureCode(state.runStopCause), leaseTransferInFlight:state.leaseTransferInFlight,
+          runStage:state.runStage, handoffMarkerPresent:Boolean(state.rolloverDraft?.id), handoffMarkerAccepted:Boolean(state.rolloverDraft?.acceptedUserKey),
+          headKind:state.queue[0]?.kind||"ordinary",
           hasLease: Boolean(state.leaseToken),
           leaseFailure: state.leaseFailure ? normalizeLeaseFailure(state.leaseFailure) : "",
           lastLeaseAttempt:state.lastLeaseAttemptScope===state.scopeKey?state.lastLeaseAttempt:null,
@@ -5370,6 +5410,7 @@
     state.running = true;
     state.runStopCause="";
     state.draftMigrationStage="idle";
+    state.runStage="queue-start";
     state.userStopped = false;
     state.queueWaitReason = "";
     state.queueWaitPhase = "";
@@ -5395,24 +5436,35 @@
       if (!(await storageSet(state))) throw new Error("Extension storage unavailable; queue start blocked");
       while (state.queue.length > 0 && !state.abort && !state.storageFault && !state.rolloverJournal?.id) {
         const current = state.queue[0];
+        state.runStage="handoff-guard";
         if (state.rolloverDraft?.id && current.kind!=="rollover" && !state.rolloverDraft.acceptedUserKey) {
           throw new Error("Continuation handoff not yet verified; ordinary queue send blocked");
         }
         if (state.rolloverDraft?.id && current.kind==="rollover" && current.text.trim()!==state.newConversationMessage.trim()) {
           throw new Error("Continuation handoff differs from saved Start new conversation message; send blocked");
         }
+        state.runStage="send-or-wait";
         const outcome = await sendOne(current);
 
         // An accepted submission remains awaiting-response until completion.
         // Losing a lease or stopping while waiting must not consume that head.
         if (outcome.submitted && outcome.completed) {
-          if (outcome.completed) {
-            window.__CQS_HANDOFF_PROMPT__?.onQueueItemCompleted(current.kind || "");
-          }
+          state.runStage="commit-completion";
+          retireCompletedHandoff(state,current,outcome,getScopeKeyForLocation());
           consumeCompletedRepeat(state.queue,current.id);
           state.runDone += 1;
           syncRunTotal();
           if (!(await storageSet(state))) throw new Error("Completed repetition could not be saved; queue paused");
+          // Auxiliary prompt UI must not interrupt the durable queue lifecycle.
+          try {
+            const hook=window.__CQS_HANDOFF_PROMPT__?.onQueueItemCompleted;
+            if(typeof hook==="function") Promise.resolve(hook.call(window.__CQS_HANDOFF_PROMPT__,current.kind||"")).catch(()=>{});
+          } catch (_) {}
+          state.queueWaitReason="";
+          state.queueWaitPhase="";
+          state.queueWaitSince=0;
+          state.queueWaitCaptured=false;
+          state.runStage="between-sends";
           markManagerDirty();
           renderUi();
         }
@@ -5489,6 +5541,7 @@
       const userStopped=state.userStopped;
       await releaseQueueLease(finalRunScope);
       state.running = false;
+      state.runStage="idle";
       if (state.activeRunScope === finalRunScope) state.activeRunScope = "";
       let recover=false;
       if (interrupted && !state.storageFault && state.scopeKey===finalRunScope && getScopeKeyForLocation()===finalRunScope && !state.scopeSwitching) {
