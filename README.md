@@ -5,7 +5,7 @@
 
 **A local-first Firefox extension for sequential prompts, repeated tasks, scheduled queues, and conversation handoff on ChatGPT.**
 
-**Version 0.9.63 · Manifest V3 · Desktop-first · English / Chinese UI**
+**Version 0.9.64 · Manifest V3 · Desktop-first · English / Chinese UI**
 
 [GitHub repository](https://github.com/hacrot3000/chatqueue/) · [Screenshots](#screenshots) · [Installation](#installation) · [Quick start](#quick-start) · [Automatic conversation handoff](#automatic-conversation-handoff) · [Privacy and security](#privacy-and-security) · [Troubleshooting](#troubleshooting)
 </div>
@@ -409,3 +409,8 @@ The unified right-side Queue Manager contains Queue, Rollover, Automation and To
 ### Recovery when ChatGPT accepts a prompt but returns no response (0.9.63)
 
 When a confirmed queued prompt belongs to the current terminal Chat turn, the composer is idle and no native Retry or final response exists, ChatQueue observes this condition for 60 seconds before refreshing the same conversation. A second refresh requires another 180 seconds. The per-submission budget is saved under the queue lease before navigation, and the accepted receipt and repeat count are retained. If the two refreshes do not restore a response, the queue continues watching for native Retry or completion; it does not blindly resend the accepted prompt. Work mode, active generation, unsent drafts, attachment previews, dialogs, navigation, and manual Stop block refresh. This is not a global queue timeout.
+
+
+### Model picker compatibility (0.9.64)
+
+ChatQueue recognizes the new native model-picker radio list and explicitly labeled High effort options, as well as previous High menus and sliders. It does not infer High from an unlabeled model, row position, or checked radio. If the new interface does not expose High, select your preferred model in ChatGPT, then open Automation → Model selection → Use current model and confirm. This queue and its automatic continuation chats use the native selection instead of forcing High. Require High restores the default policy. Change the policy while the queue is idle and no uncertain or submitted head exists. One-time scheduled messages still require High. A preserved reasoning-selection error automatically resumes if its pre-send state remains safe and High is verified or the current-model policy is enabled. Diagnostic exports record only allowlisted model/effort labels and structural menu evidence, not arbitrary text.

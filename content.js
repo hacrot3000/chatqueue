@@ -30,6 +30,7 @@
     queueStartAt: 0,
     newConversationMessage: "",
     autoStopEnabled: false,
+    useCurrentModel: false,
     autoStopSaving: false,
     managerTab: "queue",
     rolloverId: "",
@@ -495,6 +496,7 @@
       queueStartAt: Number.isSafeInteger(value.queueStartAt) && value.queueStartAt > 0 ? value.queueStartAt : 0,
       newConversationMessage: String(value.newConversationMessage || "").slice(0, 20000),
       autoStopEnabled: value.autoStopEnabled === true,
+      useCurrentModel: value.useCurrentModel === true,
       rolloverId: String(value.rolloverId || ""),
       standaloneRolloverConfirmed: value.standaloneRolloverConfirmed===true,
       rolloverDraft: value.rolloverDraft?.id && (normalizedScopeKey.startsWith("draft-tab:") || value.queue[0]?.kind==="rollover" && !value.rolloverDraft.acceptedUserKey) ? value.rolloverDraft : null,
@@ -556,6 +558,7 @@
     state.queueStartAt = Number.isSafeInteger(saved.queueStartAt) && saved.queueStartAt > 0 ? saved.queueStartAt : 0;
     state.newConversationMessage = String(saved.newConversationMessage || "").slice(0, 20000);
     state.autoStopEnabled = saved.autoStopEnabled === true;
+    state.useCurrentModel = saved.useCurrentModel === true;
     state.rolloverId = String(saved.rolloverId || "");
     state.standaloneRolloverConfirmed=saved.standaloneRolloverConfirmed===true;
     state.rolloverDraft = saved.rolloverDraft?.id ? saved.rolloverDraft : null;
@@ -636,7 +639,7 @@
       // conversation queue or copy an accepted prompt into an unrelated chat.
       const target=await storageGet(newScopeKey);
       if (!target||state.storageFault||getScopeKeyForLocation()!==newScopeKey||state.scopeKey!==oldScopeKey
-        ||target.queue?.length||target.newConversationMessage||target.autoStopEnabled===true||target.pausedReason==="condition-met"||target.queueStartAt||target.rolloverId||target.rolloverDraft?.id) return false;
+        ||target.queue?.length||target.newConversationMessage||target.autoStopEnabled===true||target.useCurrentModel===true||target.pausedReason==="condition-met"||target.queueStartAt||target.rolloverId||target.rolloverDraft?.id) return false;
       const head=state.queue[0];
       if(state.rolloverDraft?.id && (head?.status!=="awaiting-response" || !rolloverTargetPromptMatches(state,state.rolloverDraft,head) || !rolloverDraftMatchesConversation(state.rolloverDraft))) return false;
       if(head?.status==="awaiting-response") {
@@ -1771,7 +1774,18 @@
     // is not positive evidence of High.
     return reasoningPreference.seen && !isWorkComposer(getComposerInput())?"unavailable":"unsupported";
   }
+  function currentModelAllowed(value=state) {
+    return value.useCurrentModel===true && value.running===true && !value.scheduledSendActive
+      && Boolean(value.scopeKey) && value.activeRunScope===value.scopeKey
+      && value.scopeKey===getScopeKeyForLocation();
+  }
+  function currentModelReady() {
+    const picker=getReasoningPicker();
+    return Boolean(picker && !isDisabled(picker) && picker.getAttribute("aria-expanded")!=="true"
+      && normalizeText(picker.getAttribute("data-selected-reasoning-effort")));
+  }
   function reasoningReady() {
+    if(currentModelAllowed()) return currentModelReady();
     return ["high","unsupported"].includes(reasoningEffortStatus());
   }
   const REASONING_POPUPS="[role='menu'],[role='listbox'],[data-radix-popper-content-wrapper] > [data-state='open']";
@@ -1798,21 +1812,36 @@
   function effortOptionEnabled(node,menu) {
     if (!node||!isVisible(node)||isCqsUi(node)||node.isConnected===false) return false;
     for (let n=node;n&&n!==menu;n=n.parentElement) {
-      if (isDisabled(n)||n.getAttribute("data-disabled")!==null||n.getAttribute("aria-disabled")==="true"||n.getAttribute("inert")!==null) return false;
+      if (isDisabled(n)||n.getAttribute("data-disabled")!==null||n.getAttribute("aria-disabled")==="true"||n.getAttribute("aria-hidden")==="true"||n.getAttribute("inert")!==null) return false;
     }
     return true;
   }
+  const HIGH_EFFORT_LABEL=/^(?:high(?: (?:reasoning |thinking )?effort| thinking| reasoning)?|(?:think|thinking|reasoning)\s*\(high\))$/i;
   function exactHighLabel(node) {
     const value=node.getAttribute("data-reasoning-effort");
     if (value!==null) return value==="high";
     const label=normalizeText(node.getAttribute("aria-label"));
-    if (/^high$/i.test(label)) return true;
-    if (/^(?:extra[ -]high|medium|low|instant)$/i.test(label)) return false;
+    if (HIGH_EFFORT_LABEL.test(label)) return true;
+    if (/^(?:extra[ -]high|medium|low|instant)\b/i.test(label)) return false;
     const line=String(node.innerText||"").split(/\r?\n/).map(normalizeText).find(Boolean);
-    return /^high$/i.test(line||"")||/^high$/i.test(normalizeText(node.textContent));
+    return HIGH_EFFORT_LABEL.test(line||"")||HIGH_EFFORT_LABEL.test(normalizeText(node.textContent));
+  }
+  // newui.json: radio rows in a model list, not a dedicated effort menu.
+  // Never infer High from the row's position or selected status.
+  function activeModelPickerLists(menu) {
+    return [...(menu?.querySelectorAll?.("[data-model-picker-list='true']")||[])]
+      .filter(n=>n.matches?.("[data-model-picker-list='true']") && effortOptionEnabled(n,menu));
+  }
+  function findModelListHigh(menu,lists) {
+    if(lists.length!==1) return null;
+    const rows=[...lists[0].querySelectorAll("[role='menuitemradio']")]
+      .filter(n=>effortOptionEnabled(n,menu)&&exactHighLabel(n));
+    return rows.length===1?rows[0]:null;
   }
   function findHighReasoningOption(menu) {
     if (!menu) return null;
+    const modelLists=activeModelPickerLists(menu);
+    if(modelLists.length) return findModelListHigh(menu,modelLists);
     const matches=[...menu.querySelectorAll(EFFORT_ROW)].filter(n=>effortOptionEnabled(n,menu)&&exactHighLabel(n));
     const choices=matches.filter(n=>!matches.some(other=>other!==n&&n.contains?.(other)));
     if (choices.length===1) {
@@ -1953,10 +1982,10 @@
 
   // Capture only native picker/menu structure while the popup exists. Never
   // serialize page HTML, composer drafts, conversation text, cookies or URLs.
-  const EFFORT_DEBUG_VALUES=/^(?:high|extra[ -]high|medium|low|instant|standard|extended|thinking|think|reasoning|reasoning effort|thinking effort|select chatgpt model|select thinking effort|select reasoning effort|model|effort|true|false|open|closed|checked|unchecked|indeterminate|selected|unselected|active|inactive|horizontal|vertical|menu|menuitem|menuitemradio|listbox|option|radio|slider|button|group|presentation|none|dialog|tooltip|separator|default|radio-group|top|bottom|left|right|start|end|center|inline|expanded|collapsed|-?\d{1,2})$/i;
+  const EFFORT_DEBUG_VALUES=/^(?:high|extra[ -]high|medium|low|instant|standard|extended|thinking|think|reasoning|reasoning effort|thinking effort|select chatgpt model|select thinking effort|select reasoning effort|fast|balanced|deep|pro|work|agent|auto|smart|quick|models|model|effort|true|false|open|closed|checked|unchecked|indeterminate|selected|unselected|active|inactive|horizontal|vertical|menu|menuitem|menuitemradio|listbox|option|radio|slider|button|group|presentation|none|dialog|tooltip|separator|default|radio-group|top|bottom|left|right|start|end|center|inline|expanded|collapsed|-?\d{1,2})$/i;
   function effortDebugValue(value) {
     const text=normalizeText(value);
-    return !text?"":EFFORT_DEBUG_VALUES.test(text)?text:"[redacted]";
+    return !text?"":EFFORT_DEBUG_VALUES.test(text)||HIGH_EFFORT_LABEL.test(text)||/^GPT-[0-9](?:\.[0-9]{1,2})?(?: (?:Instant|Thinking|Think|Pro|Mini|High|Medium|Low))?$/i.test(text)?text:"[redacted]";
   }
   function effortDebugHtml(root) {
     let budget=320,cut=false;
@@ -1997,14 +2026,14 @@
       const roots=[...new Set([menu,...popups].filter(Boolean))].slice(0,4);
       const candidates=menu?[...new Set([...menu.querySelectorAll(EFFORT_ROW),...menu.querySelectorAll("span")])].filter(n=>{
         const val=normalizeText(n.textContent);
-        return exactHighLabel(n)||/^(?:extra[ -]high|medium|low|instant)$/i.test(val);
+        return exactHighLabel(n)||n.matches?.("[role='menuitemradio']")||/^(?:extra[ -]high|medium|low|instant)$/i.test(val);
       }):[];
       return {stage,atMs:Date.now(),effort:effortDebugValue(picker?.getAttribute("data-selected-reasoning-effort")),
-        expanded:picker?.getAttribute("aria-expanded")==="true",popupCount:popups.length,slider:sliderDebugState(readReasoningSlider(menu)),
+        expanded:picker?.getAttribute("aria-expanded")==="true",popupCount:popups.length,modelPickerLists:activeModelPickerLists(menu).length,slider:sliderDebugState(readReasoningSlider(menu)),
         picker:picker?effortDebugHtml(picker):null,popups:roots.map(n=>({owned:n===menu,...effortDebugHtml(n)})),
         candidates:candidates.slice(0,32).map(n=>({tag:String(n.tagName||"unknown"),label:effortDebugValue(n.textContent),
           ariaLabel:effortDebugValue(n.getAttribute("aria-label")),role:effortDebugValue(n.getAttribute("role")),
-          visible:isVisible(n),enabled:effortOptionEnabled(n,menu),exactHigh:exactHighLabel(n),
+          visible:isVisible(n),enabled:effortOptionEnabled(n,menu),exactHigh:exactHighLabel(n),checked:effortDebugValue(n.getAttribute("aria-checked")),
           leaf:n.childElementCount===0,semanticRow:n.matches?.(EFFORT_ROW)===true})),candidateCount:candidates.length};
     } catch (_) {return {stage,captureFailed:true};}
   }
@@ -2032,7 +2061,7 @@
     reasoningPreference.stage="opening";
     reasoningPreference.sliderActions=[];
     const trace=[effortDebugSnapshot(picker,null,before,"before-open")];
-    let lastMenu=null,completed=false;
+    let lastMenu=null,completed=false,modelListSeen=false;
     try {
       // Radix menu triggers may open on pointerdown rather than click.
       picker.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true,cancelable:true,button:0,buttons:1,pointerId:1,pointerType:"mouse",isPrimary:true}));
@@ -2045,6 +2074,7 @@
         const menu=ownedReasoningMenu(picker,before);
         if (menu) {
           reasoningPreference.stage="finding-high";
+          if(activeModelPickerLists(menu).length) modelListSeen=true;
           if (lastMenu!==menu) {
             lastMenu=menu;
             if(trace.length<3) trace.push(effortDebugSnapshot(picker,menu,before,"menu-open"));
@@ -2083,7 +2113,7 @@
         }
         await wait(120);
       }
-      reasoningPreference.stage=reasoningPreference.stage==="finding-high"?"high-option-not-found":"popup-not-found";
+      reasoningPreference.stage=reasoningPreference.stage==="finding-high"?(modelListSeen?"model-list-high-not-exposed":"high-option-not-found"):"popup-not-found";
       return false;
     } finally {
       if(!completed && reasoningEffortStatus()!=="high") {
@@ -2104,6 +2134,7 @@
   }
   async function ensureHighReasoningEffort() {
     if (reasoningPreference.pending) await reasoningPreference.pending;
+    if (currentModelAllowed()) return currentModelReady();
     if (reasoningReady()) return true;
     if (reasoningPreference.pending) return reasoningPreference.pending;
     const task=selectHighReasoningEffort().catch(()=>false);
@@ -2115,7 +2146,7 @@
   }
   function maintainHighOnNewDraft() {
     if (!state.initialized||state.running||state.scheduledSendActive||state.scopeSwitching||state.rolloverRecovering||state.rolloverId||state.rolloverJournal?.id
-      ||state.queue.length||getConversationId()||normalizeText(getComposerText())||getComposerWaitReason()
+      ||state.useCurrentModel||state.queue.length||getConversationId()||normalizeText(getComposerText())||getComposerWaitReason()
       ||reasoningPreference.pending||Date.now()-reasoningPreference.lastIdleAttempt<15000||reasoningEffortStatus()!=="not-high") return;
     reasoningPreference.lastIdleAttempt=Date.now();
     void ensureHighReasoningEffort();
@@ -2990,6 +3021,12 @@
           <div class="cqs-queue-start-status">For a manually started chat, include the instruction in your initial prompt. Only the exact final marker in a completed AI response stops the regular queue. Remaining messages and repeats are preserved. Resume manually to continue.</div>
 
           </section>
+          <section class="cqs-drawer-section">
+            <h2>Model selection</h2>
+            <p data-cqs-model-policy-status role="status"></p>
+            <button type="button" data-cqs-action="toggle-model-policy">Use current model</button>
+            <p>High is the default. Current model mode uses your native ChatGPT selection, including in automatic continuation chats.</p>
+          </section>
           <h2>Scheduling</h2>
         <div class="cqs-queue-start">
           <label class="cqs-queue-start-label">
@@ -3570,6 +3607,12 @@
     renderQueueStart(manager);
     renderRolloverSettings(manager);
     renderAutoStopSettings(manager);
+    const modelPolicy=manager.querySelector("[data-cqs-action='toggle-model-policy']");
+    if(modelPolicy) {
+      modelPolicy.disabled=!canChangeModelPolicy();
+      setTextIfChanged(modelPolicy,state.useCurrentModel?"Require High":"Use current model");
+      setTextIfChanged(manager.querySelector("[data-cqs-model-policy-status]"),state.useCurrentModel?"Use current model — no automatic model switching for this queue.":"Require High — automatic selection and verification before sending.");
+    }
     const status=state.storageFault?"Storage error":state.scopeSwitching?"Switching":transferPending?"Transferring":recoveryAvailable?"Recovery needed":state.pausedReason==="condition-met"?"Task complete":state.pausedReason==="error"?"Paused · Retry":state.pausedReason==="stopped"?"Stopped":state.running?"Running":state.queueStartAt?"Scheduled":hasQueue?"Ready":"Idle";
     const drawerState=manager.querySelector("[data-cqs-drawer-state]");
     setTextIfChanged(drawerState,status);drawerState.dataset.running=String(state.running&&!state.pausedReason&&!state.storageFault);
@@ -3963,6 +4006,11 @@
       return;
     }
 
+    if (action === "toggle-model-policy") {
+      await changeModelPolicy(!state.useCurrentModel);
+      return;
+    }
+
     if (action === "continue") {
       if (!getQueueResumeState(state).enabled || state.scopeKey !== getScopeKeyForLocation()) return;
       if (state.storageFault) { showToast(state.lastError || "Extension storage unavailable"); return; }
@@ -4056,6 +4104,54 @@
         state.autoRunArmed = false;
       }
     }, 120);
+  }
+
+  function canChangeModelPolicy() {
+    return queueScopeReadyForInput() && !state.running && !state.runPromise && !state.scheduledSendActive
+      && !state.reloadRecoveryCandidate && !state.queue.some(item=>["sending","uncertain","awaiting-response"].includes(item.status));
+  }
+
+  function canResumeReasoningPause(value) {
+    const head=value.queue[0];
+    return value.pausedReason==="error" && value.lastFailureCode==="reasoning-high-unavailable"
+      && !value.userStopped && !value.rolloverId && !value.rolloverJournal?.id
+      && value.scopeKey===getScopeKeyForLocation() && !value.storageFault
+      && Boolean(head && (head.status==="pending"&&!head.submission&&!normalizeText(getComposerText())
+        || head.status==="prepared"&&ownsPreparedComposer(head)))
+      && isConversationReadyToSubmit();
+  }
+
+  async function changeModelPolicy(enabled) {
+    if(!canChangeModelPolicy()) return;
+    const scope=state.scopeKey, path=location.pathname, previous=state.useCurrentModel===true;
+    if(enabled && !window.confirm("Use the model currently selected in ChatGPT instead of forcing High for this queue and its automatic continuation chats? You can restore Require High in Automation. One-time scheduled sends still require High.")) return;
+    if(!canChangeModelPolicy() || state.scopeKey!==scope || location.pathname!==path) return;
+    state.queueStartEditing=true;
+    state.autoRunArmed=false;
+    let acquired=false;
+    try {
+      await state.pendingPersist;
+      if(state.storageFault||state.scopeKey!==scope||getScopeKeyForLocation()!==scope||location.pathname!==path) return;
+      const lease=await acquireQueueLease(scope);
+      if(!lease.ok){showToast(leaseFailureMessage(lease),{duration:8000});return;}
+      acquired=true;
+      const saved=await storageGet(scope);
+      if(!saved||state.storageFault||state.scopeKey!==scope||getScopeKeyForLocation()!==scope||location.pathname!==path) return;
+      applySavedQueueState(saved);
+      if(state.useCurrentModel!==previous || state.rolloverId || state.rolloverJournal?.id || state.reloadRecoveryCandidate
+        || state.queue.some(item=>["sending","uncertain","awaiting-response"].includes(item.status))) return;
+      state.useCurrentModel=enabled===true;
+      if(canResumeReasoningPause(state) && (enabled?currentModelReady():reasoningEffortStatus()==="high")) {
+        state.pausedReason="";state.lastFailureCode="";state.lastError="";
+      }
+      const result=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_SAVE",scopeKey:scope,token:state.leaseToken,snapshot:serializeQueueState(state,scope)});
+      if(!result.ok) {applySavedQueueState(saved);showToast("Model selection setting was not saved.");return;}
+      showToast(enabled?"Using current ChatGPT model for this queue.":"Require High restored.");
+    } finally {
+      if(acquired) await releaseQueueLease(scope);
+      state.queueStartEditing=false;
+      markManagerDirty();renderUi();requestAutoRun();
+    }
   }
 
   function queueScopeReadyForInput() {
@@ -4410,6 +4506,7 @@
   function compatibleRolloverDraft(target, source) {
     return Boolean(target && source && !target.queue?.length && !target.queueStartAt && !target.rolloverId && !target.rolloverDraft?.id
       && target.pausedReason!=="condition-met" && (target.autoStopEnabled!==true || source.autoStopEnabled===true)
+      && (target.useCurrentModel!==true || source.useCurrentModel===true)
       && (!target.newConversationMessage || target.newConversationMessage === source.newConversationMessage));
   }
 
@@ -5062,7 +5159,7 @@
       return;
     }
     const blankAllocated = canRecoverBlankRolloverRoute(state.rolloverJournal,location.pathname,state.rolloverNavigationAt)
-      && !state.queue.length && !state.queueStartAt && !state.newConversationMessage && !state.autoStopEnabled && state.pausedReason!=="condition-met" && !state.scheduleItems.length && rolloverDraftReady();
+      && !state.queue.length && !state.queueStartAt && !state.newConversationMessage && !state.autoStopEnabled && !state.useCurrentModel && state.pausedReason!=="condition-met" && !state.scheduleItems.length && rolloverDraftReady();
     if (blankAllocated) {
       if (state.rolloverBlankPath!==location.pathname) {state.rolloverBlankPath=location.pathname;state.rolloverBlankSince=Date.now();}
       else if (Date.now()-state.rolloverBlankSince>=2500) await openRolloverProject(false);
@@ -5123,11 +5220,11 @@
       }
       if (getScopeKeyForLocation()!==scope || location.pathname!==path || state.running || state.storageFault
         || normalizeText(getComposerText()) || hasBusyEvidence() || getActiveDictationControl() || getTranscriptionIndicator()) return;
-      if (isDraftScope(scope) && ((state.newConversationMessage && state.newConversationMessage!==source.newConversationMessage) || (state.autoStopEnabled && source.autoStopEnabled!==true) || state.pausedReason==="condition-met")) {
+      if (isDraftScope(scope) && ((state.newConversationMessage && state.newConversationMessage!==source.newConversationMessage) || (state.autoStopEnabled && source.autoStopEnabled!==true) || (state.useCurrentModel && source.useCurrentModel!==true) || state.pausedReason==="condition-met")) {
         blockRollover("target-settings-conflict");return;
       }
       const verifiedBlankAllocated=canRecoverBlankRolloverRoute(stored,path,state.rolloverNavigationAt) && state.rolloverBlankPath===path
-        && Date.now()-state.rolloverBlankSince>=2500 && !state.queue.length && !state.queueStartAt && !state.newConversationMessage && !state.autoStopEnabled && state.pausedReason!=="condition-met" && !state.scheduleItems.length;
+        && Date.now()-state.rolloverBlankSince>=2500 && !state.queue.length && !state.queueStartAt && !state.newConversationMessage && !state.autoStopEnabled && !state.useCurrentModel && state.pausedReason!=="condition-met" && !state.scheduleItems.length;
       if (!manual && (!(canFallbackToProject(stored,path) || verifiedBlankAllocated) || !rolloverDraftReady())) return;
       if (manual && !returnToSource && isVerifiedProjectDraft(path,stored.project) && rolloverDraftReady()) {
         const refreshed={...stored,createdAt:Date.now(),navigationIntent:true,fallbackAt:0};
@@ -5263,7 +5360,7 @@
         version: (firefoxApi || chromeApi)?.runtime?.getManifest?.().version || "unknown",
         trigger, reason: reason || "unknown", phase: phase || "unknown",
         waitMs: state.queueWaitSince ? Date.now() - state.queueWaitSince : 0,
-        queue: { count: state.queue.length, autoStopEnabled: state.autoStopEnabled===true, remainingSends: queueRemainingSends(state.queue)===Infinity?"unlimited":queueRemainingSends(state.queue), running: state.running, pausedReason: state.pausedReason,
+        queue: { count: state.queue.length, autoStopEnabled: state.autoStopEnabled===true, useCurrentModel:state.useCurrentModel===true, remainingSends: queueRemainingSends(state.queue)===Infinity?"unlimited":queueRemainingSends(state.queue), running: state.running, pausedReason: state.pausedReason,
           startScheduled: state.queueStartAt > 0, startPending: queueStartPending(),
           status: state.queue[0]?.status || "", failureCode: safeFailureCode(state.lastFailureCode), scheduled: state.scheduledSendActive,
           scopeMatches: state.scopeKey === getScopeKeyForLocation(), scopeSwitching:state.scopeSwitching,
@@ -6618,7 +6715,8 @@
     if (!state.initialized || state.running || state.runPromise || state.userStopped || state.pausedReason!=="error"
       || state.storageFault || state.scopeSwitching || state.queueStartEditing || state.rolloverRecovering
       || state.rolloverId || state.rolloverJournal?.id || state.scheduledSendActive
-      || (!preparedSubmissionAccepted(head)&&!matchingAcceptedHandoff(head)&&!canRecoverPreparedTimeout(state)&&!canRecoverAcceptedMigration(state))) return;
+      || (!preparedSubmissionAccepted(head)&&!matchingAcceptedHandoff(head)&&!canRecoverPreparedTimeout(state)&&!canRecoverAcceptedMigration(state)
+        && !(canResumeReasoningPause(state)&&(state.useCurrentModel?currentModelReady():reasoningEffortStatus()==="high")))) return;
     const scope=state.scopeKey;
     if (scope!==getScopeKeyForLocation()) return;
     if (state.lastLeaseAttemptScope===scope&&state.lastLeaseAttempt?.ok===false&&Date.now()-state.lastLeaseAttempt.atMs<5000) return;
@@ -6642,7 +6740,8 @@
         item.status="awaiting-response";
         item.submission.prepared=false;
         rememberRolloverAcceptance(item);
-      } else if (!canRecoverPreparedTimeout(state)&&!canRecoverAcceptedMigration(state)) return;
+      } else if (!canRecoverPreparedTimeout(state)&&!canRecoverAcceptedMigration(state)
+        && !(canResumeReasoningPause(state)&&(state.useCurrentModel?currentModelReady():reasoningEffortStatus()==="high"))) return;
       // Keep the original receipt and repeats. A recovered accepted migration
       // resumes waiting for the existing response, never replays the prompt.
       state.pausedReason="";

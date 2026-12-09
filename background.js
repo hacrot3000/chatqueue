@@ -225,8 +225,9 @@
         const source=stored[sourceKey],destination=stored[targetKey];
         if (!source||source.scopeKey!==fromScopeKey||JSON.stringify(source.queue)!==JSON.stringify(snapshot.queue)
           ||source.newConversationMessage!==snapshot.newConversationMessage||source.queueStartAt!==snapshot.queueStartAt
-           ||(source.autoStopEnabled===true)!==(snapshot.autoStopEnabled===true)) return {ok:false,reason:"invalid-context"};
-        if (destination&&(destination.queue?.length||destination.newConversationMessage||destination.autoStopEnabled===true||destination.pausedReason==="condition-met"||destination.queueStartAt||destination.rolloverId||destination.rolloverDraft?.id)) return {ok:false,reason:"target-owned"};
+           ||(source.autoStopEnabled===true)!==(snapshot.autoStopEnabled===true)
+           ||(source.useCurrentModel===true)!==(snapshot.useCurrentModel===true)) return {ok:false,reason:"invalid-context"};
+        if (destination&&(destination.queue?.length||destination.newConversationMessage||destination.autoStopEnabled===true||destination.useCurrentModel===true||destination.pausedReason==="condition-met"||destination.queueStartAt||destination.rolloverId||destination.rolloverDraft?.id)) return {ok:false,reason:"target-owned"};
         queueMove={[sourceKey]:null,[targetKey]:snapshot};
       }
       const expiresAt = now + QUEUE_LEASE_TTL_MS;
@@ -1249,7 +1250,7 @@
         if (!Number.isInteger(tab?.id) || tab.id===tabId) throw new Error("tab");
         const nextKey="cqs_rollover_tab_v1:"+tab.id;
         const target=await storageGet(key("draft-tab:"+tab.id));
-        if ((await storageGet(nextKey))?.id || target?.queue?.length || target?.rolloverId || target?.rolloverDraft?.id || target?.queueStartAt || target?.newConversationMessage || target?.autoStopEnabled===true || target?.pausedReason==="condition-met") throw new Error("occupied");
+        if ((await storageGet(nextKey))?.id || target?.queue?.length || target?.rolloverId || target?.rolloverDraft?.id || target?.queueStartAt || target?.newConversationMessage || target?.autoStopEnabled===true || target?.useCurrentModel===true || target?.pausedReason==="condition-met") throw new Error("occupied");
         // Journal committed before exposing the project. Original draft
         // remains intact and stopped, not merged with the continuation.
         const updates={[nextKey]:{...journal,createdAt:Date.now(),fallbackAt:0,cleanProjectRoute:true,cleanTabAttempted:true},[journalKey]:null};

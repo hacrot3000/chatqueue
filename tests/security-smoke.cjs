@@ -585,6 +585,24 @@ async function runChecks(read, URLCtor = URL) {
   const effortContext={captureQueueDiagnostic:(...args)=>effortReports.push(args),console:{warn:()=>{}},state:effortState,location:{get pathname(){return effortPath;}},getScopeKeyForLocation:()=>effortPath,document:{querySelectorAll:()=>effortOpen?[effortMenu]:[],querySelector:()=>null},getComposerInput:()=>({closest:()=>effortRoot}),getComposerRoot:()=>effortRoot,isVisible:()=>true,isCqsUi:()=>false,isDisabled:n=>n===effortPicker&&effortDisabled,isWorkComposer:()=>false,getTurnIdentity:()=>"user:fixture",getLatestUserTurn:()=>({}),normalizeText:v=>String(v||"").replace(/\s+/g," ").trim(),getComposerText:()=>effortDraft,getNativeStopButton:()=>false,getStreamingIndicator:()=>false,getActiveWorkIndicator:()=>effortBusy,getActiveDictationControl:()=>false,getTranscriptionIndicator:()=>false,findConversationLimitNotice:()=>false,PointerEvent:class{constructor(type,init){this.type=type;Object.assign(this,init);}},KeyboardEvent:class{constructor(type,init){this.type=type;Object.assign(this,init);}},Date:{now:()=>effortNow},wait:async ms=>{effortNow+=ms}};
   const effortFn=new Function(...Object.keys(effortContext),effortSource+";return {ensureHighReasoningEffort,reasoningReady,findHighReasoningOption,reasoningEffortStatus,requireHighReasoningEffort,reasoningPreference,effortDebugHtml,readReasoningSlider};")(...Object.values(effortContext));
   check("native High only, never Extra High",effortFn.findHighReasoningOption(effortMenu)===highOption);
+  {
+  const modelList=rows=>({matches:s=>s==="[data-model-picker-list='true']",querySelectorAll:()=>rows,getAttribute:()=>null,isConnected:true});
+  const radio=label=>({...option(label),matches:s=>s==="[role='menuitemradio']"});
+  const highRadio=radio("Thinking (High)"),unknownRadio=radio("GPT-6.2 Thinking"),mediumRadio=radio("Medium"),extraRadio=radio("Extra High");
+  let lists=[modelList([unknownRadio,highRadio,extraRadio])];
+  const savedMenuQuery=effortMenu.querySelectorAll;
+  effortMenu.querySelectorAll=s=>s==="[data-model-picker-list='true']"?lists:[unknownRadio,highRadio,extraRadio];
+  check("new model-picker recognizes explicit High radio only",effortFn.findHighReasoningOption(effortMenu)===highRadio);
+  lists=[modelList([mediumRadio,unknownRadio,extraRadio])];
+  check("new picker never guesses model radio by position",!effortFn.findHighReasoningOption(effortMenu));
+  lists=[modelList([highRadio,radio("High effort")])];
+  check("ambiguous explicit High choices are blocked",!effortFn.findHighReasoningOption(effortMenu));
+  const hiddenRadio=radio("High");hiddenRadio.getAttribute=k=>k==="aria-hidden"?"true":null;
+  lists=[modelList([hiddenRadio,unknownRadio])];
+  check("hidden High in inactive model-picker view is blocked",!effortFn.findHighReasoningOption(effortMenu));
+  effortMenu.querySelectorAll=savedMenuQuery;
+  }
+
   check("Medium is changed to High through native menu and verified",await effortFn.ensureHighReasoningEffort()&&effortClick===1&&effortFn.reasoningReady());
   check("already High does not open the menu",await effortFn.ensureHighReasoningEffort()&&effortClick===1&&!effortOpen);
   effort="medium";effortBusy=true;check("active work prevents reasoning selection",!await effortFn.ensureHighReasoningEffort()&&effortClick===1);effortBusy=false;
@@ -621,6 +639,17 @@ async function runChecks(read, URLCtor = URL) {
   check("effort capture excludes composer input",effortFn.effortDebugHtml(debugInput).html==="<redacted-element/>");
   check("effort failure embedded in standard diagnostics",content.includes("reasoningSelectionFailure:reasoningPreference.lastFailure"));
   check("queued and scheduled sends verify High before final native click",content.includes("await requireHighReasoningEffort();")&&content.includes('if (!reasoningReady()) throw new Error("High reasoning effort'));
+  {
+  Object.assign(effortState,{useCurrentModel:true,running:true,scopeKey:effortPath,activeRunScope:effortPath});
+  effort="medium";effortOpen=false;const clicksBeforePolicy=effortClick;
+  check("explicit current-model policy preserves selected model",await effortFn.ensureHighReasoningEffort()&&effortFn.reasoningReady()&&effortClick===clicksBeforePolicy);
+  effortOpen=true;check("current model policy blocks an open native picker",!effortFn.reasoningReady()&&!await effortFn.ensureHighReasoningEffort());effortOpen=false;
+  effortState.scheduledSendActive=true;check("scheduled send retains strict High",!effortFn.reasoningReady());effortState.scheduledSendActive=false;
+  effortState.activeRunScope="foreign";check("other conversation cannot inherit live model exception",!effortFn.reasoningReady());
+  effortState.activeRunScope=effortPath;effortState.useCurrentModel=false;check("Require High restores strict check",!effortFn.reasoningReady());
+  Object.assign(effortState,{running:false,scopeKey:"",activeRunScope:""});
+  }
+
 
   // Regression fixture from nl.json: visible menuitem row, power-slider
   // root, three selected-dot spans, invisible ARIA thumb, no High text.
