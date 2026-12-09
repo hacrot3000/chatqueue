@@ -1056,6 +1056,19 @@ async function runChecks(read, URLCtor = URL) {
     mount.setDrawerOpen(false);check("top launcher remains available for an empty queue",control.hidden===false);
     check("scheduled editor and rows share Automation page",content.includes('querySelector("[data-cqs-schedule-editor]").appendChild(panel)')&&content.includes("scheduledList.appendChild(card)")&&content.includes("state.scheduleEditorScope!==state.scopeKey"));
     check("fixed drawer and reduced motion",load("content.css").includes("width:clamp(420px,43vw,660px)")&&load("content.css").includes("cqs-tab-in")&&load("content.css").includes("prefers-reduced-motion:reduce"));
+  {
+    const copied=[],notices=[];
+    let denied=false;
+    const copy=new Function("navigator","showToast",extract(content,"  async function copyRolloverMessage(","  async function onCqsClick(")+";return copyRolloverMessage;")({clipboard:{writeText:async value=>{if(denied)throw Error("denied");copied.push(value);}}},message=>notices.push(message));
+    const input={value:"  unsaved\nStart message\n",readOnly:true,disabled:true};
+    const manager={querySelector:s=>s==="[data-cqs-rollover-message]"?input:null};
+    check("Start Copy preserves exact unsaved multiline text even when read-only",await copy(manager)&&copied[0]===input.value&&notices.at(-1).includes("copied"));
+    input.value="";
+    check("empty Start message does not replace clipboard",!await copy(manager)&&copied.length===1);
+    denied=true;input.value="not copied";
+    check("Start Copy reports clipboard rejection honestly",!await copy(manager)&&copied.length===1&&notices.at(-1).includes("did not allow"));
+    check("Start Copy action is available before rollover mutation locks",content.includes('data-cqs-action="copy-rollover-message"')&&content.indexOf('if (action==="copy-rollover-message")')<content.indexOf('if ((state.rolloverId || state.rolloverRecovering) && !['));
+  }
     check("existing queue action bindings preserved",["continue","stop","clear","add-current","save-rollover-message","toggle-auto-stop","export-diagnostic","copy-auto-stop-instruction","recover-rollover","return-rollover-source"].every(action=>content.includes('data-cqs-action="'+action+'"')));
   }
 

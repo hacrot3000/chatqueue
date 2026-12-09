@@ -2989,6 +2989,7 @@
           </label>
           <div class="cqs-queue-start-buttons">
             <button type="button" data-cqs-action="save-rollover-message">${tr("儲存", "Save")}</button>
+            <button type="button" data-cqs-action="copy-rollover-message">${tr("複製", "Copy")}</button>
             <button type="button" data-cqs-action="cancel-rollover" hidden>${tr("取消轉移", "Cancel transfer")}</button>
             <button type="button" data-cqs-action="recover-rollover" hidden>Recover queue</button>
             <button type="button" data-cqs-action="return-rollover-source" hidden>Original chat</button>
@@ -3856,6 +3857,21 @@
     }
   }
 
+  // Read the displayed editor, not the saved/effective handoff. Copy must
+  // remain available even while a preserved Start message is read-only.
+  async function copyRolloverMessage(manager) {
+    const input=manager?.querySelector("[data-cqs-rollover-message]");
+    if(!input || !input.value) {showToast("There is no Start message to copy.");return false;}
+    try {
+      await navigator.clipboard.writeText(input.value);
+      showToast("Start message copied to clipboard.");
+      return true;
+    } catch (_) {
+      showToast("The browser did not allow copying the Start message.");
+      return false;
+    }
+  }
+
   async function onCqsClick(event) {
     if (!event.isTrusted) return;
     const actionEl = event.target.closest("[data-cqs-action]");
@@ -3873,6 +3889,10 @@
     if(action==="add-schedule") {await openSchedulePanel();return;}
     if (action==="toggle-auto-stop") {
       await changeAutoStopSetting(state.autoStopEnabled!==true);
+      return;
+    }
+    if (action==="copy-rollover-message") {
+      await copyRolloverMessage(actionEl.closest("#cqs-manager"));
       return;
     }
     if (action==="copy-auto-stop-instruction") {

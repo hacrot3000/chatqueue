@@ -5,7 +5,7 @@
 
 **A local-first Firefox extension for sequential prompts, repeated tasks, scheduled queues, and conversation handoff on ChatGPT.**
 
-**Version 0.9.64 · Manifest V3 · Desktop-first · English / Chinese UI**
+**Version 0.9.65 · Manifest V3 · Desktop-first · English / Chinese UI**
 
 [GitHub repository](https://github.com/hacrot3000/chatqueue/) · [Screenshots](#screenshots) · [Installation](#installation) · [Quick start](#quick-start) · [Automatic conversation handoff](#automatic-conversation-handoff) · [Privacy and security](#privacy-and-security) · [Troubleshooting](#troubleshooting)
 </div>
@@ -414,3 +414,6 @@ When a confirmed queued prompt belongs to the current terminal Chat turn, the co
 ### Model picker compatibility (0.9.64)
 
 ChatQueue recognizes the new native model-picker radio list and explicitly labeled High effort options, as well as previous High menus and sliders. It does not infer High from an unlabeled model, row position, or checked radio. If the new interface does not expose High, select your preferred model in ChatGPT, then open Automation → Model selection → Use current model and confirm. This queue and its automatic continuation chats use the native selection instead of forcing High. Require High restores the default policy. Change the policy while the queue is idle and no uncertain or submitted head exists. One-time scheduled messages still require High. A preserved reasoning-selection error automatically resumes if its pre-send state remains safe and High is verified or the current-model policy is enabled. Diagnostic exports record only allowlisted model/effort labels and structural menu evidence, not arbitrary text.
+
+
+In the Rollover tab, click **Copy** next to **Save** to copy the entire current Start new conversation messages editor to the clipboard, including unsaved changes. Copy does not save or modify the queue and does not append the Auto Stop instruction.
