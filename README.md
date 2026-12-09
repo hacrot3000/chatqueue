@@ -5,7 +5,7 @@
 
 **A local-first Firefox extension for sequential prompts, repeated tasks, scheduled queues, and conversation handoff on ChatGPT.**
 
-**Version 0.9.61 · Manifest V3 · Desktop-first · English / Chinese UI**
+**Version 0.9.63 · Manifest V3 · Desktop-first · English / Chinese UI**
 
 [GitHub repository](https://github.com/hacrot3000/chatqueue/) · [Screenshots](#screenshots) · [Installation](#installation) · [Quick start](#quick-start) · [Automatic conversation handoff](#automatic-conversation-handoff) · [Privacy and security](#privacy-and-security) · [Troubleshooting](#troubleshooting)
 </div>
@@ -404,3 +404,8 @@ No additional permission or external service is required. One-time scheduled sen
 ## Queue Manager redesign
 
 The unified right-side Queue Manager contains Queue, Rollover, Automation and Tools. See [QUEUE_MANAGER_UI_PLAN.md](QUEUE_MANAGER_UI_PLAN.md) for the per-control specification, implementation progress and remaining acceptance tests.
+
+
+### Recovery when ChatGPT accepts a prompt but returns no response (0.9.63)
+
+When a confirmed queued prompt belongs to the current terminal Chat turn, the composer is idle and no native Retry or final response exists, ChatQueue observes this condition for 60 seconds before refreshing the same conversation. A second refresh requires another 180 seconds. The per-submission budget is saved under the queue lease before navigation, and the accepted receipt and repeat count are retained. If the two refreshes do not restore a response, the queue continues watching for native Retry or completion; it does not blindly resend the accepted prompt. Work mode, active generation, unsent drafts, attachment previews, dialogs, navigation, and manual Stop block refresh. This is not a global queue timeout.

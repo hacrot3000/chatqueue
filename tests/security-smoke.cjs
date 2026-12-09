@@ -6,6 +6,17 @@ async function runChecks(read, URLCtor = URL) {
   const js = ["background.js","content.js","export/conversation-api.js","export/recent-files.js","export/direct-download.js","export/archive-export.js","export/conversation-export.js","export/handoff-prompt.js","export/custom-prompts.js","export/markdown-converter.js","export/zip-writer.js","i18n.js","queue-settings.js","popup/popup.js"];
   for (const path of js) { new Function(load(path)); check("syntax " + path, true); }
   const bg = load("background.js"), content = load("content.js"), capi = load("export/conversation-api.js");
+  const missingSource=extract(content,"  function missingResponseRecoveryEvidence(","  async function waitForResponseFinished(");
+  const recoveryDecision=new Function(missingSource+";return missingResponseRecoveryDecision;")();
+  const ev={scope:"conversation:fixture",path:"/c/fixture",key:"user:id:fixture:4:abc"};
+  const observed={...ev,since:1000,ticks:4};
+  check("missing response requires a stable exact receipt",recoveryDecision(null,ev,{},61000)==="observe"&&recoveryDecision(observed,{...ev,key:"different"},{},61000)==="observe"&&recoveryDecision(observed,null,{},61000)==="reset");
+  check("slow response recovery does not trigger immediately",recoveryDecision(observed,ev,{},60999)==="wait"&&recoveryDecision({...observed,ticks:2},ev,{},61000)==="wait");
+  check("first refresh after sixty seconds of terminal idle evidence",recoveryDecision(observed,ev,{},61000)==="reload");
+  check("second refresh requires three minutes and durable cooldown",recoveryDecision(observed,ev,{missingResponseReloads:1,missingResponseReloadAt:61000},240999)==="wait"&&recoveryDecision(observed,ev,{missingResponseReloads:1,missingResponseReloadAt:61000},241000)==="reload");
+  check("two refreshes exhaust budget without replay",recoveryDecision(observed,ev,{missingResponseReloads:2},999999)==="exhausted"&&!missingSource.includes(".click(")&&!missingSource.includes("consumeCompletedRepeat("));
+  check("recovery persists receipt before reload",missingSource.indexOf("await storageSet(state,evidence.scope)")<missingSource.indexOf("location.reload()")&&missingSource.includes("if(!same()) return false;"));
+
   const chromeChunks=new Function(extract(bg,"  function* archiveChunkMessages(","  function registerArchiveDownloadPort(")+";return archiveChunkMessages;")();
   const binary=Uint8Array.from({length:150123},(_,i)=>i%256).buffer;
   const jsonChunks=JSON.parse(JSON.stringify([...chromeChunks(binary,0,true)]));

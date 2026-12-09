@@ -517,6 +517,8 @@
               submittedAt: Number(submission.submittedAt) || 0,
               path: String(submission.path || ""),
               prepared: submission.prepared === true,
+              missingResponseReloads: Number.isInteger(submission.missingResponseReloads) ? Math.max(0,Math.min(2,submission.missingResponseReloads)) : 0,
+              missingResponseReloadAt: Number(submission.missingResponseReloadAt) || 0,
             }
           : null,
       })),
@@ -5274,7 +5276,8 @@
           handoffBindingMatches:state.rolloverDraft?.binding?rolloverTargetPromptMatches(state,state.rolloverDraft,state.queue[0]):null,
            autoStopEditBlock:autoStopEditBlock(),
           acceptedReceiptPresent:Boolean(state.queue[0]?.submission?.acceptedUserKey),
-          acceptedReceiptRouteMatches:Boolean(state.queue[0]?.submission&&draftSubmissionRouteMatches(state.queue[0].submission)),
+          acceptedReceiptRouteMatches:Boolean(state.queue[0]?.submission&&(state.queue[0].submission.scopeKey===getScopeKeyForLocation()&&state.queue[0].submission.path===location.pathname||draftSubmissionRouteMatches(state.queue[0].submission))),
+          missingResponseReloads:Number(state.queue[0]?.submission?.missingResponseReloads)||0,
           hasLease: Boolean(state.leaseToken),
           leaseFailure: state.leaseFailure ? normalizeLeaseFailure(state.leaseFailure) : "",
           lastLeaseAttempt:state.lastLeaseAttemptScope===state.scopeKey?state.lastLeaseAttempt:null,
@@ -5915,11 +5918,66 @@
     }
   }
 
+  // A missing response is not a failed submission. Reload the confirmed
+  // conversation only, never replay a prompt or retire its repetition.
+  function missingResponseRecoveryEvidence(submission) {
+    const head=state.queue[0],scope=state.scopeKey;
+    if (!submission?.acceptedUserKey || head?.submission!==submission || head.status!=="awaiting-response"
+      || !isConversationScope(scope) || !nativeRetryOwnsQueue({userKey:submission.acceptedUserKey})
+      || state.rolloverJournal?.id || state.leaseTransferInFlight || state.queueStartEditing
+      || state.scheduledSendActive || state.queueMessageEditor || state.schedulePanelOpen
+      || state.dictationFinalizing || !isConversationViewCurrent() || document.readyState!=="complete"
+      || navigator.onLine===false || manualPasteBlocksComposer() || isWorkComposer(getComposerInput())
+      || getComposerWaitReason() || findConversationLimitNotice() || findErrorRetryButton()
+      || getLatestConversationRole()!=="user" || getCurrentWorkCompletion()
+      || acceptedSubmissionKey(head)!==submission.acceptedUserKey) return null;
+    // A stable native terminal turn with the exact accepted user message
+    // and no final response is required. Never reload a running Work task,
+    // a merely slow response, or a page with an unrelated active dialog.
+    const user=getLatestUserTurn(),owner=user?.closest("[data-talvt-turn-state]");
+    const transcript=owner?.closest("[data-rail-chat-transcript]");
+    if(!owner || !transcript || !/^(?:complete|failed|error|interrupted)$/.test(owner.getAttribute("data-talvt-turn-state")||"")
+      || [...transcript.querySelectorAll("[data-talvt-turn-state]")].filter(n=>isVisible(n)&&!isCqsUi(n)).at(-1)!==owner
+      || [...owner.querySelectorAll("[data-final-response][data-chatgpt-assistant-response]")].some(n=>isVisible(n)&&!isCqsUi(n))
+      || [...document.querySelectorAll("[role='dialog'],[role='alertdialog'],[aria-modal='true']")].some(n=>isVisible(n)&&!isCqsUi(n))) return null;
+    return {scope,path:location.pathname,key:submission.acceptedUserKey};
+  }
+
+  function missingResponseRecoveryDecision(observation,evidence,submission,now) {
+    if(!evidence) return "reset";
+    if(!observation || observation.scope!==evidence.scope || observation.path!==evidence.path || observation.key!==evidence.key) return "observe";
+    const attempts=Number.isInteger(submission.missingResponseReloads)?Math.max(0,Math.min(2,submission.missingResponseReloads)):0;
+    if(attempts>=2) return "exhausted";
+    const delay=attempts===0?60000:180000;
+    if(observation.ticks<3 || now-observation.since<delay || (attempts>0 && now-(Number(submission.missingResponseReloadAt)||0)<delay)) return "wait";
+    return "reload";
+  }
+
+  async function recoverMissingResponse(submission,observation) {
+    const evidence=missingResponseRecoveryEvidence(submission);
+    if(!evidence) return false;
+    await ensureQueueLeaseBeforeSend(evidence.scope);
+    const same=()=>{const current=missingResponseRecoveryEvidence(submission);return current && current.scope===evidence.scope && current.path===evidence.path && current.key===evidence.key;};
+    if(!same() || missingResponseRecoveryDecision(observation,evidence,submission,Date.now())!=="reload") return false;
+    submission.missingResponseReloads=(Number(submission.missingResponseReloads)||0)+1;
+    submission.missingResponseReloadAt=Date.now();
+    if(!(await storageSet(state,evidence.scope))) throw new Error("Extension storage unavailable; response recovery blocked");
+    // The receipt and refresh budget are durable before navigation. Any
+    // newly arrived response, user Stop, draft or scope change cancels it.
+    if(!same()) return false;
+    captureQueueDiagnostic("missing-response-reload","assistant-response-missing","after-send");
+    showToast("ChatGPT response missing: refreshing this conversation ("+submission.missingResponseReloads+"/2). Queue preserved.",{duration:5000});
+    location.reload();
+    return true;
+  }
+
   async function waitForResponseFinished(submission, timeoutMs = Infinity) {
     const start = Date.now();
     let stableIdleTicks = 0;
     let assistantProgressSeen = false;
     let lastSignature = getLastAssistantSignature();
+    let missingObservation=null;
+    let missingExhaustedNotified=false;
 
     while (Date.now() - start < timeoutMs) {
       if (state.activeRunScope && getScopeKeyForLocation() !== state.activeRunScope) {
@@ -5964,6 +6022,24 @@
         if (autoRetry.exhausted) throw new Error("Native response Retry exhausted; submitted message preserved.");
       }
       reportQueueWait(reason || (!assistantProgressSeen ? "assistant-progress-not-observed" : !getAssistantCompletionControl() ? "completion-control-missing" : ""), "after-send");
+      const missing=reason==="assistant-response-missing"?missingResponseRecoveryEvidence(submission):null;
+      const recovery=missingResponseRecoveryDecision(missingObservation,missing,submission,Date.now());
+      if(recovery==="reset") missingObservation=null;
+      else if(recovery==="observe") missingObservation={...missing,since:Date.now(),ticks:1};
+      else {
+        missingObservation.ticks++;
+        if(recovery==="reload") {
+          if(await recoverMissingResponse(submission,missingObservation)) {
+            missingObservation=null;
+            await wait(1000);
+            continue;
+          }
+        } else if(recovery==="exhausted" && !missingExhaustedNotified) {
+          missingExhaustedNotified=true;
+          captureQueueDiagnostic("missing-response-recovery-exhausted","assistant-response-missing","after-send");
+          showToast("ChatGPT still has no response after two refreshes. Queue is preserved and watching for a response or native Retry.",{duration:8000});
+        }
+      }
       if (assistantProgressSeen && !reason && getAssistantCompletionControl()) {
         stableIdleTicks += 1;
         if (stableIdleTicks >= 3) {
