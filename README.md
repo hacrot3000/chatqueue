@@ -5,7 +5,7 @@
 
 **A local-first Firefox extension for sequential prompts, repeated tasks, scheduled queues, and conversation handoff on ChatGPT.**
 
-**Version 0.9.67 · Manifest V3 · Desktop-first · English / Chinese UI**
+**Version 0.9.68 · Manifest V3 · Desktop-first · English / Chinese UI**
 
 [GitHub repository](https://github.com/hacrot3000/chatqueue/) · [Screenshots](#screenshots) · [Installation](#installation) · [Quick start](#quick-start) · [Automatic conversation handoff](#automatic-conversation-handoff) · [Privacy and security](#privacy-and-security) · [Troubleshooting](#troubleshooting)
 </div>
@@ -427,3 +427,8 @@ When Require High is enabled and the verified empty continuation chat cannot sel
 ### Terminal context-limit recovery (0.9.67)
 
 A verified native maximum-length warning ends the response monitor without marking an unfinished response successful. A pending continuation journal can retry its verified clean-project route even when ChatGPT removes the Start new chat button. Idle or error-paused queues with remaining work are rechecked on the periodic tick and on tab wake, while explicit Stop, Auto Stop, future schedules, active work and unrelated drafts remain protected. The same atomic storage transaction that moves the queue records a source-side transfer receipt. A source with only an ambiguous retained attempt cannot start a duplicate continuation. The old chat reports transferred item counts rather than implying it is still waiting. Empty source queues cannot create a fresh Start message from stale journals. Older installations may not have a transfer receipt; a diagnostic with zero local rows is not evidence that the queue was deleted or transferred to a particular destination.
+
+
+### Context limit during bootstrap execution (0.9.68)
+
+If the accepted two-step execution prompt (`hãy thực hiện`) itself reaches the native conversation length limit, the source may authorize a fresh rollover only when the exact execution receipt belongs to that conversation, the original acknowledgement receipt is present, and ordinary unsent queue rows remain. The durable journal binds the interrupted execution ID and receipts. The old execution remains uncertain in the source; the destination receives a fresh Start message and ordinary remaining rows, not an additional copy of the old execution. Auto Stop still wins if the execution has a verified completed response with the marker. The same rules apply to periodic recovery, Retry, clean-tab fallback and reload. Unaccepted or mismatched handoffs, the record-only acknowledgement phase, and multiple handoff rows remain blocked to prevent recursive replay.

@@ -1223,6 +1223,32 @@
     });
   }
 
+  // An already accepted execution step is NOT a new pending handoff.
+  // Only the exact one-shot bootstrap execution with an original ack receipt
+  // and remaining ordinary work may be superseded at a native context limit.
+  // Keep this pure validation identical in content and background.
+  function interruptedExecutionReceipt(value) {
+    const head=value?.queue?.[0], sent=head?.submission, ack=head?.bootstrapReceipt;
+    if(!head || head.kind!=="rollover" || head.bootstrapPhase!=="execute"
+      || head.text!=="hãy thực hiện" || !head.id || !["awaiting-response","uncertain"].includes(head.status)
+      || !sent || sent.prepared===true || !ack || !value.scopeKey?.startsWith("conversation:")
+      || sent.scopeKey!==value.scopeKey || ack.scope!==value.scopeKey || !sent.path || ack.path!==sent.path
+      || !/^user:(?:id|virtual):/.test(sent.acceptedUserKey||"")
+      || !/^user:(?:id|virtual):/.test(ack.userKey||"") || ack.userKey===sent.acceptedUserKey
+      || value.rolloverDraft?.id || value.rolloverTransfer?.id
+      || value.queue.length<2 || value.queue.slice(1).some(item=>item.kind==="rollover" || !["pending","waiting"].includes(item.status) || item.submission)) return null;
+    return {id:head.id,scope:value.scopeKey,path:sent.path,userKey:sent.acceptedUserKey,ackKey:ack.userKey};
+  }
+
+  function rolloverSourceHandoffAllowed(value,journal) {
+    const proof=journal?.interruptedExecution;
+    if(!Array.isArray(value?.queue)) return false;
+    if(!value.queue.some(item=>item.kind==="rollover")) return !proof;
+    const receipt=interruptedExecutionReceipt(value);
+    return Boolean(receipt && proof && journal.scope===receipt.scope && journal.sourcePath===receipt.path
+      && ["id","scope","path","userKey","ackKey"].every(key=>proof[key]===receipt[key]));
+  }
+
   function openRolloverCleanTab(message,sender) {
     return withQueueLeaseMutation(async()=>{
       const tabId=senderTabId(sender),origin=trustedChatOrigin(sender?.url||sender?.tab?.url||"");
@@ -1239,7 +1265,7 @@
       const key=scope=>"cqs_queue_sender_state_v5:"+encodeURIComponent(scope);
       const source=await storageGet(key(journal.scope));
       if (!source || source.scopeKey!==journal.scope || (journal.binding && (journal.binding.scope!==journal.scope || journal.binding.raw!==source.newConversationMessage || journal.binding.autoStopEnabled!==(source.autoStopEnabled===true))) || source.rolloverId!==journal.id || source.pausedReason!=="error" || (standalone&&source.standaloneRolloverConfirmed!==true) || !String(source.newConversationMessage||"").trim()
-        || !Array.isArray(source.queue) || !source.queue.length || source.queue.some(item=>item.kind==="rollover")
+        || !Array.isArray(source.queue) || !source.queue.length || !rolloverSourceHandoffAllowed(source,journal)
         || (source.rolloverTransfer?.id && !source.queue.some(item=>!["sending","uncertain","awaiting-response"].includes(item.status)
           || item.repeatRemaining==="unlimited" || Number.isSafeInteger(item.repeatRemaining)&&item.repeatRemaining>1))) return {ok:false,reason:"source-plan-invalid"};
       const oldDraft="draft-tab:"+tabId;

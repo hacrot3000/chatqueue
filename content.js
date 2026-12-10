@@ -4525,6 +4525,32 @@
     });
   }
 
+  // An already accepted execution step is NOT a new pending handoff.
+  // Only the exact one-shot bootstrap execution with an original ack receipt
+  // and remaining ordinary work may be superseded at a native context limit.
+  // Keep this pure validation identical in content and background.
+  function interruptedExecutionReceipt(value) {
+    const head=value?.queue?.[0], sent=head?.submission, ack=head?.bootstrapReceipt;
+    if(!head || head.kind!=="rollover" || head.bootstrapPhase!=="execute"
+      || head.text!=="hãy thực hiện" || !head.id || !["awaiting-response","uncertain"].includes(head.status)
+      || !sent || sent.prepared===true || !ack || !value.scopeKey?.startsWith("conversation:")
+      || sent.scopeKey!==value.scopeKey || ack.scope!==value.scopeKey || !sent.path || ack.path!==sent.path
+      || !/^user:(?:id|virtual):/.test(sent.acceptedUserKey||"")
+      || !/^user:(?:id|virtual):/.test(ack.userKey||"") || ack.userKey===sent.acceptedUserKey
+      || value.rolloverDraft?.id || value.rolloverTransfer?.id
+      || value.queue.length<2 || value.queue.slice(1).some(item=>item.kind==="rollover" || !["pending","waiting"].includes(item.status) || item.submission)) return null;
+    return {id:head.id,scope:value.scopeKey,path:sent.path,userKey:sent.acceptedUserKey,ackKey:ack.userKey};
+  }
+
+  function rolloverSourceHandoffAllowed(value,journal) {
+    const proof=journal?.interruptedExecution;
+    if(!Array.isArray(value?.queue)) return false;
+    if(!value.queue.some(item=>item.kind==="rollover")) return !proof;
+    const receipt=interruptedExecutionReceipt(value);
+    return Boolean(receipt && proof && journal.scope===receipt.scope && journal.sourcePath===receipt.path
+      && ["id","scope","path","userKey","ackKey"].every(key=>proof[key]===receipt[key]));
+  }
+
   // A source may retain ONE ambiguous attempt after a successful transfer.
   // That receipt is not new work and must never generate another handoff.
   function hasUntransferredRolloverWork(value) {
@@ -4538,7 +4564,7 @@
     if(marker && (marker.id!==id || saved.scopeKey!==marker.scope || !rolloverBindingMatches(saved,marker))) return null;
     const text = marker?.binding?.text ?? composeRolloverMessage(saved);
     if (!text || saved.rolloverId !== id || saved.pausedReason !== "error" || !Array.isArray(saved.queue)
-      || !hasUntransferredRolloverWork(saved) || saved.queue.some(item => item.kind === "rollover")) return null;
+      || !hasUntransferredRolloverWork(saved) || !rolloverSourceHandoffAllowed(saved,marker)) return null;
     const retained=[], pending=[];
     for (const item of saved.queue) {
       const remaining=normalizeRepeatRemaining(item.repeatRemaining);
@@ -4581,7 +4607,7 @@
       || journal.createdAt>now+60000
       || !source || source.rolloverId!==journal.id || source.pausedReason!=="error"
       || source.failureCode!=="conversation-length-limit" || !String(source.newConversationMessage||"").trim()
-      || !Array.isArray(source.queue) || source.queue.some(item=>item.kind==="rollover")) return false;
+      || !rolloverSourceHandoffAllowed(source,journal)) return false;
     if (path===journal.sourcePath || /\/c\/[A-Za-z0-9_-]{8,}(?:\/|$)/.test(path)
       || !(path==="/" || isVerifiedProjectDraft(path,journal.project) || sameProject(projectSegment(path),journal.project))) return false;
     const head=source.queue[0];
@@ -4831,7 +4857,12 @@
     if (!hasUntransferredRolloverWork(state)) return blockRollover(state.rolloverTransfer?.id?"already-transferred":"no-pending-queue");
     if (state.abort || state.userStopped || state.storageFault || getScopeKeyForLocation() !== scope) return blockRollover("source-state-changed");
     if (state.rolloverId || state.rolloverJournal?.id) return blockRollover("transfer-already-pending");
-    if (state.queue.some(item => item.kind === "rollover")) return blockRollover("handoff-already-pending");
+    const execution=state.queue.some(item=>item.kind==="rollover")?interruptedExecutionReceipt(state):null;
+    const executionStillVerified=()=>!state.queue.some(item=>item.kind==="rollover")&&!execution
+      || Boolean(execution && execution.scope===scope && execution.path===location.pathname
+        && rolloverSourceHandoffAllowed(state,{scope,sourcePath:location.pathname,interruptedExecution:execution})
+        && isConversationViewCurrent() && acceptedSubmissionKey(state.queue[0])===execution.userKey);
+    if (!executionStillVerified()) return blockRollover("handoff-already-pending");
     if (rolloverSourceBusy(findConversationLimitNotice())) return blockRollover("source-busy");
     if (normalizeText(getComposerText())) return blockRollover("source-draft");
     state.rolloverBlock = "";
@@ -4843,13 +4874,13 @@
     const prior=await storageReadKey(rolloverJournalKey());
     if(state.storageFault || state.scopeKey!==scope || getScopeKeyForLocation()!==scope || state.abort || state.userStopped || state.rolloverId || state.rolloverJournal?.id) return false;
     const currentNotice=findConversationLimitNotice();
-    if(!currentNotice || rolloverSourceBusy(currentNotice) || normalizeText(getComposerText())) return blockRollover("source-state-changed");
+    if(!currentNotice || rolloverSourceBusy(currentNotice) || normalizeText(getComposerText()) || !executionStillVerified()) return blockRollover("source-state-changed");
     if(prior?.id) return blockRollover("transfer-already-pending");
-    const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now(), navigationIntent:true, cleanProjectRoute:true, binding:makeRolloverBinding(state,scope), ...(project==="standalone"?{standaloneConfirmed:true}:{})};
+    const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now(), navigationIntent:true, cleanProjectRoute:true, binding:makeRolloverBinding(state,scope), ...(execution?{interruptedExecution:execution}:{}), ...(project==="standalone"?{standaloneConfirmed:true}:{})};
     state.rolloverId = id;
     if (!(await storageSet(state,scope))) return false;
     const persisted=await storageGet(scope);
-    if(!persisted || persisted.scopeKey!==scope || persisted.rolloverId!==id || !rolloverBindingMatches(persisted,journal)
+    if(!persisted || persisted.scopeKey!==scope || persisted.rolloverId!==id || !rolloverBindingMatches(persisted,journal) || !rolloverSourceHandoffAllowed(persisted,journal)
       || state.scopeKey!==scope || getScopeKeyForLocation()!==scope || state.storageFault || state.abort) {
       state.rolloverId="";await storageSet(state,scope);return blockRollover("source-plan-invalid");
     }
@@ -5208,7 +5239,7 @@
     return Boolean(notice && hasUntransferredRolloverWork(value)
       && !value.userStopped && !["stopped","condition-met"].includes(value.pausedReason)
       && !value.rolloverId && !value.rolloverJournal?.id && !value.queueStartEditing
-      && !value.queue.some(item=>item.kind==="rollover")
+      && (!value.queue.some(item=>item.kind==="rollover") || interruptedExecutionReceipt(value))
       && String(value.newConversationMessage||"").trim()
       && (!value.queueStartAt || value.queueStartAt<=now)
       && now>=(value.rolloverRetryAt||0));
@@ -5478,7 +5509,7 @@
           lastLeaseAttempt:state.lastLeaseAttemptScope===state.scopeKey?state.lastLeaseAttempt:null,
           leaseFailureCount: state.leaseFailureCount, leaseValid: Boolean(state.leaseToken && state.leaseExpiresAt>Date.now()),
           leaseInterrupted: state.leaseInterrupted, leaseRemainingMs: Math.max(0,state.leaseExpiresAt-Date.now()), userStopped: state.userStopped,
-          handoffConfigured: Boolean(state.newConversationMessage.trim()), transferPending: Boolean(state.rolloverId || state.rolloverJournal?.id), transferCommitted:Boolean(state.rolloverTransfer?.id), transferMovedCount:state.rolloverTransfer?.movedCount??null, transferRetainedCount:state.rolloverTransfer?.retainedCount??null, rolloverBlock: state.rolloverBlock },
+          handoffConfigured: Boolean(state.newConversationMessage.trim()), transferPending: Boolean(state.rolloverId || state.rolloverJournal?.id), transferCommitted:Boolean(state.rolloverTransfer?.id), interruptedExecutionEligible:Boolean(interruptedExecutionReceipt(state)), interruptedExecutionAuthorized:Boolean(state.rolloverJournal?.interruptedExecution), transferMovedCount:state.rolloverTransfer?.movedCount??null, transferRetainedCount:state.rolloverTransfer?.retainedCount??null, rolloverBlock: state.rolloverBlock },
         page: { conversation: Boolean(getConversationId()), visibility: document.visibilityState,
           readyState: document.readyState, focused: document.hasFocus() },
         signals: { composer: diagnosticAncestry(input), composerRoot: diagnosticAncestry(root),
@@ -6619,8 +6650,10 @@
   function reconcileLengthLimitedHead() {
     const item=state.queue[0];
     if (!item||!["sending","uncertain","awaiting-response"].includes(item.status)) return;
-    // A length limit must not skip either bootstrap phase.
-    if(item.bootstrapPhase) return;
+    // Acknowledgement is never execution. An execution with a verified
+    // final response can complete normally, including a valid Auto Stop.
+    // Otherwise preserve its accepted receipt for a fresh Start rollover.
+    if(item.bootstrapPhase==="ack") return;
     if (lengthLimitedHeadCompleted(item)) {
       const matched=state.autoStopEnabled===true && autoStopMatchesItem(item);
       if(matched) retireCompletedHandoff(state,item,{submitted:true,completed:true},getScopeKeyForLocation());

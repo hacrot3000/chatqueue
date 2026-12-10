@@ -509,7 +509,7 @@ async function runChecks(read, URLCtor = URL) {
   check("paused length-limit rollover is retried automatically",content.includes('canAutoStartLengthRollover(state,notice)')&&content.includes("state.rolloverRetryAt=Date.now()+10000"));
   {
     const predicates=extract(content,"  function canRetryRolloverNavigation(","  async function checkRolloverRecovery(");
-    const planSource=extract(content,"  function hasUntransferredRolloverWork(","  // Identical handoff-only draft settings");
+    const planSource=extract(content,"  function interruptedExecutionReceipt(","  // Identical handoff-only draft settings");
     const helpers=new Function("normalizeRepeatRemaining","composeRolloverMessage","rolloverBindingMatches",planSource+predicates+";return {hasUntransferredRolloverWork,planRollover,canAutoStartLengthRollover,canRetryRolloverNavigation};")(repeats.normalizeRepeatRemaining,v=>v.newConversationMessage,()=>true);
     const warning={node:{},button:null};
     const scope="conversation:abcdefgh",target="draft-tab:12",journal={id:"test",scope,cleanProjectRoute:true};
@@ -543,6 +543,40 @@ async function runChecks(read, URLCtor = URL) {
     busy=true;tick();check("real activity still keeps response monitor waiting",monitor.active&&monitor.pendingUser);
     busy=false;tick();check("terminal context limit clears stale waiting without completion notification",!monitor.active&&!monitor.pendingUser&&notifications===0);
     check("transfer receipt recorded in atomic source-target commit",content.includes("[getScopedStorageKey(journal.scope)]:plan.source")&&content.includes("[getScopedStorageKey(targetScope)]:plan.target"));
+  }
+  {
+    // nc2.json / nc3.json: accepted bootstrap execute, terminal native
+    // length warning, no active generation, one unlimited ordinary row.
+    const src=extract(content,"  function interruptedExecutionReceipt(","  // Identical handoff-only draft settings");
+    const predicates=extract(content,"  function canRetryRolloverNavigation(","  async function checkRolloverRecovery(");
+    const bgHelpers=extract(bg,"  function interruptedExecutionReceipt(","  function openRolloverCleanTab(");
+    const validator=new Function(bgHelpers+";return rolloverSourceHandoffAllowed;")();
+    const f=new Function("normalizeRepeatRemaining","composeRolloverMessage","rolloverBindingMatches",src+predicates+";return {interruptedExecutionReceipt,rolloverSourceHandoffAllowed,planRollover,canAutoStartLengthRollover,hasUntransferredRolloverWork};")(repeats.normalizeRepeatRemaining,v=>v.newConversationMessage,()=>true);
+    const scope="conversation:abcdefgh",path="/g/g-p-test/c/abcdefgh",target="draft-tab:12";
+    const head={id:"rollover-old-execute",kind:"rollover",bootstrapPhase:"execute",text:"hãy thực hiện",repeatRemaining:1,status:"awaiting-response",submission:{scopeKey:scope,path,acceptedUserKey:"user:id:execution:13:abcd",prepared:false},bootstrapReceipt:{scope,path,userKey:"user:id:ack:42:beef"}};
+    const tail={id:"q",text:"tiếp",kind:"",status:"pending",submission:null,repeatRemaining:"unlimited"};
+    const idle={scopeKey:scope,newConversationMessage:"Start",autoStopEnabled:true,pausedReason:"error",lastFailureCode:"conversation-length-limit",queue:[head,tail]};
+    const receipt=f.interruptedExecutionReceipt(idle);
+    const journal={id:"fresh",scope,sourcePath:path,interruptedExecution:receipt};
+    const saved={...idle,rolloverId:journal.id};
+    const notice={node:{},button:null};
+    check("accepted execute with ordinary queue can retry terminal context limit",Boolean(receipt)&&f.canAutoStartLengthRollover(idle,notice,10000));
+    check("same proof validates in content and background",f.rolloverSourceHandoffAllowed(saved,journal)&&validator(saved,journal));
+    check("execute cannot transfer without durable exact proof",!f.planRollover(saved,journal.id,target,{...journal,interruptedExecution:null})&&!validator(saved,{...journal,interruptedExecution:null}));
+    check("wrong proof identity or source path rejected",!f.planRollover(saved,journal.id,target,{...journal,interruptedExecution:{...receipt,userKey:"other"}})&&!validator(saved,{...journal,sourcePath:"/c/different"}));
+    const plan=f.planRollover(saved,journal.id,target,journal);
+    check("interrupted execution retained only in old chat, not copied into new queue",plan.source.queue.length===1&&plan.source.queue[0].id===head.id&&plan.source.queue[0].status==="uncertain"&&plan.source.queue[0].submission===head.submission&&plan.target.queue.length===2&&plan.target.queue[0].id==="rollover-fresh"&&plan.target.queue[0].text==="Start"&&plan.target.queue[1].id===tail.id&&plan.target.queue[1].repeatRemaining==="unlimited"&&plan.target.autoStopEnabled===true);
+    check("old interrupted receipt cannot create another transfer",!f.hasUntransferredRolloverWork(plan.source)&&!f.canAutoStartLengthRollover(plan.source,notice,10000));
+    const wrong=[{...head,bootstrapPhase:"ack"},{...head,status:"prepared"},{...head,submission:{...head.submission,acceptedUserKey:""}},{...head,submission:{...head.submission,path:"/c/different"}},{...head,bootstrapReceipt:null},{...head,bootstrapReceipt:{...head.bootstrapReceipt,userKey:head.submission.acceptedUserKey}}];
+    check("unaccepted, foreign, or record-only bootstrap stays blocked",wrong.every(row=>!f.interruptedExecutionReceipt({...idle,queue:[row,tail]})));
+    check("no tail, multiple handoffs, or ambiguous tail stays blocked",!f.interruptedExecutionReceipt({...idle,queue:[head]})&&!f.interruptedExecutionReceipt({...idle,queue:[head,head,tail]})&&!f.interruptedExecutionReceipt({...idle,queue:[head,{...tail,status:"uncertain"}]}));
+    check("manual stop and Auto Stop retain precedence",!f.canAutoStartLengthRollover({...idle,userStopped:true},notice,10000)&&!f.canAutoStartLengthRollover({...idle,pausedReason:"condition-met"},notice,10000));
+    const save=new Function("state","location","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function serializeQueueState(","  function storageSet(")+";return serializeQueueState;")({}, {pathname:path},v=>v||"",repeats.normalizeRepeatRemaining);
+    const restored={};
+    new Function("state","uid","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function applySavedQueueState(","  async function refreshQueueLimit(")+";return applySavedQueueState;")(restored,()=>"id",v=>v||"",repeats.normalizeRepeatRemaining)(JSON.parse(JSON.stringify(save(saved,scope))));
+    restored.scopeKey=scope;
+    check("existing v0.9.67 accepted execute survives reload and can recover",f.rolloverSourceHandoffAllowed(restored,journal)&&f.planRollover(restored,journal.id,target,journal)?.target.queue[1].repeatRemaining==="unlimited");
+    check("live source verifies accepted identity before authorizing special transfer",content.includes("acceptedSubmissionKey(state.queue[0])===execution.userKey")&&content.includes("!executionStillVerified()"));
   }
   check("prepared marker is durable before insertion and actual click",content.indexOf('item.status="prepared";\n      item.submission=snapshot;')<content.indexOf("setComposerText(item.text);",content.indexOf('item.status="prepared";\n      item.submission=snapshot;'))&&content.includes('item.status="uncertain";\n      send.click();'));
   check("manual prepared send recovery saves under live lease",content.includes("async function recoverPreparedAfterManualSend()")&&content.includes("!preparedSubmissionAccepted(item)"));
