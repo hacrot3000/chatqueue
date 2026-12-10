@@ -5,7 +5,7 @@
 
 **A local-first Firefox extension for sequential prompts, repeated tasks, scheduled queues, and conversation handoff on ChatGPT.**
 
-**Version 0.9.68 · Manifest V3 · Desktop-first · English / Chinese UI**
+**Version 0.9.69 · Manifest V3 · Desktop-first · English / Chinese UI**
 
 [GitHub repository](https://github.com/hacrot3000/chatqueue/) · [Screenshots](#screenshots) · [Installation](#installation) · [Quick start](#quick-start) · [Automatic conversation handoff](#automatic-conversation-handoff) · [Privacy and security](#privacy-and-security) · [Troubleshooting](#troubleshooting)
 </div>
@@ -432,3 +432,8 @@ A verified native maximum-length warning ends the response monitor without marki
 ### Context limit during bootstrap execution (0.9.68)
 
 If the accepted two-step execution prompt (`hãy thực hiện`) itself reaches the native conversation length limit, the source may authorize a fresh rollover only when the exact execution receipt belongs to that conversation, the original acknowledgement receipt is present, and ordinary unsent queue rows remain. The durable journal binds the interrupted execution ID and receipts. The old execution remains uncertain in the source; the destination receives a fresh Start message and ordinary remaining rows, not an additional copy of the old execution. Auto Stop still wins if the execution has a verified completed response with the marker. The same rules apply to periodic recovery, Retry, clean-tab fallback and reload. Unaccepted or mismatched handoffs, the record-only acknowledgement phase, and multiple handoff rows remain blocked to prevent recursive replay.
+
+
+### Per-attempt response watchdog (0.9.69)
+
+A verified accepted prompt with no assistant response and a stable idle terminal turn is retried after 60 seconds (older receipts with two exhausted refreshes are eligible after 2.5 seconds of stable verification). Native Retry remains preferred for explicit native errors. A hard 30-minute elapsed deadline applies to each accepted queue attempt, not the total queue duration, and survives reload through the original submission timestamp. If generation is still active at the deadline, a positively identified native Stop control is used before resending; Stop settlement is bounded to 20 seconds. The original prompt is retried through the existing leased durable send pipeline, including two-step rollover acknowledgement and execution, without consuming a repeat. Exact conversation/user identity, no unrelated draft and idle native controls are required. Context-limit rollover takes priority. If Stop or prompt identity cannot be verified, Work mode cannot be cancelled safely, or the browser is offline, the queue is preserved instead of sending concurrently or to another chat. A browser suspended by the OS cannot enforce a precise wall-clock deadline until it wakes. Retrying an interrupted agent may repeat side effects already performed; prompts should be idempotent.

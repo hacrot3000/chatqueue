@@ -481,6 +481,7 @@
       item.repeatRemaining=remaining==="unlimited"?"unlimited":remaining-1;
       item.status="pending";
       item.submission=null;
+      delete item.responseRetry;
     }
     return true;
   }
@@ -502,13 +503,14 @@
       rolloverTransfer: value.rolloverTransfer?.sourceScope===normalizedScopeKey ? value.rolloverTransfer : null,
       standaloneRolloverConfirmed: value.standaloneRolloverConfirmed===true,
       rolloverDraft: value.rolloverDraft?.id && (normalizedScopeKey.startsWith("draft-tab:") || value.queue[0]?.kind==="rollover" && !value.rolloverDraft.acceptedUserKey) ? value.rolloverDraft : null,
-      queue: value.queue.map(({ id, text, status, submission, kind, promptId, repeatRemaining, bootstrapPhase, bootstrapReceipt }) => ({
+      queue: value.queue.map(({ id, text, status, submission, kind, promptId, repeatRemaining, bootstrapPhase, bootstrapReceipt, responseRetry }) => ({
         id,
         text,
         repeatRemaining: kind === "rollover" ? 1 : normalizeRepeatRemaining(repeatRemaining),
         kind: kind === "handoff" || kind === "saved-prompt" || kind === "rollover" ? kind : "",
         promptId: kind === "saved-prompt" ? String(promptId || "") : "",
         ...(kind==="rollover" && ["ack","execute"].includes(bootstrapPhase) ? {bootstrapPhase,bootstrapReceipt:bootstrapReceipt||null} : {}),
+        ...(responseRetry ? {responseRetry} : {}),
         status: status || "pending",
         submission: submission && typeof submission === "object"
           ? {
@@ -524,6 +526,7 @@
               prepared: submission.prepared === true,
               missingResponseReloads: Number.isInteger(submission.missingResponseReloads) ? Math.max(0,Math.min(2,submission.missingResponseReloads)) : 0,
               missingResponseReloadAt: Number(submission.missingResponseReloadAt) || 0,
+              watchdogStopAt: Number(submission.watchdogStopAt)||0,
             }
           : null,
       })),
@@ -577,6 +580,7 @@
             kind: item.kind === "handoff" || item.kind === "saved-prompt" || item.kind === "rollover" ? item.kind : "",
             promptId: item.kind === "saved-prompt" ? String(item.promptId || "") : "",
             ...(item.kind==="rollover" && ["ack","execute"].includes(item.bootstrapPhase) ? {bootstrapPhase:item.bootstrapPhase,bootstrapReceipt:item.bootstrapReceipt||null} : {}),
+            ...(item.responseRetry ? {responseRetry:item.responseRetry} : {}),
             status: item.status === "prepared" && item.submission?.prepared === true ? "prepared" : item.status === "awaiting-response" && item.submission ? "awaiting-response" : ["sending", "uncertain"].includes(item.status) ? "uncertain" : "pending",
             // Preserve pre-click provenance for an ambiguous first handoff.
             // Its uncertain status still forbids automatic replay.
@@ -3190,7 +3194,7 @@
       actions.appendChild(makeActionButton(tr("下移", "Move down"), "move-down", !canMoveQueueMessage(item.id,1)));
       actions.appendChild(makeActionButton("Edit", "edit-item", !canEditQueueMessage(item)));
       actions.appendChild(makeActionButton(tr("複製", "Copy"), "copy-item"));
-      actions.appendChild(makeActionButton(tr("刪除", "Delete"), "delete-item", Boolean(item.bootstrapPhase) || state.running && index === 0));
+      actions.appendChild(makeActionButton(tr("刪除", "Delete"), "delete-item", Boolean(item.bootstrapPhase || item.responseRetry) || state.running && index === 0));
 
       const repeat=document.createElement("div");
       repeat.className="cqs-item-repeat";
@@ -3406,7 +3410,7 @@
   }
 
   function canEditRepeat(item) {
-    return Boolean(item && item.kind!=="rollover" && state.initialized && !state.storageFault
+    return Boolean(item && item.kind!=="rollover" && !item.responseRetry && state.initialized && !state.storageFault
       && !state.scopeSwitching && !state.queueStartEditing && !state.rolloverId && !state.rolloverRecovering
       && !state.scheduledSendActive && state.scopeKey===getScopeKeyForLocation()
       && (state.running ? !state.abort && !state.leaseInterrupted && state.leaseScope===state.scopeKey
@@ -3668,7 +3672,7 @@
   }
 
   function editableQueueMessage(item, value=state) {
-    return Boolean(item && item.kind!=="rollover" && item.status==="pending" && !item.submission
+    return Boolean(item && item.kind!=="rollover" && item.status==="pending" && !item.submission && !item.responseRetry
       && !(value.running && value.queue[0]===item));
   }
 
@@ -4034,7 +4038,7 @@
       const id = getItemIdFromAction(actionEl);
       const index = state.queue.findIndex((item) => item.id === id);
       if (index < 0) return;
-      if (state.queue[index].bootstrapPhase || state.running && index === 0) return;
+      if (state.queue[index].bootstrapPhase || state.queue[index].responseRetry || state.running && index === 0) return;
       state.queue.splice(index, 1);
       syncRunTotal();
       storageSet(state);
@@ -4572,8 +4576,8 @@
         // Preserve only the possibly submitted attempt in the source; all
         // never-attempted repetitions travel with the continuation.
         retained.push({...item,repeatRemaining:1,status:"uncertain",submission:item.submission||null});
-        if (remaining==="unlimited" || remaining>1) pending.push({...item,id:item.id+"-rollover-"+id,repeatRemaining:remaining==="unlimited"?"unlimited":remaining-1,status:"pending",submission:null});
-      } else pending.push({...item,repeatRemaining:remaining,status:"pending",submission:null});
+        if (remaining==="unlimited" || remaining>1) pending.push({...item,id:item.id+"-rollover-"+id,repeatRemaining:remaining==="unlimited"?"unlimited":remaining-1,status:"pending",submission:null,responseRetry:null});
+      } else pending.push({...item,repeatRemaining:remaining,status:"pending",submission:null,responseRetry:null});
     }
     return {
       source: {...saved, rolloverId:"", queue:retained, pausedReason:"error", failureCode:"conversation-length-limit", queueStartAt:0,
@@ -5400,7 +5404,7 @@
   }
 
   function safeFailureCode(value) {
-    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete|background-unavailable|runtime-disconnected|lease-storage-unavailable|lease-migration-wait|owned-by-another-tab|invalid-context|lease-lost|target-owned|lease-invalid-reply|lease-timeout|native-response-error|native-retry-exhausted|native-retry-click|reasoning-high-unavailable|scope-migration-wait|prepared-composer-wait|send-control-disabled|send-control-missing|handoff-unverified|handoff-text-mismatch|completion-save-failed|scope-acceptance-unverified)$/.test(String(value || "")) ? String(value) : "";
+    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete|background-unavailable|runtime-disconnected|lease-storage-unavailable|lease-migration-wait|owned-by-another-tab|invalid-context|lease-lost|target-owned|lease-invalid-reply|lease-timeout|native-response-error|native-retry-exhausted|native-retry-click|reasoning-high-unavailable|scope-migration-wait|prepared-composer-wait|send-control-disabled|send-control-missing|handoff-unverified|handoff-text-mismatch|completion-save-failed|scope-acceptance-unverified|response-watchdog-blocked|response-watchdog-resend)$/.test(String(value || "")) ? String(value) : "";
   }
 
   function classifyQueueError(error, reason, storageFault = false) {
@@ -5412,6 +5416,7 @@
     if (/Continuation handoff not yet verified/i.test(message)) return "handoff-unverified";
     if (/Continuation handoff differs/i.test(message)) return "handoff-text-mismatch";
     if (/Completed repetition could not be saved/i.test(message)) return "completion-save-failed";
+    if (/Response watchdog/i.test(message)) return "response-watchdog-blocked";
     if (/Native response Retry exhausted/i.test(message)) return "native-retry-exhausted";
     if (/High reasoning effort could not be confirmed/i.test(message)) return "reasoning-high-unavailable";
     if (/completion could not be confirmed/i.test(message)) return safeFailureCode(reason) || "completion-timeout";
@@ -5504,6 +5509,9 @@
           acceptedReceiptPresent:Boolean(state.queue[0]?.submission?.acceptedUserKey),
           acceptedReceiptRouteMatches:Boolean(state.queue[0]?.submission&&(state.queue[0].submission.scopeKey===getScopeKeyForLocation()&&state.queue[0].submission.path===location.pathname||draftSubmissionRouteMatches(state.queue[0].submission))),
           missingResponseReloads:Number(state.queue[0]?.submission?.missingResponseReloads)||0,
+          responseAttemptAgeMs:Math.max(0,Date.now()-(Number(state.queue[0]?.submission?.submittedAt)||Date.now())),
+          watchdogStopPending:Boolean(state.queue[0]?.submission?.watchdogStopAt),
+          watchdogResendPending:Boolean(state.queue[0]?.responseRetry),
           hasLease: Boolean(state.leaseToken),
           leaseFailure: state.leaseFailure ? normalizeLeaseFailure(state.leaseFailure) : "",
           lastLeaseAttempt:state.lastLeaseAttemptScope===state.scopeKey?state.lastLeaseAttempt:null,
@@ -5629,7 +5637,8 @@
       }
       // A tool can work silently for minutes. Text stability and an enabled Send
       // button never substitute for a completion control on the current response.
-      const reason = getConversationWaitReason();
+      const retryItem=state.queue?.[0]?.responseRetry?state.queue[0]:null;
+      const reason = retryItem ? (responseRetryReady(retryItem)?"":"response-watchdog-blocked") : getConversationWaitReason();
       reportQueueWait(reason, "before-send");
       if (!reason) {
         stableTicks += 1;
@@ -6026,7 +6035,7 @@
       || location.pathname !== snapshot.path
       || getTurnIdentity(getLatestUserTurn(), "user") !== snapshot.userKeyBefore
       || !preparedAssistantMatches(snapshot, snapshot.prepared === true)
-      || !isConversationReadyToSubmit()) {
+      || !(item?.responseRetry?responseRetryReady(item):isConversationReadyToSubmit())) {
       throw new Error(tr("ChatGPT 的工作狀態已改變，尚未送出這則訊息。佇列已暫停，請等目前回覆完成後再繼續。", "ChatGPT's work state changed before submission. This message was not sent. The queue is paused; wait for the current response to finish before continuing."));
     }
     if (item?.bootstrapPhase ? !bootstrapReasoningReady(item) : !reasoningReady()) throw new Error("High reasoning effort could not be confirmed; queue and draft preserved.");
@@ -6130,6 +6139,8 @@
         return false;
       }
       if(state.activeRunScope===target&&state.scopeKey===target&&state.leaseScope===target&&!state.scopeSwitching&&!state.leaseTransferInFlight) return true;
+      if(Number(submission?.submittedAt)>0 && Date.now()-submission.submittedAt>=1800000)
+        throw new Error("Response watchdog: 30-minute deadline reached before scope transfer was verified");
       if(completedHandoffNeedsScopeReview(state,target,submission)) {
         if(typeof verifyOriginalPrompt==="function") {
           const head=state.queue[0],user=getLatestUserTurn();
@@ -6181,29 +6192,109 @@
   function missingResponseRecoveryDecision(observation,evidence,submission,now) {
     if(!evidence) return "reset";
     if(!observation || observation.scope!==evidence.scope || observation.path!==evidence.path || observation.key!==evidence.key) return "observe";
-    const attempts=Number.isInteger(submission.missingResponseReloads)?Math.max(0,Math.min(2,submission.missingResponseReloads)):0;
-    if(attempts>=2) return "exhausted";
-    const delay=attempts===0?60000:180000;
-    if(observation.ticks<3 || now-observation.since<delay || (attempts>0 && now-(Number(submission.missingResponseReloadAt)||0)<delay)) return "wait";
-    return "reload";
+    const delay=Number(submission.missingResponseReloads)>=2?2500:60000;
+    return observation.ticks>=3 && now-observation.since>=delay ? "resend":"wait";
   }
 
-  async function recoverMissingResponse(submission,observation) {
-    const evidence=missingResponseRecoveryEvidence(submission);
-    if(!evidence) return false;
-    await ensureQueueLeaseBeforeSend(evidence.scope);
-    const same=()=>{const current=missingResponseRecoveryEvidence(submission);return current && current.scope===evidence.scope && current.path===evidence.path && current.key===evidence.key;};
-    if(!same() || missingResponseRecoveryDecision(observation,evidence,submission,Date.now())!=="reload") return false;
-    submission.missingResponseReloads=(Number(submission.missingResponseReloads)||0)+1;
-    submission.missingResponseReloadAt=Date.now();
-    if(!(await storageSet(state,evidence.scope))) throw new Error("Extension storage unavailable; response recovery blocked");
-    // The receipt and refresh budget are durable before navigation. Any
-    // newly arrived response, user Stop, draft or scope change cancels it.
-    if(!same()) return false;
-    captureQueueDiagnostic("missing-response-reload","assistant-response-missing","after-send");
-    showToast("ChatGPT response missing: refreshing this conversation ("+submission.missingResponseReloads+"/2). Queue preserved.",{duration:5000});
-    location.reload();
+  // Only the active owner of this exact accepted prompt may stop or retry.
+  // The deadline is based on the persisted attempt timestamp, not a timer
+  // reset by reloads, native Retry or streamed output.
+  function responseWatchdogDue(submission,now=Date.now()) {
+    return Number(submission?.submittedAt)>0 && now-Number(submission.submittedAt)>=1800000;
+  }
+
+  function responseWatchdogOwner(submission) {
+    const head=state.queue[0],scope=state.scopeKey;
+    return Boolean(head?.submission===submission && submission?.acceptedUserKey
+      && isConversationScope(scope) && nativeRetryOwnsQueue({userKey:submission.acceptedUserKey})
+      && !state.rolloverJournal?.id && !state.leaseTransferInFlight && !state.queueStartEditing
+      && !state.scheduledSendActive && !state.queueMessageEditor && !state.schedulePanelOpen && !state.dictationFinalizing
+      && isConversationViewCurrent() && document.readyState==="complete" && navigator.onLine!==false
+      && !manualPasteBlocksComposer() && !findConversationLimitNotice()
+      && !getActiveDictationControl() && !getTranscriptionIndicator()
+      && acceptedSubmissionKey(head)===submission.acceptedUserKey
+      && ![...document.querySelectorAll("[role='dialog'],[role='alertdialog'],[aria-modal='true']")].some(n=>isVisible(n)&&!isCqsUi(n)));
+  }
+
+  function responseRetryIdle() {
+    const input=getComposerInput();
+    return Boolean(input && isVisible(input) && !input.disabled && !input.readOnly
+      && !input.closest("[aria-disabled='true'], fieldset[disabled], [inert]")
+      && !getNativeStopButton() && !getStreamingIndicator() && !getActiveWorkIndicator()
+      && !getActiveDictationControl() && !getTranscriptionIndicator() && !isWorkComposer(input)
+      && hasStrongIdleComposerControl() && !manualPasteBlocksComposer());
+  }
+
+  function responseRetryReady(item) {
+    const retry=item?.responseRetry;
+    if(!retry || state.queue[0]!==item || !state.running || state.abort || state.userStopped || state.storageFault
+      || state.leaseInterrupted || state.scopeSwitching || state.rolloverId || state.rolloverJournal?.id
+      || state.scheduledSendActive || state.leaseTransferInFlight || state.scopeKey!==retry.scope
+      || state.activeRunScope!==retry.scope || state.leaseScope!==retry.scope || !state.leaseToken
+      || state.leaseExpiresAt<=Date.now() || getScopeKeyForLocation()!==retry.scope || location.pathname!==retry.path
+      || navigator.onLine===false || !isConversationViewCurrent() || findConversationLimitNotice()
+      || getTurnIdentity(getLatestUserTurn(),"user")!==retry.userKey || !acceptedPromptTextMatches(getLatestUserTurn(),item.text)
+      || getLastAssistantSignature()!==retry.assistantSignature || !responseRetryIdle()
+      || [...document.querySelectorAll("[role='dialog'],[role='alertdialog'],[aria-modal='true']")].some(n=>isVisible(n)&&!isCqsUi(n))) return false;
+    // After Stop, a partial response can legitimately have a completion
+    // control. Otherwise do not replay once a real response has appeared.
+    if(!retry.stopped && getAssistantCompletionControl()) return false;
+    return !normalizeText(getComposerText()) || (["prepared","sending"].includes(item.status) && composerTextMatches(item.text));
+  }
+
+  async function stageResponseResend(submission,reason) {
+    if(!responseWatchdogOwner(submission) || !responseRetryIdle()) return false;
+    const item=state.queue[0],scope=state.scopeKey,path=location.pathname;
+    const signature=getLastAssistantSignature(),stopped=Boolean(submission.watchdogStopAt);
+    if(!stopped && getAssistantCompletionControl()) return false;
+    const eligible=()=>responseWatchdogOwner(submission) && responseRetryIdle() && location.pathname===path
+      && getLastAssistantSignature()===signature && (stopped || !getAssistantCompletionControl())
+      && (reason!=="missing-response" || Boolean(missingResponseRecoveryEvidence(submission)))
+      && (reason!=="native-retry-exhausted" || Boolean(findErrorRetryEvidence() && autoRetry.exhausted));
+    await ensureQueueLeaseBeforeSend(scope);
+    if(!eligible()) return false;
+    // Keep an exact durable receipt of the old attempt until the next Send.
+    // No Repeat counter is consumed, and no other row is inserted.
+    item.responseRetry={scope,path,userKey:submission.acceptedUserKey,assistantSignature:signature,stopped,
+      previousSubmission:{...submission},reason,at:Date.now()};
+    item.status="pending";
+    item.submission=null;
+    if(!(await storageSet(state,scope))) throw new Error("Extension storage unavailable; response watchdog resend blocked");
+    captureQueueDiagnostic("response-watchdog-resend","response-watchdog-resend","after-send");
+    showToast("ChatGPT response missing or timed out. Retrying the same queued prompt; remaining repeats unchanged.",{duration:5000});
     return true;
+  }
+
+  async function handleResponseDeadline(submission) {
+    if(!responseWatchdogOwner(submission))
+      throw new Error("Response watchdog: 30-minute deadline reached; exact prompt or lease could not be verified");
+    if(isWorkComposer(getComposerInput()))
+      throw new Error("Response watchdog: 30-minute deadline reached in Work mode; manual cancellation required");
+    if(!submission.watchdogStopAt && getAssistantCompletionControl() && !hasBusyEvidence()) return "completion";
+    if(responseRetryIdle()) {
+      if(await stageResponseResend(submission,"timeout")) return "resend";
+      return "wait";
+    }
+    if(submission.watchdogStopAt) {
+      if(Date.now()-submission.watchdogStopAt>=20000)
+        throw new Error("Response watchdog: native Stop did not settle; prompt preserved");
+      return "wait";
+    }
+    const stop=getNativeStopButton();
+    if(!stop || stop.isConnected===false)
+      throw new Error("Response watchdog: 30-minute deadline reached but no safe Stop control is available");
+    await ensureQueueLeaseBeforeSend(state.scopeKey);
+    if(!responseWatchdogOwner(submission) || getNativeStopButton()!==stop) return "wait";
+    submission.watchdogStopAt=Date.now();
+    if(!(await storageSet(state,state.scopeKey))) throw new Error("Extension storage unavailable; response watchdog Stop blocked");
+    if(!responseWatchdogOwner(submission) || getNativeStopButton()!==stop) {
+      submission.watchdogStopAt=0;
+      if(!(await storageSet(state,state.scopeKey))) throw new Error("Extension storage unavailable; response watchdog Stop blocked");
+      return "wait";
+    }
+    stop.click();
+    captureQueueDiagnostic("response-watchdog-stop","response-watchdog-blocked","after-send");
+    return "wait";
   }
 
   async function waitForResponseFinished(submission, timeoutMs = Infinity) {
@@ -6212,7 +6303,11 @@
     let assistantProgressSeen = false;
     let lastSignature = getLastAssistantSignature();
     let missingObservation=null;
-    let missingExhaustedNotified=false;
+    // Old receipts without a timestamp get one durable deadline on resume.
+    if(submission && !(Number(submission.submittedAt)>0) && state.queue?.[0]?.submission===submission) {
+      submission.submittedAt=start;
+      if(!(await storageSet(state))) throw new Error("Extension storage unavailable; response watchdog blocked");
+    }
 
     while (Date.now() - start < timeoutMs) {
       if (state.activeRunScope && getScopeKeyForLocation() !== state.activeRunScope) {
@@ -6252,30 +6347,15 @@
       }
 
       const reason = getConversationWaitReason();
-      if (reason==="native-response-error" || reason==="native-retry-exhausted") {
+      if (!responseWatchdogDue(submission) && !submission?.watchdogStopAt && (reason==="native-response-error" || reason==="native-retry-exhausted")) {
         autoRetryOnError();
-        if (autoRetry.exhausted) throw new Error("Native response Retry exhausted; submitted message preserved.");
+        // Native Retry remains preferred; the watchdog can resend once
+        // its budget is exhausted and the owned turn is idle.
       }
       reportQueueWait(reason || (!assistantProgressSeen ? "assistant-progress-not-observed" : !getAssistantCompletionControl() ? "completion-control-missing" : ""), "after-send");
-      const missing=reason==="assistant-response-missing"?missingResponseRecoveryEvidence(submission):null;
-      const recovery=missingResponseRecoveryDecision(missingObservation,missing,submission,Date.now());
-      if(recovery==="reset") missingObservation=null;
-      else if(recovery==="observe") missingObservation={...missing,since:Date.now(),ticks:1};
-      else {
-        missingObservation.ticks++;
-        if(recovery==="reload") {
-          if(await recoverMissingResponse(submission,missingObservation)) {
-            missingObservation=null;
-            await wait(1000);
-            continue;
-          }
-        } else if(recovery==="exhausted" && !missingExhaustedNotified) {
-          missingExhaustedNotified=true;
-          captureQueueDiagnostic("missing-response-recovery-exhausted","assistant-response-missing","after-send");
-          showToast("ChatGPT still has no response after two refreshes. Queue is preserved and watching for a response or native Retry.",{duration:8000});
-        }
-      }
-      if (assistantProgressSeen && !reason && getAssistantCompletionControl()) {
+      // Real completion takes precedence over a deadline, unless we
+      // explicitly stopped this attempt (its partial output is not success).
+      if (!submission?.watchdogStopAt && assistantProgressSeen && !reason && getAssistantCompletionControl()) {
         stableIdleTicks += 1;
         if (stableIdleTicks >= 3) {
           notifyResponseCompleted();
@@ -6283,6 +6363,25 @@
         }
       } else {
         stableIdleTicks = 0;
+      }
+
+      if(responseWatchdogDue(submission) || submission?.watchdogStopAt) {
+        const result=await handleResponseDeadline(submission);
+        if(result==="resend") return "resend";
+        if(result==="completion" && assistantProgressSeen && !reason) {
+          notifyResponseCompleted();return true;
+        }
+        if(result==="completion") throw new Error("Response watchdog: completion identity could not be verified");
+      } else {
+        const missing=reason==="assistant-response-missing"?missingResponseRecoveryEvidence(submission):null;
+        const recovery=missingResponseRecoveryDecision(missingObservation,missing,submission,Date.now());
+        if(recovery==="reset") missingObservation=null;
+        else if(recovery==="observe") missingObservation={...missing,since:Date.now(),ticks:1};
+        else {
+          missingObservation.ticks++;
+          if(recovery==="resend" && await stageResponseResend(submission,"missing-response")) return "resend";
+        }
+        if(autoRetry.exhausted && reason==="native-retry-exhausted" && await stageResponseResend(submission,"native-retry-exhausted")) return "resend";
       }
       renderUi();
       await wait(650);
@@ -6304,7 +6403,7 @@
     if (getScopeKeyForLocation() !== scopeKey || state.scopeKey !== scopeKey) {
       return { ok: false, message: tr("目標分頁已切換到其他聊天室，為避免誤送已取消本次發送。", "The target tab switched to another conversation, so the scheduled send was canceled to prevent a mis-send.") };
     }
-    if (state.running || state.scheduledSendActive || state.rolloverId || state.rolloverRecovering || state.rolloverJournal?.id || state.queue.some(item=>item.bootstrapPhase)) {
+    if (state.running || state.scheduledSendActive || state.rolloverId || state.rolloverRecovering || state.rolloverJournal?.id || state.queue.some(item=>item.bootstrapPhase || item.responseRetry)) {
       return { ok: false, message: tr("目標聊天室目前正在執行其他佇列或定時發送。", "The target conversation is already running another queue or scheduled send.") };
     }
 
@@ -6387,7 +6486,7 @@
       if (!input||!draft) reason="prepared-composer-wait";
       else if (!ownsPreparedComposer(item)) throw new Error("Unqueued text is already in the ChatGPT composer; the prepared draft was changed");
       else {
-        reason=getConversationWaitReason();
+        reason=item.responseRetry?(responseRetryReady(item)?"":"response-watchdog-blocked"):getConversationWaitReason();
         if(!reason) {
           send=getSendButton(true);
           if(!send) reason=getSendButton(false)?"send-control-disabled":"send-control-missing";
@@ -6397,7 +6496,7 @@
       if(!send||reason) {stable=0;previous=null;return false;}
       if(send!==previous) {stable=0;previous=send;}
       return ++stable>=3?send:false;
-    },Infinity,"The send button did not become available",250);
+    },item.responseRetry?30000:Infinity,"The send button did not become available",250);
   }
 
   async function adoptPreparedSubmission(item) {
@@ -6410,6 +6509,7 @@
       item.submission.prepared=false;
       rememberRolloverAcceptance(item);
     }
+    delete item.responseRetry;
     if (!(await storageSet(state))) throw new Error("Submission was confirmed but could not be saved; check before retrying");
     renderUi();
     return true;
@@ -6453,11 +6553,19 @@
   }
 
   function bootstrapReasoningReady(item) {
+    if(item.responseRetry) return responseRetryReady(item) && bootstrapMenuClosed()
+      && (item.bootstrapPhase==="ack" || reasoningEffortStatus()==="high");
     if(item.bootstrapPhase==="ack") return bootstrapAckReady(item);
     return bootstrapExecutionContext(item) && reasoningEffortStatus()==="high" && bootstrapMenuClosed();
   }
 
   async function ensureQueueItemReasoning(item) {
+    if(item.responseRetry && item.bootstrapPhase) {
+      if(!responseRetryReady(item)) throw new Error("Response watchdog: retry identity changed");
+      if(item.bootstrapPhase==="execute" && reasoningEffortStatus()!=="high") await ensureHighReasoningEffort();
+      if(!bootstrapReasoningReady(item)) throw new Error("High reasoning effort could not be confirmed; retry prompt preserved.");
+      return;
+    }
     if(item.bootstrapPhase==="ack") {
       if(!bootstrapAckReady(item)) throw new Error("Continuation handoff not yet verified; bootstrap acknowledgement blocked");
       return;
@@ -6516,7 +6624,36 @@
   }
 
   async function sendOne(item) {
+    // A watchdog retry is the same logical repetition, not another queue
+    // completion. It goes through the original durable prepare/send path.
+    while(true) {
+      const outcome=await sendOneAttempt(item);
+      if(outcome.completed!=="resend") return outcome;
+      throwIfAborted();
+      await wait(450);
+    }
+  }
+
+  async function sendOneAttempt(item) {
     throwIfConversationLimit();
+    // A late genuine completion before preparation wins over a missing-
+    // response retry. Never discard a draft or adopt an unrelated response.
+    if(item.responseRetry && item.status==="pending" && !item.responseRetry.stopped) {
+      const retry=item.responseRetry;
+      if(retry.scope===state.scopeKey && retry.scope===getScopeKeyForLocation() && retry.path===location.pathname
+        && !normalizeText(getComposerText()) && isConversationViewCurrent() && !getConversationWaitReason()
+        && getTurnIdentity(getLatestUserTurn(),"user")===retry.userKey && acceptedPromptTextMatches(getLatestUserTurn(),item.text)
+        && getAssistantCompletionControl() && retry.previousSubmission?.acceptedUserKey===retry.userKey) {
+        await ensureQueueLeaseBeforeSend(retry.scope);
+        throwIfAborted();
+        if(retry.scope===getScopeKeyForLocation() && retry.path===location.pathname && !normalizeText(getComposerText())
+          && getTurnIdentity(getLatestUserTurn(),"user")===retry.userKey && acceptedPromptTextMatches(getLatestUserTurn(),item.text)
+          && !getConversationWaitReason() && getAssistantCompletionControl()) {
+          item.status="awaiting-response";item.submission=retry.previousSubmission;delete item.responseRetry;
+          if(!(await storageSet(state))) throw new Error("Extension storage unavailable; response watchdog blocked");
+        }
+      }
+    }
     if (item.status==="prepared") await adoptPreparedSubmission(item);
     if (item.status === "awaiting-response" && item.submission) {
       item.status = "awaiting-response";
@@ -6533,7 +6670,7 @@
       storageSet(state);
       renderUi();
     }
-    await waitUntilReadyBeforeSend(undefined,alreadyPrepared?item:null);
+    await waitUntilReadyBeforeSend(item.responseRetry?30000:undefined,alreadyPrepared?item:null);
     await ensureQueueItemReasoning(item);
     throwIfAborted();
     const snapshot=alreadyPrepared?item.submission:makeSubmissionSnapshot();
@@ -6544,7 +6681,7 @@
       if (!preparedViewMatches(item, true) || normalizeText(getComposerText())) throw new Error("Prepared composer changed before submission; review the original prompt before retrying");
       await ensureQueueLeaseBeforeSend(snapshot.scopeKey);
       throwIfAborted();
-      if (!preparedViewMatches(item, true) || normalizeText(getComposerText()) || !isConversationReadyToSubmit()) throw new Error("ChatGPT's work state changed before submission");
+      if (!preparedViewMatches(item, true) || normalizeText(getComposerText()) || !(item.responseRetry?responseRetryReady(item):isConversationReadyToSubmit())) throw new Error("ChatGPT's work state changed before submission");
       setComposerText(item.text);
     }
     if (!alreadyPrepared) {
@@ -6556,7 +6693,7 @@
       throwIfAborted();
       if (normalizeText(getComposerText()) || getScopeKeyForLocation()!==snapshot.scopeKey || location.pathname!==snapshot.path
         || getTurnIdentity(getLatestUserTurn(),"user")!==snapshot.userKeyBefore
-        || getLastAssistantSignature()!==snapshot.assistantSignatureBefore || !isConversationReadyToSubmit()) {
+        || getLastAssistantSignature()!==snapshot.assistantSignatureBefore || !(item.responseRetry?responseRetryReady(item):isConversationReadyToSubmit())) {
         item.status="pending";item.submission=null;
         throw new Error("ChatGPT's work state changed before submission");
       }
@@ -6571,6 +6708,7 @@
     await ensureQueueItemReasoning(item);
     await ensureQueueLeaseBeforeSend(snapshot.scopeKey);
     assertReadyForSubmission(snapshot, item.text, item);
+    snapshot.submittedAt=Date.now();
     item.status="sending";
     if (!(await storageSet(state))) throw new Error("Extension storage unavailable; message not sent");
     let input;
@@ -6594,6 +6732,7 @@
     snapshot.prepared=false;
     item.status = "awaiting-response";
     item.submission = snapshot;
+    delete item.responseRetry;
     rememberRolloverAcceptance(item);
     if (!(await storageSet(state))) throw new Error("Submission was confirmed but could not be saved; check before retrying");
     renderUi();

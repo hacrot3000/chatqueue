@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "__MSG_extensionName__",
-  "version": "0.9.68",
+  "version": "0.9.69",
   "description": "Queue and repeat ChatGPT prompts, schedule sends, automatically continue in new chats, stop on completion, manage saved prompts, and export conversations as Markdown or ZIP. Local-first, with no telemetry.",
   "permissions": [
     "storage",

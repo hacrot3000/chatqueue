@@ -6,16 +6,59 @@ async function runChecks(read, URLCtor = URL) {
   const js = ["background.js","content.js","export/conversation-api.js","export/recent-files.js","export/direct-download.js","export/archive-export.js","export/conversation-export.js","export/handoff-prompt.js","export/custom-prompts.js","export/markdown-converter.js","export/zip-writer.js","i18n.js","queue-settings.js","popup/popup.js"];
   for (const path of js) { new Function(load(path)); check("syntax " + path, true); }
   const bg = load("background.js"), content = load("content.js"), capi = load("export/conversation-api.js");
+  {
   const missingSource=extract(content,"  function missingResponseRecoveryEvidence(","  async function waitForResponseFinished(");
-  const recoveryDecision=new Function(missingSource+";return missingResponseRecoveryDecision;")();
-  const ev={scope:"conversation:fixture",path:"/c/fixture",key:"user:id:fixture:4:abc"};
+  const ev={scope:"conversation:abcdefgh",path:"/c/abcdefgh",key:"user:id:fixture:4:abc"};
   const observed={...ev,since:1000,ticks:4};
-  check("missing response requires a stable exact receipt",recoveryDecision(null,ev,{},61000)==="observe"&&recoveryDecision(observed,{...ev,key:"different"},{},61000)==="observe"&&recoveryDecision(observed,null,{},61000)==="reset");
-  check("slow response recovery does not trigger immediately",recoveryDecision(observed,ev,{},60999)==="wait"&&recoveryDecision({...observed,ticks:2},ev,{},61000)==="wait");
-  check("first refresh after sixty seconds of terminal idle evidence",recoveryDecision(observed,ev,{},61000)==="reload");
-  check("second refresh requires three minutes and durable cooldown",recoveryDecision(observed,ev,{missingResponseReloads:1,missingResponseReloadAt:61000},240999)==="wait"&&recoveryDecision(observed,ev,{missingResponseReloads:1,missingResponseReloadAt:61000},241000)==="reload");
-  check("two refreshes exhaust budget without replay",recoveryDecision(observed,ev,{missingResponseReloads:2},999999)==="exhausted"&&!missingSource.includes(".click(")&&!missingSource.includes("consumeCompletedRepeat("));
-  check("recovery persists receipt before reload",missingSource.indexOf("await storageSet(state,evidence.scope)")<missingSource.indexOf("location.reload()")&&missingSource.includes("if(!same()) return false;"));
+  const f=new Function(missingSource+";return {missingResponseRecoveryDecision,responseWatchdogDue};")();
+  const decide=f.missingResponseRecoveryDecision;
+  check("missing response needs stable exact receipt",decide(null,ev,{},61000)==="observe"&&decide(observed,{...ev,key:"other"},{},61000)==="observe"&&decide(observed,null,{},61000)==="reset");
+  check("missing response is resent after 60 seconds of stable terminal evidence",decide(observed,ev,{},60999)==="wait"&&decide(observed,ev,{},61000)==="resend"&&decide({...observed,ticks:2},ev,{},61000)==="wait");
+  check("old exhausted refresh budget recovers after short verification",decide(observed,ev,{missingResponseReloads:2},3499)==="wait"&&decide(observed,ev,{missingResponseReloads:2},3500)==="resend");
+  check("30 minute watchdog uses persisted attempt timestamp",!f.responseWatchdogDue({submittedAt:1000},1800999)&&f.responseWatchdogDue({submittedAt:1000},1801000)&&!f.responseWatchdogDue({},1801000));
+  }
+  {
+    const src=extract(content,"  function missingResponseRecoveryDecision(","  async function waitForResponseFinished(");
+    const scope="conversation:abcdefgh",path="/c/abcdefgh",key="user:id:execute:13:abcd";
+    const submission={submittedAt:1000,acceptedUserKey:key,scopeKey:scope,path};
+    const row={id:"rollover-execute",kind:"rollover",bootstrapPhase:"execute",status:"awaiting-response",text:"hãy thực hiện",repeatRemaining:1,submission};
+    const tail={id:"q",text:"tiếp",repeatRemaining:"unlimited",status:"pending"};
+    const state={queue:[row,tail],scopeKey:scope,activeRunScope:scope,leaseScope:scope,leaseToken:"token",leaseExpiresAt:9999999,running:true};
+    let now=1801000,active=false,complete=false,liveKey=key,composer="",signature="",writes=[],clicks=0,owned=true,stopAvailable=true;
+    const stop={isConnected:true,click:()=>{clicks++;active=false;}};
+    const env={state,Date:{now:()=>now},location:{pathname:path},navigator:{onLine:true},document:{readyState:"complete",querySelectorAll:()=>[]},
+      isConversationScope:()=>true,nativeRetryOwnsQueue:()=>owned&&row.status==="awaiting-response"&&state.running&&!state.abort,
+      isConversationViewCurrent:()=>true,manualPasteBlocksComposer:()=>false,findConversationLimitNotice:()=>null,
+      getActiveDictationControl:()=>false,getTranscriptionIndicator:()=>false,acceptedSubmissionKey:()=>liveKey,
+      getComposerInput:()=>({closest:()=>null}),isVisible:()=>true,isCqsUi:()=>false,isWorkComposer:()=>false,
+      getNativeStopButton:()=>active&&stopAvailable?stop:null,getStreamingIndicator:()=>active,getActiveWorkIndicator:()=>false,
+      hasStrongIdleComposerControl:()=>!active,hasBusyEvidence:()=>active,getScopeKeyForLocation:()=>scope,
+      getTurnIdentity:()=>liveKey,getLatestUserTurn:()=>({}),acceptedPromptTextMatches:()=>true,
+      getLastAssistantSignature:()=>signature,getAssistantCompletionControl:()=>complete,normalizeText:v=>String(v||"").trim(),
+      getComposerText:()=>composer,composerTextMatches:v=>v===composer,ensureQueueLeaseBeforeSend:async()=>{},
+      storageSet:async()=>{writes.push({status:row.status,stop:submission.watchdogStopAt,retry:row.responseRetry?JSON.parse(JSON.stringify(row.responseRetry)):null});return true;},
+      captureQueueDiagnostic:()=>{},showToast:()=>{},missingResponseRecoveryEvidence:()=>({scope,path,key})};
+    const f=new Function(...Object.keys(env),src+";return {stageResponseResend,handleResponseDeadline,responseRetryReady,responseWatchdogDue};")(...Object.values(env));
+    liveKey="other";check("foreign receipt blocks watchdog resend",!await f.stageResponseResend(submission,"missing-response")&&writes.length===0);liveKey=key;
+    complete=true;check("completed response is not replayed",await f.handleResponseDeadline(submission)==="completion"&&writes.length===0);complete=false;
+    active=true;stopAvailable=false;let blocked=false;try{await f.handleResponseDeadline(submission);}catch(e){blocked=true;}
+    check("active response without safe Stop is preserved",blocked&&clicks===0&&row.status==="awaiting-response");stopAvailable=true;
+    check("deadline saves Stop intent before native click",await f.handleResponseDeadline(submission)==="wait"&&writes[0].stop===now&&clicks===1);
+    complete=true;check("stopped partial output stages same prompt rather than success",await f.handleResponseDeadline(submission)==="resend"&&row.status==="pending"&&row.responseRetry.stopped&&row.responseRetry.previousSubmission.acceptedUserKey===key&&row.repeatRemaining===1&&state.queue[1]===tail&&tail.repeatRemaining==="unlimited");
+    check("resend is eligible only with exact prior user and idle native controls",f.responseRetryReady(row));
+    liveKey="other";check("changed user blocks staged resend",!f.responseRetryReady(row));liveKey=key;
+    composer="unrelated";check("manual composer draft blocks staged resend",!f.responseRetryReady(row));composer="";
+    state.abort=true;check("user Stop prevents staged resend",!f.responseRetryReady(row));state.abort=false;
+    signature="new";check("late changed assistant output prevents duplicate send",!f.responseRetryReady(row));signature="";
+    const normalize=v=>v==="unlimited"?v:1;
+    const serialized=new Function("state","location","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function serializeQueueState(","  function storageSet(")+";return serializeQueueState;")({}, {pathname:path},v=>v||"",normalize)(state,scope);
+    const restored={};
+    new Function("state","uid","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function applySavedQueueState(","  async function refreshQueueLimit(")+";return applySavedQueueState;")(restored,()=>"id",v=>v||"",normalize)(JSON.parse(JSON.stringify(serialized)));
+    check("staged retry receipt survives reload without consuming queue",restored.queue[0].responseRetry.previousSubmission.acceptedUserKey===key&&restored.queue[1].repeatRemaining==="unlimited");
+    row.status="awaiting-response";row.submission=submission;delete row.responseRetry;delete submission.watchdogStopAt;complete=false;writes=[];
+    check("idle missing-response recovery sends again without Stop",await f.stageResponseResend(submission,"missing-response")&&row.responseRetry.stopped===false&&writes.length===1);
+    check("watchdog reuses normal send pipeline and only completes a logical repetition once",content.includes('if(outcome.completed!=="resend") return outcome;')&&content.includes('return "resend";')&&content.includes("delete item.responseRetry;"));
+  }
 
   const chromeChunks=new Function(extract(bg,"  function* archiveChunkMessages(","  function registerArchiveDownloadPort(")+";return archiveChunkMessages;")();
   const binary=Uint8Array.from({length:150123},(_,i)=>i%256).buffer;
@@ -452,7 +495,7 @@ async function runChecks(read, URLCtor = URL) {
   const infinitePlan=rollover.planRollover({...carriedSource,queue:[infiniteRow,{id:"later",text:"later",repeatRemaining:2,status:"pending"}]},"t","draft-tab:12");
   check("rollover preserves Unlimited and inserts one-shot handoff first",infinitePlan.source.queue[0].repeatRemaining===1&&infinitePlan.target.queue[0].kind==="rollover"&&infinitePlan.target.queue[0].repeatRemaining===1&&infinitePlan.target.queue[1].repeatRemaining==="unlimited"&&infinitePlan.target.queue[2].repeatRemaining===2);
   check("handoff cannot become Unlimited",repeats.queueRemainingSends([{...infiniteRow,kind:"rollover"}])===1&&serializer({queue:[{...infiniteRow,kind:"rollover"}]},"conversation:abcdefgh").queue[0].repeatRemaining===1);
-  check("normal queue waits have no time deadline; scheduled send remains bounded",content.includes("waitUntilReadyBeforeSend(timeoutMs = Infinity")&&content.includes("waitForResponseFinished(submission, timeoutMs = Infinity")&&content.includes("await waitUntilReadyBeforeSend(15000)"));
+  check("response watchdog bounds each attempt, not total queue duration",content.includes("now-Number(submission.submittedAt)>=1800000")&&content.includes("responseWatchdogDue(submission)")&&content.includes("await waitUntilReadyBeforeSend(15000)"));
   const clickedAt=transferJournal.createdAt+100;
   check("recent native click can return a blank allocated same-project chat to project draft",rollover.canRecoverBlankRolloverRoute(transferJournal,"/g/"+projectId+"/c/ijklmnop",clickedAt,clickedAt+1000));
   check("fallback after long suspension is allowed only for a verified navigation intent and project",!rollover.canRecoverBlankRolloverRoute(transferJournal,transferJournal.sourcePath,clickedAt,clickedAt+1000)&&!rollover.canRecoverBlankRolloverRoute(transferJournal,"/g/g-p-other/c/ijklmnop",clickedAt,clickedAt+1000)&&rollover.canRecoverBlankRolloverRoute(transferJournal,"/g/"+projectId+"/c/ijklmnop",clickedAt,clickedAt+86400000)&&!rollover.canRecoverBlankRolloverRoute(transferJournal,"/g/"+projectId+"/c/ijklmnop",0,clickedAt+1000));
