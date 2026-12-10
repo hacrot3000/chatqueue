@@ -500,12 +500,13 @@
       rolloverId: String(value.rolloverId || ""),
       standaloneRolloverConfirmed: value.standaloneRolloverConfirmed===true,
       rolloverDraft: value.rolloverDraft?.id && (normalizedScopeKey.startsWith("draft-tab:") || value.queue[0]?.kind==="rollover" && !value.rolloverDraft.acceptedUserKey) ? value.rolloverDraft : null,
-      queue: value.queue.map(({ id, text, status, submission, kind, promptId, repeatRemaining }) => ({
+      queue: value.queue.map(({ id, text, status, submission, kind, promptId, repeatRemaining, bootstrapPhase, bootstrapReceipt }) => ({
         id,
         text,
         repeatRemaining: kind === "rollover" ? 1 : normalizeRepeatRemaining(repeatRemaining),
         kind: kind === "handoff" || kind === "saved-prompt" || kind === "rollover" ? kind : "",
         promptId: kind === "saved-prompt" ? String(promptId || "") : "",
+        ...(kind==="rollover" && ["ack","execute"].includes(bootstrapPhase) ? {bootstrapPhase,bootstrapReceipt:bootstrapReceipt||null} : {}),
         status: status || "pending",
         submission: submission && typeof submission === "object"
           ? {
@@ -572,6 +573,7 @@
             repeatRemaining: item.kind === "rollover" ? 1 : normalizeRepeatRemaining(item.repeatRemaining),
             kind: item.kind === "handoff" || item.kind === "saved-prompt" || item.kind === "rollover" ? item.kind : "",
             promptId: item.kind === "saved-prompt" ? String(item.promptId || "") : "",
+            ...(item.kind==="rollover" && ["ack","execute"].includes(item.bootstrapPhase) ? {bootstrapPhase:item.bootstrapPhase,bootstrapReceipt:item.bootstrapReceipt||null} : {}),
             status: item.status === "prepared" && item.submission?.prepared === true ? "prepared" : item.status === "awaiting-response" && item.submission ? "awaiting-response" : ["sending", "uncertain"].includes(item.status) ? "uncertain" : "pending",
             // Preserve pre-click provenance for an ambiguous first handoff.
             // Its uncertain status still forbids automatic replay.
@@ -3175,7 +3177,7 @@
       actions.appendChild(makeActionButton(tr("下移", "Move down"), "move-down", !canMoveQueueMessage(item.id,1)));
       actions.appendChild(makeActionButton("Edit", "edit-item", !canEditQueueMessage(item)));
       actions.appendChild(makeActionButton(tr("複製", "Copy"), "copy-item"));
-      actions.appendChild(makeActionButton(tr("刪除", "Delete"), "delete-item", state.running && index === 0));
+      actions.appendChild(makeActionButton(tr("刪除", "Delete"), "delete-item", Boolean(item.bootstrapPhase) || state.running && index === 0));
 
       const repeat=document.createElement("div");
       repeat.className="cqs-item-repeat";
@@ -3399,7 +3401,7 @@
   }
 
   function queueItemHeading(item) {
-    return (item.kind==="rollover"?"Start message · One-shot":item.kind==="handoff"?"Handoff summary":item.kind==="saved-prompt"?"Saved prompt":"Queued message")+" · "+String(item.status||"pending").replace(/-/g," ");
+    return (item.bootstrapPhase==="ack"?"Start message · Record only":item.bootstrapPhase==="execute"?"Start execution · One-shot":item.kind==="rollover"?"Start message · One-shot":item.kind==="handoff"?"Handoff summary":item.kind==="saved-prompt"?"Saved prompt":"Queued message")+" · "+String(item.status||"pending").replace(/-/g," ");
   }
 
   function renderRepeatControls(manager) {
@@ -4016,7 +4018,7 @@
       const id = getItemIdFromAction(actionEl);
       const index = state.queue.findIndex((item) => item.id === id);
       if (index < 0) return;
-      if (state.running && index === 0) return;
+      if (state.queue[index].bootstrapPhase || state.running && index === 0) return;
       state.queue.splice(index, 1);
       syncRunTotal();
       storageSet(state);
@@ -4128,7 +4130,7 @@
 
   function canChangeModelPolicy() {
     return queueScopeReadyForInput() && !state.running && !state.runPromise && !state.scheduledSendActive
-      && !state.reloadRecoveryCandidate && !state.queue.some(item=>["sending","uncertain","awaiting-response"].includes(item.status));
+      && !state.reloadRecoveryCandidate && !state.queue.some(item=>item.bootstrapPhase||["sending","uncertain","awaiting-response"].includes(item.status));
   }
 
   function canResumeReasoningPause(value) {
@@ -4159,7 +4161,7 @@
       if(!saved||state.storageFault||state.scopeKey!==scope||getScopeKeyForLocation()!==scope||location.pathname!==path) return;
       applySavedQueueState(saved);
       if(state.useCurrentModel!==previous || state.rolloverId || state.rolloverJournal?.id || state.reloadRecoveryCandidate
-        || state.queue.some(item=>["sending","uncertain","awaiting-response"].includes(item.status))) return;
+        || state.queue.some(item=>item.bootstrapPhase||["sending","uncertain","awaiting-response"].includes(item.status))) return;
       state.useCurrentModel=enabled===true;
       if(canResumeReasoningPause(state) && (enabled?currentModelReady():reasoningEffortStatus()==="high")) {
         state.pausedReason="";state.lastFailureCode="";state.lastError="";
@@ -4489,15 +4491,22 @@
   // the live Auto Stop preference may change without editing the frozen prompt.
   // Validate the original prompt using the binding's original flag, not the
   // target's current flag. Legacy markers only accept either exact composition.
+  function bootstrapAckText(text) {
+    return String(text||"").trim()+"\n\nChỉ ghi nhận thông tin, chưa thực hiện";
+  }
+
   function rolloverTargetPromptMatches(value,marker,item) {
     if(!marker?.id || item?.kind!=="rollover" || item.id!=="rollover-"+marker.id) return false;
     const binding=marker.binding;
     if(binding) {
       return typeof binding.autoStopEnabled==="boolean"
         && rolloverBindingMatches({...value,autoStopEnabled:binding.autoStopEnabled},marker)
-        && item.text.trim()===binding.text;
+        && item.text.trim()===(item.bootstrapPhase==="ack"?bootstrapAckText(binding.text):binding.text);
     }
-    return [false,true].some(enabled=>item.text.trim()===composeRolloverMessage({...value,autoStopEnabled:enabled}));
+    return [false,true].some(enabled=>{
+      const text=composeRolloverMessage({...value,autoStopEnabled:enabled});
+      return item.text.trim()===(item.bootstrapPhase==="ack"?bootstrapAckText(text):text);
+    });
   }
 
   function planRollover(saved, id, newScope, marker=null) {
@@ -5388,7 +5397,7 @@
           draftMigrationStage:state.draftMigrationStage, runStopCause:safeFailureCode(state.runStopCause), leaseTransferInFlight:state.leaseTransferInFlight,
           runStage:state.runStage, handoffMarkerPresent:Boolean(state.rolloverDraft?.id), handoffMarkerAccepted:Boolean(state.rolloverDraft?.acceptedUserKey),
           reloadRecoveryStage:state.reloadRecoveryStage, reloadRecoveryCandidateCount:state.reloadRecoveryCandidate?.scope===state.scopeKey?state.reloadRecoveryCandidate.count:0,
-          headKind:state.queue[0]?.kind||"ordinary",
+          headKind:state.queue[0]?.kind||"ordinary", bootstrapPhase:state.queue[0]?.bootstrapPhase||"",
           handoffBindingPresent:Boolean(state.rolloverDraft?.binding||state.rolloverJournal?.binding),
           handoffBindingMatches:state.rolloverDraft?.binding?rolloverTargetPromptMatches(state,state.rolloverDraft,state.queue[0]):null,
            autoStopEditBlock:autoStopEditBlock(),
@@ -5604,7 +5613,10 @@
       const item=state.queue[0];
       if (!state.pausedReason || state.rolloverId || item?.id!==initial.id || item.text!==initial.text || item.status!=="awaiting-response" || !item.submission) return;
       const ready=()=>!normalizeText(getComposerText()) && isConversationReadyToSubmit() && Boolean(getAssistantCompletionControl());
-      const correctionRequired=item.kind==="rollover" && state.lastFailureCode==="handoff-text-mismatch";
+      if(item.bootstrapPhase && (!acceptedSubmissionKey(item) || acceptedSubmissionKey(item)!==item.submission.acceptedUserKey)) {
+        showToast("Bootstrap response identity is not verified. Queue preserved; no step will be skipped.",{duration:8000});return;
+      }
+      const correctionRequired=item.kind==="rollover" && !item.bootstrapPhase && state.lastFailureCode==="handoff-text-mismatch";
       let originalVerified=false;
       if(correctionRequired) {
         const user=getLatestUserTurn(),key=getTurnIdentity(user,"user"),wanted=item.text;
@@ -5631,6 +5643,7 @@
       const decision=correctionRequired?(originalVerified?"resume":"corrected"):retryAwaitingDecision(item,ready(),acceptedSubmissionKey(item));
       if (decision==="blocked") return;
       if (decision==="confirm-one") {
+        if(item.bootstrapPhase) return;
         // An old receipt may point to a response no longer mounted. The user
         // may explicitly confirm exactly one completed repetition, not delete
         // the entire repeat row. Never bypass native readiness checks.
@@ -5695,9 +5708,14 @@
       const first=rolloverFirstPrompt(item);
       if (first) {
         const key=getTurnIdentity(first,"user");
+        if(item.bootstrapPhase && !acceptedPromptTextMatches(first,item.text)) {
+          showToast("Bootstrap Start message does not match the accepted prompt. Queue preserved.");return;
+        }
         if(!acceptedPromptTextMatches(first,item.text) && !window.confirm("The first message in this continuation chat has already been sent. Confirm ONLY if it is the Start new conversation message you sent manually. OK will wait for its response and continue the queue WITHOUT resending it.")) return;
         if(scope!==getScopeKeyForLocation() || rolloverFirstPrompt(item)!==first || getTurnIdentity(first,"user")!==key || state.leaseExpiresAt<=Date.now()) return;
         if(!bindAcceptedHandoff(item,first,scope,location.pathname)) return;
+      } else if (item.bootstrapPhase==="execute" && item.status==="uncertain" && preparedSubmissionAccepted({...item,status:"prepared"})) {
+        item.status="awaiting-response";item.submission.prepared=false;rememberRolloverAcceptance(item);
       } else if (item.status==="uncertain") {
         showToast("The accepted handoff is not yet visible in this conversation. Wait for ChatGPT to load the first message, then Retry. Queue preserved.");
         return;
@@ -5834,7 +5852,7 @@
   // empty project draft. Require one native accepted user turn in the
   // same project and never infer acceptance just because the editor cleared.
   function rolloverFirstPrompt(item,marker=typeof state!=="undefined"?state.rolloverDraft:null) {
-    if (item?.kind!=="rollover" || !item.id?.startsWith("rollover-") || normalizeText(getComposerText())) return null;
+    if (item?.bootstrapPhase==="execute" || item?.kind!=="rollover" || !item.id?.startsWith("rollover-") || normalizeText(getComposerText())) return null;
     const snapshot=item.submission;
     const path=location.pathname,project=projectFromConversationPath(path)||(isStandaloneConversationPath(path)?"standalone":"");
     if (!project) return null;
@@ -5899,7 +5917,7 @@
     };
   }
 
-  function assertReadyForSubmission(snapshot, expectedText) {
+  function assertReadyForSubmission(snapshot, expectedText, item=null) {
     if (manualPasteBlocksComposer()) throw new Error(manualAttachmentGuardMessage);
     throwIfConversationLimit();
     if (state.storageFault) throw new Error("Extension storage unavailable; submission blocked");
@@ -5911,7 +5929,7 @@
       || !isConversationReadyToSubmit()) {
       throw new Error(tr("ChatGPT 的工作狀態已改變，尚未送出這則訊息。佇列已暫停，請等目前回覆完成後再繼續。", "ChatGPT's work state changed before submission. This message was not sent. The queue is paused; wait for the current response to finish before continuing."));
     }
-    if (!reasoningReady()) throw new Error("High reasoning effort could not be confirmed; queue and draft preserved.");
+    if (item?.bootstrapPhase ? !bootstrapReasoningReady(item) : !reasoningReady()) throw new Error("High reasoning effort could not be confirmed; queue and draft preserved.");
     if (!composerTextMatches(expectedText)) {
       throw new Error(tr("輸入框內容在送出前已改變，為避免誤送，已保留目前文字並暫停佇列。", "The composer changed before submission. Its current text was preserved and the queue was paused to avoid sending the wrong message."));
     }
@@ -6186,7 +6204,7 @@
     if (getScopeKeyForLocation() !== scopeKey || state.scopeKey !== scopeKey) {
       return { ok: false, message: tr("目標分頁已切換到其他聊天室，為避免誤送已取消本次發送。", "The target tab switched to another conversation, so the scheduled send was canceled to prevent a mis-send.") };
     }
-    if (state.running || state.scheduledSendActive || state.rolloverId || state.rolloverRecovering || state.rolloverJournal?.id) {
+    if (state.running || state.scheduledSendActive || state.rolloverId || state.rolloverRecovering || state.rolloverJournal?.id || state.queue.some(item=>item.bootstrapPhase)) {
       return { ok: false, message: tr("目標聊天室目前正在執行其他佇列或定時發送。", "The target conversation is already running another queue or scheduled send.") };
     }
 
@@ -6297,6 +6315,106 @@
     return true;
   }
 
+  // Only the verified empty rollover destination may send an acknowledgement
+  // without High. The original handoff binding is not modified.
+  function bootstrapFreshDraft(item) {
+    const marker=state.rolloverDraft;
+    return Boolean(item?.kind==="rollover" && marker?.id && state.queue[0]===item && state.running
+      && !marker.acceptedUserKey && !state.abort && !state.userStopped
+      && !state.storageFault && !state.leaseInterrupted && !state.scopeSwitching
+      && !state.rolloverJournal?.id && !state.scheduledSendActive
+      && isDraftScope(state.scopeKey) && state.scopeKey===getScopeKeyForLocation()
+      && state.activeRunScope===state.scopeKey && state.leaseScope===state.scopeKey
+      && isVerifiedProjectDraft(location.pathname,marker.project)
+      && rolloverTargetPromptMatches(state,marker,item)
+      && !getConversationTurns().length && !getLatestUserTurn()
+      && !isWorkComposer(getComposerInput()) && !manualPasteBlocksComposer()
+      && isConversationReadyToSubmit());
+  }
+
+  function bootstrapMenuClosed() {
+    return !visibleReasoningMenus().length && getReasoningPicker()?.getAttribute("aria-expanded")!=="true"
+      && !document.querySelector("[role='dialog'][aria-modal='true'],[role='alertdialog']");
+  }
+
+  function bootstrapAckReady(item) {
+    return item?.bootstrapPhase==="ack" && bootstrapFreshDraft(item) && bootstrapMenuClosed();
+  }
+
+  function bootstrapExecutionContext(item) {
+    const receipt=item?.bootstrapReceipt;
+    return Boolean(item?.kind==="rollover" && item.bootstrapPhase==="execute" && item.text==="hãy thực hiện"
+      && state.queue[0]===item && receipt?.scope===state.scopeKey && isConversationScope(receipt.scope)
+      && receipt.scope===getScopeKeyForLocation() && receipt.path===location.pathname
+      && /^user:(?:id|virtual):/.test(receipt.userKey||"")
+      && getTurnIdentity(getLatestUserTurn(),"user")===receipt.userKey
+      && isConversationViewCurrent() && getAssistantCompletionControl()
+      && isConversationReadyToSubmit());
+  }
+
+  function bootstrapReasoningReady(item) {
+    if(item.bootstrapPhase==="ack") return bootstrapAckReady(item);
+    return bootstrapExecutionContext(item) && reasoningEffortStatus()==="high" && bootstrapMenuClosed();
+  }
+
+  async function ensureQueueItemReasoning(item) {
+    if(item.bootstrapPhase==="ack") {
+      if(!bootstrapAckReady(item)) throw new Error("Continuation handoff not yet verified; bootstrap acknowledgement blocked");
+      return;
+    }
+    if(item.bootstrapPhase==="execute") {
+      if(!bootstrapExecutionContext(item)) throw new Error("Continuation handoff not yet verified; execution prompt blocked");
+      if(reasoningPreference.pending) await reasoningPreference.pending;
+      if(reasoningEffortStatus()!=="high") await ensureHighReasoningEffort();
+      if(!bootstrapReasoningReady(item)) throw new Error("High reasoning effort could not be confirmed; execution prompt preserved.");
+      return;
+    }
+    if(item.kind!=="rollover" || state.useCurrentModel || !bootstrapFreshDraft(item)) {
+      await requireHighReasoningEffort();return;
+    }
+    // A missing picker can report unsupported in a fresh document; that is
+    // not sufficient for executing the real Start instructions.
+    const selected=await ensureHighReasoningEffort();
+    if(selected && reasoningEffortStatus()==="high") return;
+    throwIfAborted();
+    if(!bootstrapFreshDraft(item) || !bootstrapMenuClosed())
+      throw new Error("High reasoning effort could not be confirmed; queue and draft preserved.");
+    const prepared=item.status==="prepared" && item.submission?.prepared===true;
+    const oldText=item.text;
+    if(prepared ? !ownsPreparedComposer(item) : item.status!=="waiting" || Boolean(normalizeText(getComposerText())))
+      throw new Error("Continuation handoff not yet verified; bootstrap acknowledgement blocked");
+    await ensureQueueLeaseBeforeSend(state.scopeKey);
+    throwIfAborted();
+    if(!bootstrapFreshDraft(item) || !bootstrapMenuClosed() || (prepared ? !ownsPreparedComposer(item) : Boolean(normalizeText(getComposerText()))))
+      throw new Error("Continuation handoff not yet verified; bootstrap acknowledgement blocked");
+    item.bootstrapPhase="ack";
+    item.text=bootstrapAckText(oldText);
+    if(!(await storageSet(state))) throw new Error("Extension storage unavailable; bootstrap acknowledgement not sent");
+    throwIfAborted();
+    if(!bootstrapAckReady(item)) throw new Error("Continuation handoff not yet verified; bootstrap acknowledgement blocked");
+    // Replace only the exact owned unsent editor if High disappeared after
+    // preparation. A crash between storage and editor update fails closed.
+    if(prepared) {
+      if(!preparedViewMatches(item,true)||!composerTextMatches(oldText)) throw new Error("Prepared composer changed before submission; queue preserved");
+      setComposerText(item.text);
+      await waitForPreparedSendControl(item);
+    } else if(normalizeText(getComposerText())) throw new Error("Unqueued text is already in the ChatGPT composer");
+    markManagerDirty();renderUi();
+    showToast("High unavailable in new chat. Sending the Start message for acknowledgement only.",{duration:5000});
+  }
+
+  // Replace the acknowledgement with the execution row in the same durable
+  // completion transaction. The original queue and repeats remain untouched.
+  function stageBootstrapExecution(value,item,outcome,scope,path,key) {
+    if(item?.kind!=="rollover" || item.bootstrapPhase!=="ack" || item.status!=="awaiting-response" || value.queue[0]!==item
+      || !outcome?.submitted || !outcome.completed || value.scopeKey!==scope
+      || !isConversationScope(scope) || !/^user:(?:id|virtual):/.test(key||"") || item.submission?.acceptedUserKey!==key) return false;
+    value.rolloverDraft=null;
+    value.queue[0]={id:item.id+"-execute",kind:"rollover",text:"hãy thực hiện",repeatRemaining:1,status:"pending",submission:null,
+      bootstrapPhase:"execute",bootstrapReceipt:{scope,path,userKey:key}};
+    return true;
+  }
+
   async function sendOne(item) {
     throwIfConversationLimit();
     if (item.status==="prepared") await adoptPreparedSubmission(item);
@@ -6316,7 +6434,7 @@
       renderUi();
     }
     await waitUntilReadyBeforeSend(undefined,alreadyPrepared?item:null);
-    await requireHighReasoningEffort();
+    await ensureQueueItemReasoning(item);
     throwIfAborted();
     const snapshot=alreadyPrepared?item.submission:makeSubmissionSnapshot();
     if (alreadyPrepared && !ownsPreparedComposer(item)) {
@@ -6350,14 +6468,14 @@
     await wait(450);
     await waitForPreparedSendControl(item);
     if (await adoptPreparedSubmission(item)) return {submitted:true,completed:await waitForResponseFinished(item.submission)};
-    await requireHighReasoningEffort();
+    await ensureQueueItemReasoning(item);
     await ensureQueueLeaseBeforeSend(snapshot.scopeKey);
-    assertReadyForSubmission(snapshot, item.text);
+    assertReadyForSubmission(snapshot, item.text, item);
     item.status="sending";
     if (!(await storageSet(state))) throw new Error("Extension storage unavailable; message not sent");
     let input;
     try {
-      assertReadyForSubmission(snapshot,item.text);
+      assertReadyForSubmission(snapshot,item.text,item);
       if (!state.leaseToken || state.leaseScope!==snapshot.scopeKey || state.leaseExpiresAt<=Date.now()) {
         markLeaseInterrupted("lease-lost");
         throw new Error("Queue lease lost before submission");
@@ -6432,6 +6550,8 @@
   function reconcileLengthLimitedHead() {
     const item=state.queue[0];
     if (!item||!["sending","uncertain","awaiting-response"].includes(item.status)) return;
+    // A length limit must not skip either bootstrap phase.
+    if(item.bootstrapPhase) return;
     if (lengthLimitedHeadCompleted(item)) {
       const matched=state.autoStopEnabled===true && autoStopMatchesItem(item);
       if(matched) retireCompletedHandoff(state,item,{submitted:true,completed:true},getScopeKeyForLocation());
@@ -6568,9 +6688,16 @@
         // Losing a lease or stopping while waiting must not consume that head.
         if (outcome.submitted && outcome.completed) {
           state.runStage="commit-completion";
-          const autoStopReached=state.autoStopEnabled===true && autoStopMatchesItem(current);
-          retireCompletedHandoff(state,current,outcome,getScopeKeyForLocation());
-          consumeCompletedRepeat(state.queue,current.id);
+          const acknowledging=current.bootstrapPhase==="ack";
+          const autoStopReached=!acknowledging && state.autoStopEnabled===true && autoStopMatchesItem(current);
+          if(acknowledging) {
+            const scope=getScopeKeyForLocation(),key=acceptedSubmissionKey(current);
+            if(!getAssistantCompletionControl() || !stageBootstrapExecution(state,current,outcome,scope,location.pathname,key))
+              throw new Error("Continuation handoff not yet verified; execution prompt blocked");
+          } else {
+            retireCompletedHandoff(state,current,outcome,getScopeKeyForLocation());
+            consumeCompletedRepeat(state.queue,current.id);
+          }
           if(autoStopReached) markAutoStopReached(state);
           state.runDone += 1;
           syncRunTotal();
@@ -6578,7 +6705,7 @@
           // Auxiliary prompt UI must not interrupt the durable queue lifecycle.
           try {
             const hook=window.__CQS_HANDOFF_PROMPT__?.onQueueItemCompleted;
-            if(typeof hook==="function") Promise.resolve(hook.call(window.__CQS_HANDOFF_PROMPT__,current.kind||"")).catch(()=>{});
+            if(!acknowledging && typeof hook==="function") Promise.resolve(hook.call(window.__CQS_HANDOFF_PROMPT__,current.kind||"")).catch(()=>{});
           } catch (_) {}
           state.queueWaitReason="";
           state.queueWaitPhase="";

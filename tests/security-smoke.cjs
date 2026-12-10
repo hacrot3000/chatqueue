@@ -376,7 +376,7 @@ async function runChecks(read, URLCtor = URL) {
   const safeReply=new Function(extract(bg,"  function queueLeaseReply(","  api.runtime.onMessage.addListener(")+";return queueLeaseReply;")();
   check("background storage failure is a structured reply",(await safeReply(Promise.reject(Error("private fixture")))).reason==="lease-storage-unavailable");
   check("no fabricated client lease",!content.includes("local-\${uid()}")&&!content.includes("response.token ||")&&content.includes("response.ok !== true"));
-  check("normal and scheduled sends renew before click",content.includes("await ensureQueueLeaseBeforeSend(snapshot.scopeKey);\n    assertReadyForSubmission(snapshot, item.text)")&&content.includes("await ensureQueueLeaseBeforeSend(snapshot.scopeKey);\n      assertReadyForSubmission(snapshot, text)"));
+  check("normal and scheduled sends renew before click",content.includes("await ensureQueueLeaseBeforeSend(snapshot.scopeKey);\n    assertReadyForSubmission(snapshot, item.text, item)")&&content.includes("await ensureQueueLeaseBeforeSend(snapshot.scopeKey);\n      assertReadyForSubmission(snapshot, text)"));
   check("lease error diagnostics include sanitized reason",content.includes('captureQueueDiagnostic("queue-lock",reason,"acquire-lease")')&&content.includes("normalizeLeaseFailure(state.leaseFailure)"));
   const resumeFn=new Function(extract(content,"  function getQueueResumeState(","  function renderUi(")+";return getQueueResumeState;")();
   const pausedFixture={queue:[{status:"pending"}],pausedReason:"stopped"};
@@ -540,6 +540,68 @@ async function runChecks(read, URLCtor = URL) {
   check("handoff send uses live remounted button once",sendOutcome.completed&&insertions===1&&clicks===1&&staleClicks===0);
   check("handoff writes prepared then sending then awaiting-response",writes.some(x=>x.status==="prepared"&&x.prepared)&&writes.some(x=>x.status==="sending")&&writes.at(-1).status==="awaiting-response");
 
+  {
+    // Recreate the change.json failure: an empty project draft, model list
+    // without High, bound Start message, valid queue lease.
+    const phaseSource=extract(content,"  function bootstrapFreshDraft(","  async function sendOne(");
+    const textSource=extract(content,"  function bootstrapAckText(","  function rolloverTargetPromptMatches(");
+    const scope="draft-tab:7",conversation="conversation:abcdefgh",path="/g/g-p-test/project",chatPath="/g/g-p-test/c/abcdefgh";
+    const row={id:"rollover-bootstrap",kind:"rollover",status:"waiting",text:"Start\n[CHATQUEUE:DONE]",repeatRemaining:1,submission:null};
+    const next={id:"repeat",text:"tiếp",repeatRemaining:"unlimited",status:"pending"};
+    const fixture={queue:[row,next],rolloverDraft:{id:"bootstrap",project:"g-p-test"},scopeKey:scope,activeRunScope:scope,leaseScope:scope,running:true};
+    const loc={pathname:path};
+    let nativeScope=scope,effort="medium",pickerAvailable=true,opened=false,turns=[],user=null,draft="",complete=false,saved=[],saveOk=true,strictCalls=0,selectionCalls=0,leaseCalls=0;
+    const env={state:fixture,location:loc,document:{querySelector:()=>null},reasoningPreference:{pending:null},
+      getScopeKeyForLocation:()=>nativeScope,isDraftScope:s=>s.startsWith("draft-tab:"),isConversationScope:s=>s.startsWith("conversation:"),
+      isVerifiedProjectDraft:p=>p===path,rolloverTargetPromptMatches:(_v,_m,item)=>item.text===row.text,
+      getConversationTurns:()=>turns,getLatestUserTurn:()=>user,getTurnIdentity:u=>u?.key||"",
+      getComposerInput:()=>({}),isWorkComposer:()=>false,manualPasteBlocksComposer:()=>false,
+      isConversationReadyToSubmit:()=>true,isConversationViewCurrent:()=>true,getAssistantCompletionControl:()=>complete,
+      visibleReasoningMenus:()=>opened?[{}]:[],getReasoningPicker:()=>pickerAvailable?{getAttribute:()=>String(opened)}:null,
+      reasoningEffortStatus:()=>pickerAvailable?(effort==="high"?"high":"not-high"):"unsupported",
+      ensureHighReasoningEffort:async()=>{selectionCalls++;return effort==="high"||!pickerAvailable;},
+      requireHighReasoningEffort:async()=>{strictCalls++;},throwIfAborted:()=>{},ensureQueueLeaseBeforeSend:async()=>{leaseCalls++;},
+      normalizeText:v=>String(v||"").trim(),getComposerText:()=>draft,ownsPreparedComposer:()=>draft===row.text,
+      storageSet:async()=>{saved.push(JSON.parse(JSON.stringify(fixture.queue)));return saveOk;},
+      preparedViewMatches:()=>true,composerTextMatches:text=>draft===text,setComposerText:text=>{draft=text;},
+      waitForPreparedSendControl:async()=>{},markManagerDirty:()=>{},renderUi:()=>{},showToast:()=>{}};
+    const flow=new Function(...Object.keys(env),textSource+phaseSource+";return {ensureQueueItemReasoning,bootstrapReasoningReady,stageBootstrapExecution,bootstrapAckText};")(...Object.values(env));
+    const startText=row.text;
+    effort="high";await flow.ensureQueueItemReasoning(row);
+    check("available High keeps the original one-shot Start",row.text===startText&&!row.bootstrapPhase&&saved.length===0);
+    effort="medium";opened=true;let blocked=false;try{await flow.ensureQueueItemReasoning(row);}catch(_){blocked=true;}
+    check("open native menu prevents acknowledgement fallback",blocked&&!row.bootstrapPhase&&saved.length===0);
+    opened=false;draft="manual";blocked=false;try{await flow.ensureQueueItemReasoning(row);}catch(_){blocked=true;}
+    check("unrelated draft is never overwritten by bootstrap",blocked&&!row.bootstrapPhase&&draft==="manual");
+    draft="";pickerAvailable=false;await flow.ensureQueueItemReasoning(row);
+    check("missing picker stages exact record-only suffix durably",row.bootstrapPhase==="ack"&&row.text===startText+"\n\nChỉ ghi nhận thông tin, chưa thực hiện"&&saved.at(-1)[0].text===row.text&&leaseCalls===1);
+    check("acknowledgement is eligible without High only on bound empty draft",flow.bootstrapReasoningReady(row));
+    nativeScope="draft-tab:other";check("foreign draft cannot use acknowledgement exception",!flow.bootstrapReasoningReady(row));nativeScope=scope;
+    row.status="awaiting-response";row.submission={acceptedUserKey:"user:id:ack:5:abcd"};
+    const outcome={submitted:true,completed:true};
+    check("acknowledgement cannot advance without conversation migration",!flow.stageBootstrapExecution(fixture,row,outcome,scope,path,row.submission.acceptedUserKey));
+    fixture.scopeKey=conversation;nativeScope=conversation;loc.pathname=chatPath;
+    check("unfinished acknowledgement cannot stage execute",!flow.stageBootstrapExecution(fixture,row,{submitted:true,completed:false},conversation,chatPath,row.submission.acceptedUserKey));
+    check("foreign acknowledgement receipt cannot stage execute",!flow.stageBootstrapExecution(fixture,row,outcome,conversation,chatPath,"user:id:other:5:abcd"));
+    check("completed exact acknowledgement stages a single execute row",flow.stageBootstrapExecution(fixture,row,outcome,conversation,chatPath,row.submission.acceptedUserKey)&&fixture.queue[0].text==="hãy thực hiện"&&fixture.queue[0].bootstrapPhase==="execute"&&fixture.queue[1]===next&&next.repeatRemaining==="unlimited"&&fixture.rolloverDraft===null);
+    const execute=fixture.queue[0];user={key:row.submission.acceptedUserKey};turns=[{role:"user"},{role:"assistant"}];complete=true;
+    blocked=false;try{await flow.ensureQueueItemReasoning(execute);}catch(_){blocked=true;}
+    check("missing High after acknowledgement preserves execution prompt",blocked&&!flow.bootstrapReasoningReady(execute)&&fixture.queue[0]===execute);
+    pickerAvailable=true;effort="high";await flow.ensureQueueItemReasoning(execute);
+    check("execution becomes eligible only with positively verified High",flow.bootstrapReasoningReady(execute));
+    user={key:"user:id:manual:5:abcd"};check("intervening manual prompt blocks execution",!flow.bootstrapReasoningReady(execute));
+    user={key:row.submission.acceptedUserKey};complete=false;check("missing completed reply blocks execution",!flow.bootstrapReasoningReady(execute));complete=true;
+    await flow.ensureQueueItemReasoning(next);check("ordinary queue does not receive bootstrap bypass",strictCalls===1);
+    const serialize=new Function("state","location","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function serializeQueueState(","  function storageSet(")+";return serializeQueueState;")({},loc,v=>v||"",v=>v);
+    const serialized=JSON.parse(JSON.stringify(serialize(fixture,conversation)));
+    const restored={};
+    const restore=new Function("state","uid","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function applySavedQueueState(","  async function refreshQueueLimit(")+";return applySavedQueueState;")(restored,()=>"id",v=>v||"",v=>v);
+    restore(serialized);
+    check("execution phase and original receipt survive storage reload",restored.queue[0].bootstrapPhase==="execute"&&restored.queue[0].bootstrapReceipt.userKey===row.submission.acceptedUserKey&&restored.queue[1].repeatRemaining==="unlimited");
+    const run=extract(content,"  async function startQueue(","  let scheduled = false;");
+    const completion=run.slice(run.indexOf("if (outcome.submitted && outcome.completed)"),run.indexOf("if (!outcome.completed || state.abort)"));
+    check("acknowledgement does not trigger Auto Stop and stages execution before save",completion.includes("!acknowledging && state.autoStopEnabled")&&completion.indexOf("stageBootstrapExecution(")<completion.indexOf("await storageSet(state)"));
+  }
   const awaitingDecision=new Function(extract(content,"  function retryAwaitingDecision(","  async function retryAwaitingResponse(")+";return retryAwaitingDecision;")();
   const receipt={id:"row",text:"continue",repeatRemaining:993,status:"awaiting-response",submission:{acceptedUserKey:"user:id:current:8:fixture"}};
   check("Retry never resends a submitted head while native response is incomplete",awaitingDecision(receipt,false,receipt.submission.acceptedUserKey)==="wait");
@@ -638,7 +700,7 @@ async function runChecks(read, URLCtor = URL) {
   const debugInput={nodeType:1,tagName:"INPUT",attributes:[{name:"value",value:"secret-draft"}],matches:()=>true,childNodes:[]};
   check("effort capture excludes composer input",effortFn.effortDebugHtml(debugInput).html==="<redacted-element/>");
   check("effort failure embedded in standard diagnostics",content.includes("reasoningSelectionFailure:reasoningPreference.lastFailure"));
-  check("queued and scheduled sends verify High before final native click",content.includes("await requireHighReasoningEffort();")&&content.includes('if (!reasoningReady()) throw new Error("High reasoning effort'));
+  check("queued and scheduled sends verify High before final native click",content.includes("await requireHighReasoningEffort();")&&content.includes('if (item?.bootstrapPhase ? !bootstrapReasoningReady(item) : !reasoningReady()) throw new Error("High reasoning effort'));
   {
   Object.assign(effortState,{useCurrentModel:true,running:true,scopeKey:effortPath,activeRunScope:effortPath});
   effort="medium";effortOpen=false;const clicksBeforePolicy=effortClick;
@@ -800,7 +862,7 @@ async function runChecks(read, URLCtor = URL) {
   const report=f.composerMismatchDiagnostic("secret handoff\nline");
   check("draft comparison contains counts but no prompt text",report.firstDifference>=0&&report.expected.lines===2&&!JSON.stringify(report).includes("secret handoff")&&!JSON.stringify(report).includes('"part"'));
   check("composer-draft recovery requires exact owned draft",content.includes('["send-control-timeout","composer-draft"].includes(value.lastFailureCode)')&&extract(content,"  function canRecoverPreparedTimeout(","  async function recoverPreparedAfterManualSend(").includes("ownsPreparedComposer(head)&&isConversationReadyToSubmit()"));
-  check("native click still follows durable sending marker",content.includes('item.status="sending";\n    if (!(await storageSet(state)))')&&content.includes('assertReadyForSubmission(snapshot,item.text);'));
+  check("native click still follows durable sending marker",content.includes('item.status="sending";\n    if (!(await storageSet(state)))')&&content.includes('assertReadyForSubmission(snapshot,item.text,item);'));
   }
 
   {

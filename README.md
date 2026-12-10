@@ -5,7 +5,7 @@
 
 **A local-first Firefox extension for sequential prompts, repeated tasks, scheduled queues, and conversation handoff on ChatGPT.**
 
-**Version 0.9.65 · Manifest V3 · Desktop-first · English / Chinese UI**
+**Version 0.9.66 · Manifest V3 · Desktop-first · English / Chinese UI**
 
 [GitHub repository](https://github.com/hacrot3000/chatqueue/) · [Screenshots](#screenshots) · [Installation](#installation) · [Quick start](#quick-start) · [Automatic conversation handoff](#automatic-conversation-handoff) · [Privacy and security](#privacy-and-security) · [Troubleshooting](#troubleshooting)
 </div>
@@ -417,3 +417,8 @@ ChatQueue recognizes the new native model-picker radio list and explicitly label
 
 
 In the Rollover tab, click **Copy** next to **Save** to copy the entire current Start new conversation messages editor to the clipboard, including unsaved changes. Copy does not save or modify the queue and does not append the Auto Stop instruction.
+
+
+### Two-step Start message fallback (0.9.66)
+
+When Require High is enabled and the verified empty continuation chat cannot select High, ChatQueue sends the frozen Start message with the suffix `Chỉ ghi nhận thông tin, chưa thực hiện` (record information only; do not execute yet). After a verified completed response, the queue atomically replaces that one-shot row with `hãy thực hiện` (please execute), selects and verifies High, then sends it and waits for completion. Only then does the regular queue resume. The acknowledgement does not trigger Auto Stop; the execution response and later responses can. Both phases preserve their submission receipts on reload and Retry. No ordinary prompt bypasses High. If High remains unavailable, Retry after choosing High; the execution row and remaining queue are retained. Use current model mode and Work mode retain their existing selection behavior. The acknowledgement is an instruction to the model, not a guarantee of model behavior.
