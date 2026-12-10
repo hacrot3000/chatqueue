@@ -5,7 +5,7 @@
 
 **A local-first Firefox extension for sequential prompts, repeated tasks, scheduled queues, and conversation handoff on ChatGPT.**
 
-**Version 0.9.66 · Manifest V3 · Desktop-first · English / Chinese UI**
+**Version 0.9.67 · Manifest V3 · Desktop-first · English / Chinese UI**
 
 [GitHub repository](https://github.com/hacrot3000/chatqueue/) · [Screenshots](#screenshots) · [Installation](#installation) · [Quick start](#quick-start) · [Automatic conversation handoff](#automatic-conversation-handoff) · [Privacy and security](#privacy-and-security) · [Troubleshooting](#troubleshooting)
 </div>
@@ -422,3 +422,8 @@ In the Rollover tab, click **Copy** next to **Save** to copy the entire current 
 ### Two-step Start message fallback (0.9.66)
 
 When Require High is enabled and the verified empty continuation chat cannot select High, ChatQueue sends the frozen Start message with the suffix `Chỉ ghi nhận thông tin, chưa thực hiện` (record information only; do not execute yet). After a verified completed response, the queue atomically replaces that one-shot row with `hãy thực hiện` (please execute), selects and verifies High, then sends it and waits for completion. Only then does the regular queue resume. The acknowledgement does not trigger Auto Stop; the execution response and later responses can. Both phases preserve their submission receipts on reload and Retry. No ordinary prompt bypasses High. If High remains unavailable, Retry after choosing High; the execution row and remaining queue are retained. Use current model mode and Work mode retain their existing selection behavior. The acknowledgement is an instruction to the model, not a guarantee of model behavior.
+
+
+### Terminal context-limit recovery (0.9.67)
+
+A verified native maximum-length warning ends the response monitor without marking an unfinished response successful. A pending continuation journal can retry its verified clean-project route even when ChatGPT removes the Start new chat button. Idle or error-paused queues with remaining work are rechecked on the periodic tick and on tab wake, while explicit Stop, Auto Stop, future schedules, active work and unrelated drafts remain protected. The same atomic storage transaction that moves the queue records a source-side transfer receipt. A source with only an ambiguous retained attempt cannot start a duplicate continuation. The old chat reports transferred item counts rather than implying it is still waiting. Empty source queues cannot create a fresh Start message from stale journals. Older installations may not have a transfer receipt; a diagnostic with zero local rows is not evidence that the queue was deleted or transferred to a particular destination.

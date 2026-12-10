@@ -41,6 +41,7 @@
     rolloverNavigationAttempts: 0,
     rolloverRetryAt: 0,
     rolloverDraft: null,
+    rolloverTransfer: null,
     standaloneRolloverConfirmed: false,
     rolloverDraftCheckAt: 0,
     rolloverDraftNotice: "",
@@ -498,6 +499,7 @@
       autoStopEnabled: value.autoStopEnabled === true,
       useCurrentModel: value.useCurrentModel === true,
       rolloverId: String(value.rolloverId || ""),
+      rolloverTransfer: value.rolloverTransfer?.sourceScope===normalizedScopeKey ? value.rolloverTransfer : null,
       standaloneRolloverConfirmed: value.standaloneRolloverConfirmed===true,
       rolloverDraft: value.rolloverDraft?.id && (normalizedScopeKey.startsWith("draft-tab:") || value.queue[0]?.kind==="rollover" && !value.rolloverDraft.acceptedUserKey) ? value.rolloverDraft : null,
       queue: value.queue.map(({ id, text, status, submission, kind, promptId, repeatRemaining, bootstrapPhase, bootstrapReceipt }) => ({
@@ -561,6 +563,7 @@
     state.autoStopEnabled = saved.autoStopEnabled === true;
     state.useCurrentModel = saved.useCurrentModel === true;
     state.rolloverId = String(saved.rolloverId || "");
+    state.rolloverTransfer = saved.rolloverTransfer?.id && saved.rolloverTransfer.sourceScope===saved.scopeKey ? saved.rolloverTransfer : null;
     state.standaloneRolloverConfirmed=saved.standaloneRolloverConfirmed===true;
     state.rolloverDraft = saved.rolloverDraft?.id ? saved.rolloverDraft : null;
     if(saved.queue?.length && typeof state.reloadRecoveryCandidate!=="undefined") state.reloadRecoveryCandidate=null;
@@ -1594,6 +1597,16 @@
     if (!isConversationViewCurrent()) return;
 
     const signature = getLastAssistantSignature();
+    // A native max-context error is terminal, not a slow assistant reply.
+    // Do not announce successful completion or clear a queued receipt.
+    const lengthNotice=(monitor.active||monitor.pendingUser)?findConversationLimitNotice():null;
+    if(lengthNotice && !rolloverSourceBusy(lengthNotice)) {
+      monitor.active=false;monitor.pendingUser=false;monitor.pendingUserAt=0;
+      monitor.activitySeen=false;monitor.stableIdleTicks=0;
+      monitor.lastUserCount=counts.user;monitor.lastAssistantCount=counts.assistant;
+      monitor.lastAssistantSignature=signature;
+      return;
+    }
     const assistantKey = getTurnIdentity(getLatestAssistantTurn(), "assistant");
     if (assistantKey) monitor.lastAssistantKey = assistantKey;
     const assistantChanged = Boolean(signature && signature !== monitor.lastAssistantSignature);
@@ -3506,7 +3519,8 @@
     const hasScheduled = state.scheduleItems.length > 0;
     const transferPending=Boolean(state.rolloverJournal?.id || state.rolloverId);
     const recoveryAvailable=Boolean(state.reloadRecoveryCandidate?.scope===state.scopeKey && !hasQueue);
-    const hasPending = hasQueue || hasScheduled || state.queueStartAt > 0 || transferPending || recoveryAvailable || state.pausedReason==="condition-met";
+    const transferred=Boolean(state.rolloverTransfer?.id && !hasUntransferredRolloverWork(state));
+    const hasPending = hasQueue || hasScheduled || state.queueStartAt > 0 || transferPending || recoveryAvailable || state.pausedReason==="condition-met" || transferred;
     bar.classList.toggle("cqs-empty", !hasPending);
     bar.classList.toggle("cqs-running", state.running);
     bar.hidden = !hasPending;
@@ -3531,6 +3545,8 @@
       setTextIfChanged(preview,"Preserved continuation queue — Recover queue after checking the first message");
     } else if (state.pausedReason==="condition-met") {
       setTextIfChanged(preview, "Auto Stop: task complete [CHATQUEUE:DONE] — remaining queue preserved");
+    } else if (transferred && !transferPending && !state.storageFault) {
+      setTextIfChanged(preview,"Continuation transferred — "+state.rolloverTransfer.movedCount+" queued items moved; "+state.rolloverTransfer.retainedCount+" unconfirmed attempts retained here. Check the continuation chat/tab.");
     } else if (hasQueue) {
       if (state.storageFault) {
         setTextIfChanged(preview, "Extension storage failed — copy unsaved messages before reload");
@@ -3568,7 +3584,7 @@
         },
       ));
     } else {
-      setTextIfChanged(preview, state.lastError || tr("目前沒有佇列訊息", "The queue is empty"));
+      setTextIfChanged(preview, state.lastFailureCode==="conversation-length-limit"?"Context limit — no queued messages in this conversation. Check the continuation chat/tab.":state.lastError || tr("目前沒有佇列訊息", "The queue is empty"));
     }
 
     stopBtns.forEach((btn) => {
@@ -3616,7 +3632,7 @@
       setTextIfChanged(modelPolicy,state.useCurrentModel?"Require High":"Use current model");
       setTextIfChanged(manager.querySelector("[data-cqs-model-policy-status]"),state.useCurrentModel?"Use current model — no automatic model switching for this queue.":"Require High — automatic selection and verification before sending.");
     }
-    const status=state.storageFault?"Storage error":state.scopeSwitching?"Switching":transferPending?"Transferring":recoveryAvailable?"Recovery needed":state.pausedReason==="condition-met"?"Task complete":state.pausedReason==="error"?"Paused · Retry":state.pausedReason==="stopped"?"Stopped":state.running?"Running":state.queueStartAt?"Scheduled":hasQueue?"Ready":"Idle";
+    const status=state.storageFault?"Storage error":state.scopeSwitching?"Switching":transferPending?"Transferring":recoveryAvailable?"Recovery needed":state.pausedReason==="condition-met"?"Task complete":transferred?"Transferred":!hasQueue&&state.lastFailureCode==="conversation-length-limit"?"Context limit · Empty":state.pausedReason==="error"?"Paused · Retry":state.pausedReason==="stopped"?"Stopped":state.running?"Running":state.queueStartAt?"Scheduled":hasQueue?"Ready":"Idle";
     const drawerState=manager.querySelector("[data-cqs-drawer-state]");
     setTextIfChanged(drawerState,status);drawerState.dataset.running=String(state.running&&!state.pausedReason&&!state.storageFault);
     setTextIfChanged(manager.querySelector("[data-cqs-drawer-auto]"),"Auto Stop "+((recoveryAvailable?state.reloadRecoveryCandidate.autoStopEnabled:state.autoStopEnabled)?"On":"Off"));
@@ -3626,7 +3642,7 @@
     setTextIfChanged(manager.querySelector("[data-cqs-metric-scheduled]"),String(state.scheduleItems.length));
     setTextIfChanged(manager.querySelector("[data-cqs-metric-preserved]"),String(recoveryAvailable?state.reloadRecoveryCandidate.count:0));
     setTextIfChanged(manager.querySelector("[data-cqs-drawer-status]"),preview.textContent);
-    setTextIfChanged(manager.querySelector("[data-cqs-transfer-state]"),recoveryAvailable?"Preserved queue: "+state.reloadRecoveryCandidate.count+" items · "+state.reloadRecoveryStage:transferPending?"Transfer pending · "+(state.rolloverBlock||"verifying"):state.rolloverDraft?.id?"Handoff staged · "+state.draftMigrationStage:"No pending transfer");
+    setTextIfChanged(manager.querySelector("[data-cqs-transfer-state]"),recoveryAvailable?"Preserved queue: "+state.reloadRecoveryCandidate.count+" items · "+state.reloadRecoveryStage:transferPending?"Transfer pending · "+(state.rolloverBlock||"verifying"):state.rolloverDraft?.id?"Handoff staged · "+state.draftMigrationStage:transferred?"Transfer committed · "+state.rolloverTransfer.movedCount+" queued items moved":"No pending transfer");
     const effective=manager.querySelector("[data-cqs-effective-start]");
     const effectiveText=state.rolloverDraft?.binding?.text??composeRolloverMessage(recoveryAvailable?state.reloadRecoveryCandidate:state);
     if(effective.value!==effectiveText) effective.value=effectiveText;
@@ -4509,11 +4525,20 @@
     });
   }
 
+  // A source may retain ONE ambiguous attempt after a successful transfer.
+  // That receipt is not new work and must never generate another handoff.
+  function hasUntransferredRolloverWork(value) {
+    if(!value.queue?.length) return false;
+    if(!value.rolloverTransfer?.id) return true;
+    return value.queue.some(item=>!["sending","uncertain","awaiting-response"].includes(item.status)
+      || item.repeatRemaining==="unlimited" || normalizeRepeatRemaining(item.repeatRemaining)>1);
+  }
+
   function planRollover(saved, id, newScope, marker=null) {
     if(marker && (marker.id!==id || saved.scopeKey!==marker.scope || !rolloverBindingMatches(saved,marker))) return null;
     const text = marker?.binding?.text ?? composeRolloverMessage(saved);
     if (!text || saved.rolloverId !== id || saved.pausedReason !== "error" || !Array.isArray(saved.queue)
-      || saved.queue.some(item => item.kind === "rollover")) return null;
+      || !hasUntransferredRolloverWork(saved) || saved.queue.some(item => item.kind === "rollover")) return null;
     const retained=[], pending=[];
     for (const item of saved.queue) {
       const remaining=normalizeRepeatRemaining(item.repeatRemaining);
@@ -4525,8 +4550,9 @@
       } else pending.push({...item,repeatRemaining:remaining,status:"pending",submission:null});
     }
     return {
-      source: {...saved, rolloverId:"", queue:retained, pausedReason:"error", failureCode:"conversation-length-limit", queueStartAt:0},
-      target: {...saved, scopeKey:newScope, conversationId:"", savedPath:"", rolloverId:"", pausedReason:"", failureCode:"", autoStopEnabled:saved.autoStopEnabled===true,
+      source: {...saved, rolloverId:"", queue:retained, pausedReason:"error", failureCode:"conversation-length-limit", queueStartAt:0,
+        rolloverTransfer:{id,sourceScope:saved.scopeKey||marker?.scope||"",targetScope:newScope,movedCount:pending.length,retainedCount:retained.length,at:Date.now()}},
+      target: {...saved, scopeKey:newScope, conversationId:"", savedPath:"", rolloverId:"", rolloverTransfer:null, pausedReason:"", failureCode:"", autoStopEnabled:saved.autoStopEnabled===true,
         queue:[{id:"rollover-"+id,text,kind:"rollover",repeatRemaining:1,status:"pending",submission:null},...pending]},
     };
   }
@@ -4802,8 +4828,8 @@
     if (state.tabId < 0) return blockRollover("tab-unavailable");
     if (state.pausedReason==="condition-met") return false;
     if (!state.newConversationMessage.trim()) return blockRollover("handoff-missing");
-    if (!state.queue.length) return false;
-    if (state.abort || state.storageFault || getScopeKeyForLocation() !== scope) return blockRollover("source-state-changed");
+    if (!hasUntransferredRolloverWork(state)) return blockRollover(state.rolloverTransfer?.id?"already-transferred":"no-pending-queue");
+    if (state.abort || state.userStopped || state.storageFault || getScopeKeyForLocation() !== scope) return blockRollover("source-state-changed");
     if (state.rolloverId || state.rolloverJournal?.id) return blockRollover("transfer-already-pending");
     if (state.queue.some(item => item.kind === "rollover")) return blockRollover("handoff-already-pending");
     if (rolloverSourceBusy(findConversationLimitNotice())) return blockRollover("source-busy");
@@ -4815,7 +4841,9 @@
     if(project!=="standalone") state.standaloneRolloverConfirmed=false;
     // A stale same-tab journal must not be overwritten by a new task.
     const prior=await storageReadKey(rolloverJournalKey());
-    if(state.storageFault || state.scopeKey!==scope || getScopeKeyForLocation()!==scope || state.abort || state.rolloverId || state.rolloverJournal?.id) return false;
+    if(state.storageFault || state.scopeKey!==scope || getScopeKeyForLocation()!==scope || state.abort || state.userStopped || state.rolloverId || state.rolloverJournal?.id) return false;
+    const currentNotice=findConversationLimitNotice();
+    if(!currentNotice || rolloverSourceBusy(currentNotice) || normalizeText(getComposerText())) return blockRollover("source-state-changed");
     if(prior?.id) return blockRollover("transfer-already-pending");
     const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now(), navigationIntent:true, cleanProjectRoute:true, binding:makeRolloverBinding(state,scope), ...(project==="standalone"?{standaloneConfirmed:true}:{})};
     state.rolloverId = id;
@@ -4849,6 +4877,7 @@
       const saved=await storageGet(scope);
       if (!saved || getScopeKeyForLocation()!==scope || !findConversationLimitNotice()) return;
       applySavedQueueState(saved);
+      if(!hasUntransferredRolloverWork(state) || state.pausedReason==="condition-met" || (!manual && (state.userStopped || state.pausedReason==="stopped" || queueStartPending()))) return;
       state.pausedReason="error";
       state.lastFailureCode="conversation-length-limit";
       if (!projectFromConversationPath(location.pathname)&&isStandaloneConversationPath(location.pathname)&&!state.standaloneRolloverConfirmed) {
@@ -4858,14 +4887,21 @@
         if (getScopeKeyForLocation()!==scope||location.pathname!==path||state.storageFault||!findConversationLimitNotice()||state.leaseExpiresAt<=Date.now()) return;
         state.standaloneRolloverConfirmed=true;
       }
+      // An explicit Retry is allowed to resume a previously stopped queue;
+      // the automatic recovery path must never override that decision.
+      if(manual) state.userStopped=false;
       if(reconcileLengthLimitedHead()) {
         const result=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_SAVE",scopeKey:scope,token:state.leaseToken,snapshot:serializeQueueState(state,scope)});
         if(!result.ok) {applySavedQueueState(saved);showToast("Auto Stop could not be saved; queue preserved.");return;}
         showToast("Auto Stop: task complete. Remaining queue preserved.");
         return;
       }
+      if(!hasUntransferredRolloverWork(state)) {
+        if(!(await storageSet(state,scope))) applySavedQueueState(saved);
+        return;
+      }
       prepared=await prepareConversationRollover(scope);
-      if (!prepared) showToast("Continuation blocked: confirm project route, empty composer, and handoff settings.");
+      if (!prepared && manual) showToast("Continuation blocked: confirm project route, empty composer, and handoff settings.");
     } finally {
       if (acquired) await releaseQueueLease(scope);
       state.queueStartEditing=false;
@@ -4907,13 +4943,18 @@
   }
 
   async function navigateCleanRollover(journal) {
-    if (state.rolloverRecovering || state.storageFault || state.running || state.rolloverJournal?.id!==journal.id) return;
+    if (state.rolloverRecovering || state.storageFault || state.running || state.userStopped || state.rolloverJournal?.id!==journal.id) return;
     state.rolloverRecovering=true;
+    state.rolloverNavigationAt=Date.now();
     try {
       const stored=await storageReadKey(rolloverJournalKey());
       const source=await storageGet(journal.scope), target=await storageGet("draft-tab:"+state.tabId);
-      if (!validRolloverJournal(stored) || stored.id!==journal.id || !planRollover(source||{},journal.id,"draft-tab:"+state.tabId,stored)
-        || state.storageFault || location.pathname!==journal.sourcePath || normalizeText(getComposerText()) || rolloverSourceBusy(findConversationLimitNotice())) return;
+      if (!validRolloverJournal(stored) || stored.id!==journal.id || !planRollover(source||{},journal.id,"draft-tab:"+state.tabId,stored))
+        return blockRollover("source-plan-invalid");
+      const notice=findConversationLimitNotice();
+      if (!notice || state.storageFault || state.userStopped || state.rolloverJournal?.id!==journal.id || state.scopeKey!==journal.scope
+        || getScopeKeyForLocation()!==journal.scope || location.pathname!==journal.sourcePath || normalizeText(getComposerText()) || rolloverSourceBusy(notice))
+        return blockRollover("source-state-changed");
       if (!compatibleRolloverDraft(target,source)) {
         await openCleanRolloverTab(journal);
         return;
@@ -4921,8 +4962,13 @@
       const next={...stored,fallbackAt:Date.now()};
       if (!(await storageWriteKey(rolloverJournalKey(),next))) return;
       state.rolloverJournal=next;
+      const liveNotice=findConversationLimitNotice();
+      if(!liveNotice || state.storageFault || state.userStopped || state.scopeKey!==journal.scope
+        || getScopeKeyForLocation()!==journal.scope || location.pathname!==journal.sourcePath
+        || normalizeText(getComposerText()) || rolloverSourceBusy(liveNotice)) return blockRollover("source-state-changed");
       state.rolloverNavigationAt=Date.now();
       state.rolloverNavigationAttempts++;
+      state.rolloverBlock="";
       location.assign(rolloverProjectPath(next));
     } finally {state.rolloverRecovering=false;renderUi();}
   }
@@ -5075,7 +5121,7 @@
 
   async function recoverRolloverDraftAfterReload(manual=false) {
     if (!state.initialized || state.storageFault || state.scopeSwitching || state.running || state.runPromise || state.rolloverRecovering || state.queueStartEditing || state.scheduledSendActive
-      || state.queue.length || state.queueStartAt || !isConversationScope(state.scopeKey)
+      || state.queue.length || state.queueStartAt || state.rolloverTransfer?.id || !isConversationScope(state.scopeKey)
       || state.scopeKey!==getScopeKeyForLocation() || state.tabId<0 || !(firefoxApi||chromeApi)?.storage?.local || (!manual&&Date.now()<state.rolloverDraftCheckAt)) return false;
     state.rolloverDraftCheckAt=Date.now()+5000;
     state.rolloverRecovering=true;
@@ -5148,6 +5194,26 @@
     }
   }
 
+  // The clean route is derived from a verified durable journal, not from
+  // a button. A text-only native maximum-length warning is sufficient.
+  function canRetryRolloverNavigation(value,notice,now=Date.now()) {
+    const journal=value.rolloverJournal;
+    return Boolean(journal?.id && journal.id===value.rolloverId && notice
+      && (journal.cleanProjectRoute===true || notice.button)
+      && (!value.rolloverNavigationAt || now-value.rolloverNavigationAt>=5000)
+      && (value.rolloverNavigationAttempts||0)<3);
+  }
+
+  function canAutoStartLengthRollover(value,notice,now=Date.now()) {
+    return Boolean(notice && hasUntransferredRolloverWork(value)
+      && !value.userStopped && !["stopped","condition-met"].includes(value.pausedReason)
+      && !value.rolloverId && !value.rolloverJournal?.id && !value.queueStartEditing
+      && !value.queue.some(item=>item.kind==="rollover")
+      && String(value.newConversationMessage||"").trim()
+      && (!value.queueStartAt || value.queueStartAt<=now)
+      && now>=(value.rolloverRetryAt||0));
+  }
+
   async function checkRolloverRecovery() {
     if (!state.initialized || state.scopeSwitching || state.running || state.runPromise || state.queueStartEditing || state.scheduledSendActive || state.rolloverRecovering || state.storageFault || state.userStopped) return;
     if (state.scopeKey !== getScopeKeyForLocation()) return;
@@ -5156,21 +5222,24 @@
       state.originalHandoffRetryAt=Date.now()+15000;
       await retryAwaitingResponse(false);return;
     }
-    if (isConversationScope(state.scopeKey) && !state.queue.length && await recoverRolloverDraftAfterReload()) return;
+    if (isConversationScope(state.scopeKey) && !state.queue.length && !state.rolloverTransfer?.id && !state.rolloverJournal?.id && await recoverRolloverDraftAfterReload()) return;
     if (!state.rolloverJournal?.id) {
-      if (state.pausedReason==="error" && state.lastFailureCode==="conversation-length-limit" && !state.rolloverId
-        && state.newConversationMessage.trim() && !state.queue.some(item=>item.kind==="rollover")
+      // Also recover an idle/paused queue whose run never classified the
+      // terminal warning (e.g. after reload or a hidden-tab interruption).
+      const notice=state.queue.length?findConversationLimitNotice():null;
+      if (canAutoStartLengthRollover(state,notice)
         && (projectFromConversationPath(location.pathname)||state.standaloneRolloverConfirmed&&isStandaloneConversationPath(location.pathname))
-        && Date.now()>=state.rolloverRetryAt && findConversationLimitNotice() && !rolloverSourceBusy(findConversationLimitNotice()) && !normalizeText(getComposerText())) {
+        && !rolloverSourceBusy(notice) && !normalizeText(getComposerText())) {
         state.rolloverRetryAt=Date.now()+10000;
         await retryConversationRollover();
       }
       return;
     }
     if (state.rolloverId && state.rolloverJournal.id===state.rolloverId && location.pathname===state.rolloverJournal.sourcePath) {
-      // A text-only warning can gain its native button later. Retry navigation
-      // only once per loaded page, or after an explicit user retry.
-      if ((!state.rolloverNavigationAt || Date.now()-state.rolloverNavigationAt>=5000) && state.rolloverNavigationAttempts<3 && findConversationLimitNotice()?.button) navigateConversationRollover();
+      // Do not wait indefinitely for the optional native Start new chat
+      // button when the journal already authorizes a clean project route.
+      const notice=findConversationLimitNotice();
+      if(canRetryRolloverNavigation(state,notice)) navigateConversationRollover();
       return;
     }
     if (normalizeText(getComposerText()) && await recoverCarriedRolloverDraft()) return;
@@ -5409,7 +5478,7 @@
           lastLeaseAttempt:state.lastLeaseAttemptScope===state.scopeKey?state.lastLeaseAttempt:null,
           leaseFailureCount: state.leaseFailureCount, leaseValid: Boolean(state.leaseToken && state.leaseExpiresAt>Date.now()),
           leaseInterrupted: state.leaseInterrupted, leaseRemainingMs: Math.max(0,state.leaseExpiresAt-Date.now()), userStopped: state.userStopped,
-          handoffConfigured: Boolean(state.newConversationMessage.trim()), transferPending: Boolean(state.rolloverId || state.rolloverJournal?.id), rolloverBlock: state.rolloverBlock },
+          handoffConfigured: Boolean(state.newConversationMessage.trim()), transferPending: Boolean(state.rolloverId || state.rolloverJournal?.id), transferCommitted:Boolean(state.rolloverTransfer?.id), transferMovedCount:state.rolloverTransfer?.movedCount??null, transferRetainedCount:state.rolloverTransfer?.retainedCount??null, rolloverBlock: state.rolloverBlock },
         page: { conversation: Boolean(getConversationId()), visibility: document.visibilityState,
           readyState: document.readyState, focused: document.hasFocus() },
         signals: { composer: diagnosticAncestry(input), composerRoot: diagnosticAncestry(root),
@@ -7007,8 +7076,9 @@
     setInterval(checkQueueStart, 1000);
     setInterval(checkRolloverRecovery, 1500);
     setInterval(()=>{void recoverPreparedAfterManualSend();},1500);
-    document.addEventListener("visibilitychange", checkQueueStart);
-    window.addEventListener("focus", checkQueueStart);
+    const checkOnWake=()=>{checkQueueStart();void checkRolloverRecovery();};
+    document.addEventListener("visibilitychange", checkOnWake);
+    window.addEventListener("focus", checkOnWake);
     setInterval(() => { void switchQueueScopeIfNeeded(); }, 400);
   }
 

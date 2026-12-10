@@ -1239,7 +1239,9 @@
       const key=scope=>"cqs_queue_sender_state_v5:"+encodeURIComponent(scope);
       const source=await storageGet(key(journal.scope));
       if (!source || source.scopeKey!==journal.scope || (journal.binding && (journal.binding.scope!==journal.scope || journal.binding.raw!==source.newConversationMessage || journal.binding.autoStopEnabled!==(source.autoStopEnabled===true))) || source.rolloverId!==journal.id || source.pausedReason!=="error" || (standalone&&source.standaloneRolloverConfirmed!==true) || !String(source.newConversationMessage||"").trim()
-        || !Array.isArray(source.queue) || source.queue.some(item=>item.kind==="rollover")) return {ok:false,reason:"source-plan-invalid"};
+        || !Array.isArray(source.queue) || !source.queue.length || source.queue.some(item=>item.kind==="rollover")
+        || (source.rolloverTransfer?.id && !source.queue.some(item=>!["sending","uncertain","awaiting-response"].includes(item.status)
+          || item.repeatRemaining==="unlimited" || Number.isSafeInteger(item.repeatRemaining)&&item.repeatRemaining>1))) return {ok:false,reason:"source-plan-invalid"};
       const oldDraft="draft-tab:"+tabId;
       const {leases}=await readQueueLeaseState();
       if (leases[journal.scope] || leases[oldDraft]) return {ok:false,reason:"transfer-lock-unavailable"};
