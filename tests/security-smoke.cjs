@@ -594,7 +594,7 @@ async function runChecks(read, URLCtor = URL) {
     const predicates=extract(content,"  function canRetryRolloverNavigation(","  async function checkRolloverRecovery(");
     const bgHelpers=extract(bg,"  function interruptedExecutionReceipt(","  function openRolloverCleanTab(");
     const validator=new Function(bgHelpers+";return rolloverSourceHandoffAllowed;")();
-    const f=new Function("normalizeRepeatRemaining","composeRolloverMessage","rolloverBindingMatches",src+predicates+";return {interruptedExecutionReceipt,rolloverSourceHandoffAllowed,planRollover,canAutoStartLengthRollover,hasUntransferredRolloverWork};")(repeats.normalizeRepeatRemaining,v=>v.newConversationMessage,()=>true);
+    const f=new Function("normalizeRepeatRemaining","composeRolloverMessage","rolloverBindingMatches",src+predicates+";return {interruptedExecutionReceipt,rolloverSourceHandoffAllowed,interruptedExecutionSourceVerified,planRollover,canAutoStartLengthRollover,hasUntransferredRolloverWork};")(repeats.normalizeRepeatRemaining,v=>v.newConversationMessage,()=>true);
     const scope="conversation:abcdefgh",path="/g/g-p-test/c/abcdefgh",target="draft-tab:12";
     const head={id:"rollover-old-execute",kind:"rollover",bootstrapPhase:"execute",text:"hãy thực hiện",repeatRemaining:1,status:"awaiting-response",submission:{scopeKey:scope,path,acceptedUserKey:"user:id:execution:13:abcd",prepared:false},bootstrapReceipt:{scope,path,userKey:"user:id:ack:42:beef"}};
     const tail={id:"q",text:"tiếp",kind:"",status:"pending",submission:null,repeatRemaining:"unlimited"};
@@ -619,7 +619,19 @@ async function runChecks(read, URLCtor = URL) {
     new Function("state","uid","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function applySavedQueueState(","  async function refreshQueueLimit(")+";return applySavedQueueState;")(restored,()=>"id",v=>v||"",repeats.normalizeRepeatRemaining)(JSON.parse(JSON.stringify(save(saved,scope))));
     restored.scopeKey=scope;
     check("existing v0.9.67 accepted execute survives reload and can recover",f.rolloverSourceHandoffAllowed(restored,journal)&&f.planRollover(restored,journal.id,target,journal)?.target.queue[1].repeatRemaining==="unlimited");
-    check("live source verifies accepted identity before authorizing special transfer",content.includes("acceptedSubmissionKey(state.queue[0])===execution.userKey")&&content.includes("!executionStillVerified()"));
+    // cannotrety_(1).json: valid accepted execution receipt, two reloads,
+    // current native length alert, but DOM renders a different user prompt.
+    const evidence={currentView:true,liveKey:"",nativeLengthAlert:true,busy:false,draft:false,latestAssistant:false};
+    const verify=(v=idle,r=receipt,e=evidence,s=scope,p=path)=>f.interruptedExecutionSourceVerified(v,r,s,p,e);
+    check("terminal native alert recovers accepted execute despite stale DOM",verify());
+    check("exact live acceptance still works",verify(idle,receipt,{...evidence,liveKey:receipt.userKey,nativeLengthAlert:false}));
+    check("fallback requires native alert, current idle view, empty draft and no visible latest assistant",[
+      {nativeLengthAlert:false},{currentView:false},{busy:true},{draft:true},{latestAssistant:true}
+    ].every(change=>!verify(idle,receipt,{...evidence,...change})));
+    check("fallback rejects wrong source, forged receipt, missing terminal failure or pending transfer",!verify(idle,receipt,evidence,scope,"/c/other")
+      &&!verify(idle,{...receipt,userKey:"other"})&&!verify({...idle,lastFailureCode:"queue-error"})
+      &&!verify({...idle,rolloverDraft:{id:"pending"}}));
+    check("live source revalidates accepted receipt before journal creation",content.includes("interruptedExecutionSourceVerified(state,execution,scope,location.pathname")&&content.includes("!executionStillVerified()"));
   }
   check("prepared marker is durable before insertion and actual click",content.indexOf('item.status="prepared";\n      item.submission=snapshot;')<content.indexOf("setComposerText(item.text);",content.indexOf('item.status="prepared";\n      item.submission=snapshot;'))&&content.includes('item.status="uncertain";\n      send.click();'));
   check("manual prepared send recovery saves under live lease",content.includes("async function recoverPreparedAfterManualSend()")&&content.includes("!preparedSubmissionAccepted(item)"));

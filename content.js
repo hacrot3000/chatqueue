@@ -4555,6 +4555,19 @@
       && ["id","scope","path","userKey","ackKey"].every(key=>proof[key]===receipt[key]));
   }
 
+  // At a terminal native length alert, the mounted transcript may expose
+  // another (older or newer) user bubble instead of the accepted execution.
+  // A durable same-route receipt can authorize moving only never-sent work.
+  // It does NOT prove completion or authorize resending the old execution.
+  function interruptedExecutionSourceVerified(value,execution,scope,path,evidence) {
+    if(!execution || value.scopeKey!==scope || execution.scope!==scope || execution.path!==path
+      || !rolloverSourceHandoffAllowed(value,{scope,sourcePath:path,interruptedExecution:execution})
+      || !evidence.currentView) return false;
+    if(evidence.liveKey===execution.userKey) return true;
+    return Boolean(value.lastFailureCode==="conversation-length-limit" && evidence.nativeLengthAlert
+      && !evidence.busy && !evidence.draft && !evidence.latestAssistant);
+  }
+
   // A source may retain ONE ambiguous attempt after a successful transfer.
   // That receipt is not new work and must never generate another handoff.
   function hasUntransferredRolloverWork(value) {
@@ -4862,11 +4875,18 @@
     if (state.abort || state.userStopped || state.storageFault || getScopeKeyForLocation() !== scope) return blockRollover("source-state-changed");
     if (state.rolloverId || state.rolloverJournal?.id) return blockRollover("transfer-already-pending");
     const execution=state.queue.some(item=>item.kind==="rollover")?interruptedExecutionReceipt(state):null;
-    const executionStillVerified=()=>!state.queue.some(item=>item.kind==="rollover")&&!execution
-      || Boolean(execution && execution.scope===scope && execution.path===location.pathname
-        && rolloverSourceHandoffAllowed(state,{scope,sourcePath:location.pathname,interruptedExecution:execution})
-        && isConversationViewCurrent() && acceptedSubmissionKey(state.queue[0])===execution.userKey);
-    if (!executionStillVerified()) return blockRollover("handoff-already-pending");
+    const executionStillVerified=()=>{
+      if(!state.queue.some(item=>item.kind==="rollover")&&!execution) return true;
+      if(!execution) return false;
+      const notice=findConversationLimitNotice();
+      return interruptedExecutionSourceVerified(state,execution,scope,location.pathname,{
+        currentView:isConversationViewCurrent(),liveKey:acceptedSubmissionKey(state.queue[0]),
+        nativeLengthAlert:Boolean(notice?.node?.closest("aside[role='alert']")),
+        busy:rolloverSourceBusy(notice),draft:Boolean(normalizeText(getComposerText())),
+        latestAssistant:Boolean(getLatestAssistantTurn())
+      });
+    };
+    if (!executionStillVerified()) return blockRollover(execution?"execution-source-unverified":"handoff-already-pending");
     if (rolloverSourceBusy(findConversationLimitNotice())) return blockRollover("source-busy");
     if (normalizeText(getComposerText())) return blockRollover("source-draft");
     state.rolloverBlock = "";
@@ -4936,7 +4956,7 @@
         return;
       }
       prepared=await prepareConversationRollover(scope);
-      if (!prepared && manual) showToast("Continuation blocked: confirm project route, empty composer, and handoff settings.");
+      if (!prepared && manual) showToast("Continuation blocked ["+(state.rolloverBlock||"state-changed")+"]. Queue preserved.",{duration:8000});
     } finally {
       if (acquired) await releaseQueueLease(scope);
       state.queueStartEditing=false;
