@@ -40,6 +40,7 @@
     rolloverNavigationAt: 0,
     rolloverNavigationAttempts: 0,
     rolloverRetryAt: 0,
+    rolloverWatchdog: null,
     rolloverDraft: null,
     rolloverTransfer: null,
     standaloneRolloverConfirmed: false,
@@ -745,6 +746,7 @@
       if (!saved) return;
 
       state.scopeKey = nextScopeKey;
+      state.rolloverWatchdog=null;
       state.reloadRecoveryCandidate=null;
       state.reloadRecoveryStage="idle";
       state.scopePath = location.pathname;
@@ -3555,9 +3557,9 @@
       if (state.storageFault) {
         setTextIfChanged(preview, "Extension storage failed — copy unsaved messages before reload");
       } else if (state.rolloverId) {
-        setTextIfChanged(preview, "Conversation limit: waiting for verified new project chat" + (state.rolloverBlock ? " [" + state.rolloverBlock + "]" : ""));
+        setTextIfChanged(preview, "Conversation limit: waiting for verified new project chat" + (state.rolloverWatchdog?" · auto recovery active":"") + (state.rolloverBlock ? " [" + state.rolloverBlock + "]" : ""));
       } else if (state.lastFailureCode==="conversation-length-limit" && findConversationLimitNotice()) {
-        setTextIfChanged(preview, "Conversation limit — Retry continuation" + (state.rolloverBlock?" ["+state.rolloverBlock+"]":""));
+        setTextIfChanged(preview, "Conversation limit — "+(state.rolloverWatchdog?"Auto recovery active (Retry now available)":"Retry continuation") + (state.rolloverBlock?" ["+state.rolloverBlock+"]":""));
       } else if (state.queue.some(item => item.status === "uncertain")) {
         setTextIfChanged(preview, "Submission uncertain — verify the conversation before retrying");
       } else if (state.pausedReason === "error") {
@@ -3574,7 +3576,7 @@
           : tr("已加入，會自動接續：{preview}", "Queued and will continue automatically: {preview}", { preview: shorten(state.queue[0]?.text || "") }));
       }
     } else if (transferPending) {
-      setTextIfChanged(preview,"Original queue preserved — recover pending handoff" + (state.rolloverBlock?" ["+state.rolloverBlock+"]":""));
+      setTextIfChanged(preview,"Original queue preserved — "+(state.rolloverWatchdog?"auto recovery active":"recover pending handoff") + (state.rolloverBlock?" ["+state.rolloverBlock+"]":""));
     } else if (state.queueStartAt > 0) {
       setTextIfChanged(preview, tr("預定 {time} 開始，等待加入訊息", "Queue starts at {time}; add messages", { time: formatScheduledDisplay(state.queueStartAt) }));
     } else if (hasScheduled) {
@@ -5269,9 +5271,86 @@
       && now>=(value.rolloverRetryAt||0));
   }
 
+  // Retry rounds use a wall-clock deadline, not the number of timer ticks.
+  // Only reset transient navigation/DOM state. The durable failure marker,
+  // uncertain submission, journal and transfer ID remain replay barriers.
+  const ROLLOVER_WATCHDOG_MS=60000;
+
+  function rolloverWatchdogMode(value,scope,path,evidence,now=Date.now()) {
+    if(value.userStopped || value.abort || value.storageFault || value.running || value.runPromise
+      || value.queueStartEditing || value.scopeSwitching || value.rolloverRecovering || value.scheduledSendActive
+      || ["stopped","condition-met"].includes(value.pausedReason) || value.scopeKey!==scope
+      || evidence.busy || evidence.draft || !evidence.ready
+      || (value.queueStartAt && value.queueStartAt>now)) return "";
+    const journal=value.rolloverJournal;
+    if(journal?.id) {
+      if(!validRolloverJournal(journal)) return "";
+      if(path===journal.sourcePath && scope===journal.scope && value.rolloverId===journal.id
+        && evidence.notice && hasUntransferredRolloverWork(value)) return "journal-source";
+      if(isVerifiedProjectDraft(path,journal.project) && isDraftScope(scope)) return "journal-draft";
+      return "";
+    }
+    // An ID without this tab's journal may be owned by a different clean tab.
+    // Never clear it or recreate a transaction solely because time elapsed.
+    if(value.rolloverId || !evidence.notice || !evidence.sourceVerified
+      || !hasUntransferredRolloverWork(value) || !String(value.newConversationMessage||"").trim()
+      || (value.queue.some(item=>item.kind==="rollover")&&!interruptedExecutionReceipt(value))
+      || (!value.rolloverBlock && value.lastFailureCode!=="conversation-length-limit")) return "";
+    return "source";
+  }
+
+  function advanceRolloverWatchdog(previous,mode,scope,path,id,now=Date.now()) {
+    if(!mode) return {record:null,restart:false};
+    const key=JSON.stringify([mode,scope,path,id||""]);
+    if(previous?.key!==key || !Number.isFinite(previous.since) || previous.since>now)
+      return {record:{key,since:now,round:0},restart:false};
+    if(now-previous.since<ROLLOVER_WATCHDOG_MS) return {record:previous,restart:false};
+    return {record:{key,since:now,round:(previous.round||0)+1},restart:true};
+  }
+
+  function resetRolloverRetryRound(value,mode) {
+    value.rolloverBlock="";
+    value.lastError="";
+    value.rolloverRetryAt=0;
+    value.rolloverCleanRetryAt=0;
+    value.rolloverBlankPath="";
+    value.rolloverBlankSince=0;
+    if(mode!=="journal-draft") {
+      value.rolloverNavigationAt=0;
+      value.rolloverNavigationAttempts=0;
+    }
+  }
+
+  function tickRolloverWatchdog() {
+    const scope=getScopeKeyForLocation(),path=location.pathname,notice=findConversationLimitNotice();
+    const mode=rolloverWatchdogMode(state,scope,path,{
+      notice:Boolean(notice),
+      sourceVerified:Boolean(projectFromConversationPath(path)||state.standaloneRolloverConfirmed&&isStandaloneConversationPath(path)),
+      busy:rolloverSourceBusy(notice),
+      draft:Boolean(normalizeText(getComposerText())),
+      ready:document.readyState==="complete" && Boolean(getComposerInput())
+    });
+    const result=advanceRolloverWatchdog(state.rolloverWatchdog,mode,scope,path,state.rolloverJournal?.id);
+    state.rolloverWatchdog=result.record;
+    if(!result.restart) return;
+    resetRolloverRetryRound(state,mode);
+    // Rebase only the transient DOM monitor; persisted accepted keys remain
+    // unchanged. The ordinary rollover path revalidates all evidence/leases.
+    if(mode==="source") resetResponseMonitor({keepBusy:true});
+    captureQueueDiagnostic("rollover-watchdog-restart","rollover-blocked","rollover");
+    markManagerDirty();
+    renderUi();
+  }
+
   async function checkRolloverRecovery() {
-    if (!state.initialized || state.scopeSwitching || state.running || state.runPromise || state.queueStartEditing || state.scheduledSendActive || state.rolloverRecovering || state.storageFault || state.userStopped) return;
-    if (state.scopeKey !== getScopeKeyForLocation()) return;
+    if (!state.initialized || state.scopeSwitching || state.running || state.runPromise || state.queueStartEditing || state.scheduledSendActive || state.rolloverRecovering || state.storageFault || state.userStopped) {
+      // In-flight operations can outlast a tick; preserve their deadline,
+      // but a user stop or storage fault cancels the current retry round.
+      if(state.userStopped || state.storageFault || state.running) state.rolloverWatchdog=null;
+      return;
+    }
+    if (state.scopeKey !== getScopeKeyForLocation()) {state.rolloverWatchdog=null;return;}
+    tickRolloverWatchdog();
     if (isConversationScope(state.scopeKey) && state.pausedReason==="error" && state.lastFailureCode==="handoff-text-mismatch"
       && state.queue[0]?.kind==="rollover" && state.queue[0].status==="awaiting-response" && Date.now()>=(state.originalHandoffRetryAt||0)) {
       state.originalHandoffRetryAt=Date.now()+15000;
@@ -5557,6 +5636,8 @@
           preparedManualSubmissionAccepted: preparedSubmissionAccepted(state.queue[0]),
           acceptedPromptComparison:state.queue[0]?.submission?acceptedPromptTextEvidence(getLatestUserTurn(),state.queue[0].text):null,
           rolloverNavigationAttempts: state.rolloverNavigationAttempts,
+          rolloverWatchdogRound: state.rolloverWatchdog?.round||0,
+          rolloverWatchdogRemainingMs: state.rolloverWatchdog?Math.max(0,ROLLOVER_WATCHDOG_MS-(Date.now()-state.rolloverWatchdog.since)):null,
           rolloverDraftRouteVerified: Boolean(state.rolloverJournal?.id && isVerifiedProjectDraft(location.pathname,state.rolloverJournal.project)),
           rolloverSameProject: Boolean(state.rolloverJournal?.id && sameProject(projectSegment(location.pathname),state.rolloverJournal.project)),
           rolloverGenericHome: location.pathname==="/",

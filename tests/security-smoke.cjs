@@ -633,6 +633,38 @@ async function runChecks(read, URLCtor = URL) {
       &&!verify({...idle,rolloverDraft:{id:"pending"}}));
     check("live source revalidates accepted receipt before journal creation",content.includes("interruptedExecutionSourceVerified(state,execution,scope,location.pathname")&&content.includes("!executionStillVerified()"));
   }
+  {
+    // Stalled rollover must start a fresh round every 60 seconds without
+    // replaying accepted execution or creating a second transfer journal.
+    const src=extract(content,"  const ROLLOVER_WATCHDOG_MS=","  function tickRolloverWatchdog(");
+    const route=" /g/g-p-test/c/abcdefgh".trim(),scope="conversation:abcdefgh",draft="draft-tab:12";
+    const helpers=new Function("validRolloverJournal","isVerifiedProjectDraft","isDraftScope","hasUntransferredRolloverWork","interruptedExecutionReceipt",
+      src+";return {rolloverWatchdogMode,advanceRolloverWatchdog,resetRolloverRetryRound};")(
+      j=>j?.id==="tx",p=>p==="/g/g-p-test/project",s=>s===draft,v=>v.queue?.length>0,v=>v.queue[0]?.submission?.acceptedUserKey);
+    const {rolloverWatchdogMode:mode,advanceRolloverWatchdog:advance,resetRolloverRetryRound:reset}=helpers;
+    const receipt={acceptedUserKey:"user:id:execute:13:abcd"};
+    const v={scopeKey:scope,queue:[{kind:"rollover",status:"uncertain",submission:receipt},{text:"tiếp",repeatRemaining:"unlimited"}],newConversationMessage:"Start",pausedReason:"error",lastFailureCode:"conversation-length-limit",rolloverBlock:"execution-source-unverified",autoStopEnabled:true};
+    const e={ready:true,notice:true,sourceVerified:true,busy:false,draft:false};
+    check("watchdog accepts original stuck source",mode(v,scope,route,e,1000)==="source");
+    let a=advance(null,"source",scope,route,"",1000);
+    check("watchdog waits for full minute",!a.restart&&!advance(a.record,"source",scope,route,"",60999).restart);
+    a=advance(a.record,"source",scope,route,"",61000);
+    check("watchdog restarts after timeout",a.restart&&a.record.round===1);
+    check("watchdog restarts repeatedly with cooldown",!advance(a.record,"source",scope,route,"",61001).restart&&advance(a.record,"source",scope,route,"",121000).record.round===2);
+    check("watchdog deadline resets on scope or transfer change",!advance(a.record,"source",scope,route,"new",121000).restart&&!advance(a.record,"source","conversation:other",route,"",121000).restart);
+    check("watchdog cannot override stop, completion, active run, unsaved draft or unverified route",[
+      {userStopped:true},{pausedReason:"stopped"},{pausedReason:"condition-met"},{running:true},{storageFault:true},{queueStartAt:2000}
+    ].every(x=>!mode({...v,...x},scope,route,e,1000))&&[{busy:true},{draft:true},{notice:false},{sourceVerified:false}].every(x=>!mode(v,scope,route,{...e,...x},1000)));
+    check("orphan or foreign transfer ID is never erased",!mode({...v,rolloverId:"foreign"},scope,route,e,1000));
+    const journal={id:"tx",scope,sourcePath:route,project:"g-p-test"};
+    const pending={...v,rolloverId:"tx",rolloverJournal:journal,rolloverNavigationAttempts:3,rolloverNavigationAt:1000};
+    check("watchdog recycles exhausted navigation for same journal",mode(pending,scope,route,e,1000)==="journal-source");
+    reset(pending,"journal-source");
+    check("retry reset preserves durable journal, receipt, queue and pause",pending.rolloverNavigationAttempts===0&&pending.rolloverNavigationAt===0&&pending.rolloverBlock===""&&pending.rolloverId==="tx"&&pending.rolloverJournal===journal&&pending.queue===v.queue&&pending.queue[0].submission===receipt&&pending.pausedReason==="error"&&pending.lastFailureCode==="conversation-length-limit"&&pending.autoStopEnabled);
+    check("watchdog recognizes verified destination only",mode({...pending,scopeKey:draft,queue:[]},draft,"/g/g-p-test/project",{...e,notice:false},1000)==="journal-draft"&&!mode({...pending,scopeKey:draft},draft,"/g/g-p-other/project",e,1000));
+    check("watchdog clears its observation when safety gate fails",advance(a.record,"",scope,route,"",121000).record===null);
+    check("watchdog runs before normal rollover retry",content.includes("tickRolloverWatchdog();")&&content.includes("if(canRetryRolloverNavigation(state,notice)) navigateConversationRollover();"));
+  }
   check("prepared marker is durable before insertion and actual click",content.indexOf('item.status="prepared";\n      item.submission=snapshot;')<content.indexOf("setComposerText(item.text);",content.indexOf('item.status="prepared";\n      item.submission=snapshot;'))&&content.includes('item.status="uncertain";\n      send.click();'));
   check("manual prepared send recovery saves under live lease",content.includes("async function recoverPreparedAfterManualSend()")&&content.includes("!preparedSubmissionAccepted(item)"));
   check("cleared prepared prompt may only be reinserted in the unchanged original view",preparedFixture({draft:""}).preparedViewMatches(pi)&&!preparedFixture({draft:"",key:"new"}).preparedViewMatches(pi));
