@@ -995,6 +995,54 @@ async function runChecks(read, URLCtor = URL) {
   resetSlider(0,"none");
   check("unresponsive slider logs bounded attempts without sending",!await effortFn.ensureHighReasoningEffort()&&effortFn.reasoningPreference.lastFailure.stage==="slider-no-progress"&&effortFn.reasoningPreference.lastFailure.sliderActions.length===4);
 
+  // change(1).json: root > track > visible menuitem > progress dots and
+  // hidden ARIA thumb. Multiple leading dots are selected at Medium.
+  const legacyRootQuery=sliderRoot.querySelectorAll,legacyRowQuery=sliderRow.querySelectorAll;
+  const legacyDotGetters=sliderDots.map(n=>n.getAttribute);
+  const originalContains=effortMenu.contains;
+  effortMenu.contains=n=>n===sliderRoot||n===sliderTrack||n===sliderRow||sliderDots.includes(n);
+  sliderRoot.parentElement=effortMenu;sliderTrack.parentElement=sliderRoot;
+  sliderRow.parentElement=sliderTrack;sliderThumb.parentElement=sliderRow;
+  sliderDots.forEach((n,i)=>{n.parentElement=sliderRow;n.getAttribute=k=>k==="data-selected"?String(i<=sliderIndex):null;});
+  sliderRow.querySelectorAll=()=>[];
+  sliderRow.closest=s=>s==="[data-model-picker-power-slider]"?sliderRoot:null;
+  resetSlider(1,"row");
+  const newSlider=effortFn.readReasoningSlider(effortMenu);
+  check("new enclosing power-slider root and filled-prefix dots recognized",newSlider?.layout==="enclosing-root"&&newSlider.dotMode==="filled-prefix"&&newSlider.now===1&&newSlider.dotsVerified);
+  check("new slider selects High through visible row keyboard",await effortFn.ensureHighReasoningEffort()&&sliderIndex===2&&sliderKeys===1&&!effortOpen);
+  resetSlider(1,"thumb");
+  check("new slider retains hidden thumb keyboard fallback",await effortFn.ensureHighReasoningEffort()&&sliderIndex===2&&sliderKeys===1);
+  resetSlider(1,"pointer");
+  check("new cumulative slider supports pointer fallback",await effortFn.ensureHighReasoningEffort()&&sliderClicks===1&&sliderIndex===2);
+  resetSlider(1,"click");
+  check("new cumulative slider supports click fallback",await effortFn.ensureHighReasoningEffort()&&sliderClicks===1&&sliderIndex===2);
+  resetSlider(0,"row",["none","medium","high","xhigh"]);
+  check("new four-stop slider stops at verified High",await effortFn.ensureHighReasoningEffort()&&sliderIndex===2&&sliderKeys===2);
+  resetSlider(3,"row",["none","medium","high","xhigh"]);
+  check("new slider decreases Extra High to High",await effortFn.ensureHighReasoningEffort()&&sliderIndex===2&&sliderKeys===1);
+  resetSlider(1,"pointer");
+  sliderDots[0].getAttribute=k=>k==="data-selected"?"false":null;
+  sliderDots[2].getAttribute=k=>k==="data-selected"?"true":null;
+  check("inconsistent filled prefix cannot authorize dot click",!effortFn.readReasoningSlider(effortMenu).dotsVerified&&!await effortFn.ensureHighReasoningEffort()&&sliderClicks===0);
+  sliderDots.forEach((n,i)=>{n.getAttribute=k=>k==="data-selected"?String(i<=sliderIndex):null;});
+  resetSlider(1,"row");sliderLocked=true;
+  check("new locked slider is never activated",!await effortFn.ensureHighReasoningEffort()&&sliderKeys===0);
+  resetSlider(1,"row");effortMenu.contains=()=>false;
+  check("enclosing root outside owned menu is rejected",!effortFn.readReasoningSlider(effortMenu));
+  effortMenu.contains=n=>n===sliderRoot;
+  sliderRow.querySelectorAll=s=>s==="[data-model-picker-power-slider]"?[sliderNode()]:[];
+  check("competing nested and enclosing roots are rejected",!effortFn.readReasoningSlider(effortMenu));
+  sliderRow.querySelectorAll=()=>[];
+  resetSlider(1,"row",["none","medium","xhigh"]);
+  check("new slider cannot treat maximum ordinal as proof of High",!await effortFn.ensureHighReasoningEffort()&&!effortFn.reasoningReady());
+  // Restore old shape and recheck legacy recognition after exercising new UI.
+  sliderRoot.querySelectorAll=legacyRootQuery;sliderRow.querySelectorAll=legacyRowQuery;
+  delete sliderRow.closest;effortMenu.contains=originalContains;
+  sliderRoot.parentElement=sliderRow;sliderRow.parentElement=effortMenu;
+  sliderDots.forEach((n,i)=>{n.getAttribute=legacyDotGetters[i];n.parentElement=sliderTrack;});
+  resetSlider(1,"row");
+  check("legacy nested-root slider still selects High after new variant",await effortFn.ensureHighReasoningEffort()&&sliderKeys===1&&sliderIndex===2);
+
   const scopeBarrierSource=extract(content,"  async function waitForActiveResponseScope(","  async function waitForResponseFinished(");
   const routeSource=extract(content,"  function draftSubmissionRouteMatches(","  async function migrateDraftScopeToConversation(");
   let routeScope="conversation:fixture-new",routePath="/g/g-p-test/c/fixture-new",scopeNow=0,scopeSwitchCount=0,scopeMode="complete";

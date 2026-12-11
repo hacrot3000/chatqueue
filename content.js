@@ -1924,8 +1924,15 @@
     const rows=[...menu.querySelectorAll("[data-reasoning-slider='true']")].filter(n=>effortOptionEnabled(n,menu));
     if(rows.length!==1) return null;
     const row=rows[0], roots=[...row.querySelectorAll("[data-model-picker-power-slider]")];
-    if(roots.length!==1) return null;
-    const root=roots[0];
+    // Legacy layout: the visible row wraps the slider. change(1).json:
+    // the power-slider root wraps the track, which wraps the visible row.
+    // Keep the original descendant lookup; accept the nearest enclosing
+    // root only inside the same owned popup and with no competing root.
+    const enclosing=row.closest?.("[data-model-picker-power-slider]");
+    if(roots.length>1 || (roots.length && enclosing)) return null;
+    const root=roots[0] || enclosing;
+    if(!root || (enclosing && (!menu.contains(enclosing) || !effortOptionEnabled(enclosing,menu)))) return null;
+    const layout=enclosing?"enclosing-root":"nested-root";
     const tracks=[...root.querySelectorAll("[data-orientation='horizontal'][data-locked]")];
     const thumbs=[...root.querySelectorAll("[aria-valuemin][aria-valuemax][aria-valuenow]")];
     if(tracks.length!==1||thumbs.length!==1) return null;
@@ -1935,8 +1942,14 @@
     const dots=[...track.querySelectorAll("span[data-selected]")];
     const selected=dots.filter(n=>n.getAttribute("data-selected")==="true");
     const locked=track.getAttribute("data-locked")!=="false"||!effortOptionEnabled(track,menu);
-    return {row,root,track,thumb,min,max,now,dots,locked,
-      dotsVerified:dots.length===max-min+1&&selected.length===1&&dots[now-min]===selected[0]};
+    const oneSelected=selected.length===1&&dots[now-min]===selected[0];
+    // The enclosing-root variant uses a filled progress prefix rather
+    // than a single selected dot. Verify every dot against the ARIA value.
+    const filledPrefix=layout==="enclosing-root" && selected.length===now-min+1
+      && dots.every((dot,index)=>dot.getAttribute("data-selected")===(index<=now-min?"true":"false"));
+    const dotsVerified=dots.length===max-min+1 && (oneSelected||filledPrefix);
+    return {row,root,track,thumb,min,max,now,dots,locked,layout,dotsVerified,
+      dotMode:dotsVerified?(filledPrefix&&!oneSelected?"filled-prefix":"single-selected"):"unverified"};
   }
   function reasoningSliderKey(node,key) {
     for(const type of ["keydown","keyup"]) node.dispatchEvent(new KeyboardEvent(type,{key,code:key,bubbles:true,cancelable:true,composed:true}));
@@ -1950,7 +1963,7 @@
     return true;
   }
   function sliderDebugState(slider) {
-    return slider?{min:slider.min,max:slider.max,now:slider.now,locked:slider.locked,dots:slider.dots.length,dotsVerified:slider.dotsVerified}:null;
+    return slider?{min:slider.min,max:slider.max,now:slider.now,locked:slider.locked,dots:slider.dots.length,dotsVerified:slider.dotsVerified,layout:slider.layout,dotMode:slider.dotMode}:null;
   }
   async function selectHighFromSlider(picker,menu,before,valid,trace) {
     const owns=()=>valid()&&getReasoningPicker()===picker&&ownedReasoningMenu(picker,before)===menu;
