@@ -1811,7 +1811,8 @@
   }
   function reasoningReady() {
     if(currentModelAllowed()) return currentModelReady();
-    return ["high","unsupported"].includes(reasoningEffortStatus());
+    const effort=reasoningEffortStatus();
+    return effort==="unsupported" || (effort==="high" && reasoningMenuClosed());
   }
   const REASONING_POPUPS="[role='menu'],[role='listbox'],[data-radix-popper-content-wrapper] > [data-state='open']";
   function visibleReasoningMenus() {
@@ -1833,6 +1834,79 @@
     const outer=menus.filter(n=>!menus.some(other=>other!==n&&other.contains?.(n)));
     return outer.length===1?outer[0]:null;
   }
+  function reasoningMenuClosed() {
+    return !visibleReasoningMenus().length && getReasoningPicker()?.getAttribute("aria-expanded")!=="true"
+      && !document.querySelector("[role='dialog'][aria-modal='true'],[role='alertdialog']");
+  }
+
+  // Pre-existing popups must be explicitly linked to the current composer
+  // picker. Do not dismiss an unrelated menu merely because it is visible.
+  function linkedReasoningMenu(picker,before=[]) {
+    if(!picker || picker.getAttribute("aria-expanded")!=="true") return null;
+    const controls=picker.getAttribute("aria-controls"),id=picker.id;
+    const linked=visibleReasoningMenus().filter(n=>!before.includes(n)
+      && ((controls&&n.id===controls)||(id&&String(n.getAttribute("aria-labelledby")||"").split(/\s+/).includes(id))));
+    return linked.length===1?linked[0]:null;
+  }
+
+  function reasoningOperationGuard() {
+    const scope=getScopeKeyForLocation(),path=location.pathname;
+    const userKey=getTurnIdentity(getLatestUserTurn(),"user"),draft=normalizeText(getComposerText());
+    return ()=>!state.abort&&!state.storageFault&&!state.scopeSwitching
+      && scope===getScopeKeyForLocation()&&path===location.pathname
+      && userKey===getTurnIdentity(getLatestUserTurn(),"user")&&draft===normalizeText(getComposerText())
+      && !getNativeStopButton()&&!getStreamingIndicator()&&!getActiveWorkIndicator()
+      && !getActiveDictationControl()&&!getTranscriptionIndicator()&&!findConversationLimitNotice();
+  }
+
+  // Escape alone is not reliable for a Radix slider with focus on a nested
+  // row. Close via native events, wait for real dismissal after each step,
+  // and never toggle the trigger again after it has closed.
+  async function closeReasoningMenu(valid,before=[],openedPicker=null) {
+    const dialog=()=>document.querySelector("[role='dialog'][aria-modal='true'],[role='alertdialog']");
+    const live=()=>{
+      if(!valid() || dialog()) return null;
+      const picker=getReasoningPicker();
+      const menu=linkedReasoningMenu(picker,before) || (picker && picker===openedPicker?ownedReasoningMenu(picker,before):null);
+      return menu && !isDisabled(picker)?{picker,menu}:null;
+    };
+    const settled=async()=>{
+      let ticks=0;
+      for(let i=0;i<8;i++){
+        if(!valid()||dialog()) return false;
+        if(reasoningMenuClosed()) {if(++ticks>=2) return true;} else ticks=0;
+        await wait(100);
+      }
+      return false;
+    };
+    if(await settled()) return true;
+    const actions=[
+      ({menu})=>{
+        const active=document.activeElement;
+        const target=active&&menu.contains?.(active)?active:menu;
+        target.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",code:"Escape",bubbles:true,cancelable:true,composed:true}));
+      },
+      ({picker})=>picker.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true,cancelable:true,composed:true,button:0,buttons:1,pointerId:1,pointerType:"mouse",isPrimary:true})),
+      ({picker})=>picker.click(),
+      ({menu})=>{
+        const input=getComposerInput();
+        if(!input||!isVisible(input)||menu.contains?.(input)||input.isConnected===false) return;
+        const opts={bubbles:true,cancelable:true,composed:true,button:0,pointerId:1,pointerType:"mouse",isPrimary:true};
+        input.dispatchEvent?.(new PointerEvent("pointerdown",{...opts,buttons:1}));
+        if(input.isConnected!==false) input.dispatchEvent?.(new PointerEvent("pointerup",{...opts,buttons:0}));
+      }
+    ];
+    for(const action of actions) {
+      if(!valid()||dialog()) return false;
+      if(reasoningMenuClosed()) return settled();
+      const owned=live();
+      if(!owned) return false;
+      action(owned);
+      if(await settled()) return true;
+    }
+    return false;
+  }
+
   const EFFORT_ROW="[role='menuitemradio'],[role='menuitem'],[role='option'],[role='radio'],button,[role='button'],[data-reasoning-effort],[tabindex]";
   function effortOptionEnabled(node,menu) {
     if (!node||!isVisible(node)||isCqsUi(node)||node.isConnected===false) return false;
@@ -2094,13 +2168,7 @@
   }
 
   async function selectHighReasoningEffort() {
-    const scope=getScopeKeyForLocation(),path=location.pathname;
-    const userKey=getTurnIdentity(getLatestUserTurn(),"user"),draft=normalizeText(getComposerText());
-    const valid=()=>!state.abort&&!state.storageFault&&!state.scopeSwitching
-      && scope===getScopeKeyForLocation()&&path===location.pathname
-      && userKey===getTurnIdentity(getLatestUserTurn(),"user")&&draft===normalizeText(getComposerText())
-      && !getNativeStopButton()&&!getStreamingIndicator()&&!getActiveWorkIndicator()
-      && !getActiveDictationControl()&&!getTranscriptionIndicator()&&!findConversationLimitNotice();
+    const valid=reasoningOperationGuard();
     let picker=getReasoningPicker();
     if (!picker || reasoningReady()) return reasoningReady();
     if (!valid()||isDisabled(picker)||picker.getAttribute("aria-expanded")==="true") return false;
@@ -2187,7 +2255,7 @@
       reasoningPreference.stage=reasoningPreference.stage==="finding-high"?(modelListSeen?"model-list-high-not-exposed":"high-option-not-found"):"popup-not-found";
       return false;
     } finally {
-      if(!completed && reasoningEffortStatus()!=="high") {
+      if(!completed) {
         if(reasoningPreference.stage==="opening"||reasoningPreference.stage==="finding-high"||reasoningPreference.stage==="activating-high") reasoningPreference.stage="interrupted";
         // Snapshot BEFORE Escape removes the popup. Keep the last failure
         // even after a later successful selection or manual export.
@@ -2195,11 +2263,15 @@
         trace.push(effortDebugSnapshot(picker,currentMenu,before,reasoningPreference.stage));
         recordEffortFailure(trace.slice(0,5));
       }
-      // Close only the menu opened by this operation; never dismiss a user's
-      // dialog or another conversation's menu after a navigation.
-      if (valid() && getReasoningPicker()===picker && ownedReasoningMenu(picker,before)) {
-        const menu=ownedReasoningMenu(picker,before);
-        menu.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",code:"Escape",bubbles:true,cancelable:true}));
+      // A slider may select High while remounting the trigger and keeping
+      // the menu open. Re-resolve the live owned menu before each action.
+      if(valid() && !reasoningMenuClosed()) {
+        const closed=await closeReasoningMenu(valid,before,picker);
+        if(!closed && valid()) {
+          reasoningPreference.stage="menu-close-unconfirmed";
+          trace.push(effortDebugSnapshot(getReasoningPicker(),linkedReasoningMenu(getReasoningPicker(),before),before,reasoningPreference.stage));
+          recordEffortFailure(trace.slice(-5));
+        }
       }
     }
   }
@@ -2208,7 +2280,29 @@
     if (currentModelAllowed()) return currentModelReady();
     if (reasoningReady()) return true;
     if (reasoningPreference.pending) return reasoningPreference.pending;
-    const task=selectHighReasoningEffort().catch(()=>false);
+    const task=(async()=>{
+      const valid=reasoningOperationGuard();
+      const picker=getReasoningPicker();
+      // Retry with High already set must finish dismissal, not skip it.
+      // A linked menu left open at Medium can also be closed and reopened.
+      if(picker?.getAttribute("aria-expanded")==="true") {
+        if(!await closeReasoningMenu(valid)) {
+          if(valid()) {
+            reasoningPreference.stage="menu-close-unconfirmed";
+            recordEffortFailure([effortDebugSnapshot(getReasoningPicker(),linkedReasoningMenu(getReasoningPicker()),[],reasoningPreference.stage)]);
+          }
+          return false;
+        }
+      }
+      if(!valid()) return false;
+      if(reasoningReady()) {reasoningPreference.stage="verified-high-closed";return true;}
+      await selectHighReasoningEffort();
+      // The inner selection's return value can predate its finally block
+      // or a trigger remount. Only the live closed state counts as success.
+      const ok=valid()&&reasoningReady();
+      if(ok) reasoningPreference.stage="verified-high-closed";
+      return ok;
+    })().catch(()=>false);
     reasoningPreference.pending=task;
     try {return await task;} finally {if(reasoningPreference.pending===task) reasoningPreference.pending=null;}
   }
@@ -2218,7 +2312,8 @@
   function maintainHighOnNewDraft() {
     if (!state.initialized||state.running||state.scheduledSendActive||state.scopeSwitching||state.rolloverRecovering||state.rolloverId||state.rolloverJournal?.id
       ||state.useCurrentModel||state.queue.length||getConversationId()||normalizeText(getComposerText())||getComposerWaitReason()
-      ||reasoningPreference.pending||Date.now()-reasoningPreference.lastIdleAttempt<15000||reasoningEffortStatus()!=="not-high") return;
+      ||reasoningPreference.pending||Date.now()-reasoningPreference.lastIdleAttempt<15000
+      || (reasoningEffortStatus()!=="not-high" && !(reasoningEffortStatus()==="high" && !reasoningMenuClosed()))) return;
     reasoningPreference.lastIdleAttempt=Date.now();
     void ensureHighReasoningEffort();
   }
@@ -6893,8 +6988,7 @@
     if(!state.initialized || state.running || state.runPromise || state.scopeSwitching || state.queueStartEditing
       || state.rolloverRecovering || state.scheduledSendActive || queueStartPending()
       || !bootstrapRetryCandidate(state,scope,path) || scope!==getScopeKeyForLocation()
-      || normalizeText(getComposerText()) || manualPasteBlocksComposer() || findConversationLimitNotice()
-      || !isConversationReadyToSubmit()) return false;
+      || normalizeText(getComposerText()) || manualPasteBlocksComposer() || findConversationLimitNotice()) return false;
     const key=JSON.stringify([scope,path,head.id]);
     if(!manual && state.bootstrapRetry?.key===key && Date.now()<state.bootstrapRetry.at) return false;
     state.bootstrapRetry={key,at:Date.now()+15000};
@@ -6910,8 +7004,9 @@
       if(!saved || scope!==getScopeKeyForLocation() || path!==location.pathname || state.userStopped || state.storageFault) return false;
       applySavedQueueState(saved);
       if(state.queue[0]?.id!==head.id || !bootstrapRetryCandidate(state,scope,path)
-        || normalizeText(getComposerText()) || manualPasteBlocksComposer() || findConversationLimitNotice()
-        || !isConversationReadyToSubmit()) return false;
+        || normalizeText(getComposerText()) || manualPasteBlocksComposer() || findConversationLimitNotice()) return false;
+      if(getReasoningPicker()?.getAttribute("aria-expanded")==="true" && !await closeReasoningMenu(reasoningOperationGuard())) return false;
+      if(!isConversationReadyToSubmit() || scope!==getScopeKeyForLocation() || path!==location.pathname || state.userStopped || state.storageFault) return false;
       state.pausedReason="";state.lastFailureCode="";state.lastError="";
       const ok=await storageSet(state,scope);
       if(!ok) {applySavedQueueState(saved);return false;}
@@ -6933,7 +7028,7 @@
   async function ensureQueueItemReasoning(item) {
     if(item.responseRetry && item.bootstrapPhase) {
       if(!responseRetryReady(item)) throw new Error("Response watchdog: retry identity changed");
-      if(item.bootstrapPhase==="execute" && reasoningEffortStatus()!=="high") await ensureHighReasoningEffort();
+      if(item.bootstrapPhase==="execute" && (reasoningEffortStatus()!=="high" || !bootstrapMenuClosed())) await ensureHighReasoningEffort();
       if(!bootstrapReasoningReady(item)) throw new Error("High reasoning effort could not be confirmed; retry prompt preserved.");
       return;
     }
@@ -6944,7 +7039,7 @@
     if(item.bootstrapPhase==="execute") {
       if(!bootstrapExecutionContext(item) && !await repairBootstrapExecutionReceipt(item)) throw new Error("Continuation handoff not yet verified; execution prompt blocked");
       if(reasoningPreference.pending) await reasoningPreference.pending;
-      if(reasoningEffortStatus()!=="high") await ensureHighReasoningEffort();
+      if(reasoningEffortStatus()!=="high" || !bootstrapMenuClosed()) await ensureHighReasoningEffort();
       if(!bootstrapReasoningReady(item)) throw new Error("High reasoning effort could not be confirmed; execution prompt preserved.");
       return;
     }
@@ -6954,7 +7049,7 @@
     // A missing picker can report unsupported in a fresh document; that is
     // not sufficient for executing the real Start instructions.
     const selected=await ensureHighReasoningEffort();
-    if(selected && reasoningEffortStatus()==="high") return;
+    if(selected && reasoningEffortStatus()==="high" && bootstrapMenuClosed()) return;
     throwIfAborted();
     if(!bootstrapFreshDraft(item) || !bootstrapMenuClosed())
       throw new Error("High reasoning effort could not be confirmed; queue and draft preserved.");
@@ -7040,6 +7135,10 @@
       item.submission=null;
       storageSet(state);
       renderUi();
+    }
+    if(getReasoningPicker()?.getAttribute("aria-expanded")==="true" && !state.useCurrentModel) {
+      const valid=reasoningOperationGuard();
+      if(!await closeReasoningMenu(valid)) throw new Error("High reasoning effort menu could not be closed; queue and draft preserved.");
     }
     await waitUntilReadyBeforeSend(item.responseRetry?30000:undefined,alreadyPrepared?item:null);
     await ensureQueueItemReasoning(item);

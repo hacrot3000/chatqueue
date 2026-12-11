@@ -1043,6 +1043,40 @@ async function runChecks(read, URLCtor = URL) {
   resetSlider(1,"row");
   check("legacy nested-root slider still selects High after new variant",await effortFn.ensureHighReasoningEffort()&&sliderKeys===1&&sliderIndex===2);
 
+  // can_close.json: High is selected while the linked popup stays open.
+  const oldPickerDispatch=effortPicker.dispatchEvent,oldPickerClick=effortPicker.click,oldMenuDispatch=effortMenu.dispatchEvent;
+  let closeEscapes=0,closeToggles=0,closeClicks=0;
+  effortMenu.dispatchEvent=e=>{if(e.key==="Escape") closeEscapes++;};
+  effortPicker.dispatchEvent=()=>{closeToggles++;effortOpen=!effortOpen;};
+  effortPicker.click=()=>{closeClicks++;effortOpen=!effortOpen;};
+  resetSlider(1,"row");
+  check("slider High selection closes sticky popup using native trigger fallback",await effortFn.ensureHighReasoningEffort()&&effort==="high"&&!effortOpen&&sliderKeys===1&&closeEscapes===1&&closeToggles===2);
+  effort="high";effortOpen=true;closeEscapes=0;closeToggles=0;
+  check("High with open popup is not ready for sending",!effortFn.reasoningReady());
+  check("Retry closes already-open High popup without another slider step",await effortFn.ensureHighReasoningEffort()&&!effortOpen&&closeEscapes===1&&closeToggles===1&&sliderKeys===1);
+  effort="high";effortOpen=true;closeClicks=0;
+  effortPicker.dispatchEvent=()=>{};
+  check("trigger click fallback closes popup if Escape and pointerdown fail",await effortFn.ensureHighReasoningEffort()&&!effortOpen&&closeClicks===1);
+  effortOpen=true;closeClicks=0;effortPicker.click=()=>{closeClicks++;};
+  check("unclosable popup never reports send-ready",!await effortFn.ensureHighReasoningEffort()&&!effortFn.reasoningReady()&&effortOpen&&closeClicks===1);
+  effortOpen=true;const previousId=effortMenu.id;effortMenu.id="unrelated";closeEscapes=0;closeClicks=0;
+  check("already-open unrelated popup is not dismissed",!await effortFn.ensureHighReasoningEffort()&&closeEscapes===0&&closeClicks===0);
+  effortMenu.id=previousId;
+  effortBusy=true;closeEscapes=0;
+  check("busy response prevents popup recovery",!await effortFn.ensureHighReasoningEffort()&&closeEscapes===0);effortBusy=false;
+  effortOpen=true;closeToggles=0;
+  effortMenu.dispatchEvent=()=>{effortPath="/c/foreign";};
+  effortPicker.dispatchEvent=()=>{closeToggles++;effortOpen=false;};
+  check("scope change during dismissal blocks success and subsequent toggle",!await effortFn.ensureHighReasoningEffort()&&closeToggles===0&&effortOpen);
+  effortPath="/c/fixture";effortOpen=true;
+  let loseHighOnce=true;
+  effortMenu.dispatchEvent=()=>{effortOpen=false;if(loseHighOnce){loseHighOnce=false;effort="medium";}};
+  effortPicker.dispatchEvent=oldPickerDispatch;effortPicker.click=oldPickerClick;
+  resetSlider(1,"row");effortOpen=true;effort="high";sliderIndex=1;
+  check("closing a menu that loses High reselects and verifies the live value",await effortFn.ensureHighReasoningEffort()&&effort==="high"&&!effortOpen);
+  effortMenu.dispatchEvent=oldMenuDispatch;effortPicker.dispatchEvent=oldPickerDispatch;effortPicker.click=oldPickerClick;
+  check("already closed High is immediately ready",await effortFn.ensureHighReasoningEffort()&&effortFn.reasoningReady());
+
   const scopeBarrierSource=extract(content,"  async function waitForActiveResponseScope(","  async function waitForResponseFinished(");
   const routeSource=extract(content,"  function draftSubmissionRouteMatches(","  async function migrateDraftScopeToConversation(");
   let routeScope="conversation:fixture-new",routePath="/g/g-p-test/c/fixture-new",scopeNow=0,scopeSwitchCount=0,scopeMode="complete";
