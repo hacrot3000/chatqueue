@@ -63,7 +63,8 @@ async function runChecks(read, URLCtor = URL) {
   {
     // 1cn.json: already accepted record-only Start, final response visible,
     // rendered prompt length changed, deadline elapsed, queue paused.
-    const src=extract(content,"  function acceptedCompletionEvidence(","  function retryAwaitingDecision(");
+    const src=extract(content,"  function draftSubmissionRouteMatches(","  async function migrateDraftScopeToConversation(")
+      +extract(content,"  function acceptedCompletionEvidence(","  function retryAwaitingDecision(");
     const scope="conversation:abcdefgh",path="/g/g-p-test/c/abcdefgh",key="user:id:ack:1441:abcd";
     const sent={scopeKey:scope,path,acceptedUserKey:key,userKeyBefore:"",knownUserKeyBefore:"",submittedAt:1000,prepared:false};
     const head={id:"rollover-ack",kind:"rollover",bootstrapPhase:"ack",status:"awaiting-response",text:"Start [link](url)\n\nChỉ ghi nhận thông tin, chưa thực hiện",submission:sent};
@@ -71,7 +72,10 @@ async function runChecks(read, URLCtor = URL) {
     const state={queue:[head,tail],scopeKey:scope,pausedReason:"error",lastFailureCode:"response-watchdog-blocked",initialized:true,autoStopEnabled:true};
     const owner={},other={},user={closest:()=>owner},assistant={closest:()=>sameOwner?owner:other};
     let liveKey=key,scopeNow=scope,complete=true,busy=false,sameOwner=true,draft="",proof=false,proofCalls=0,writes=0,saveOk=true,count=1,now=1802117,retries=0;
+    let confirmCalls=0,confirmResult=false;
     const env={state,location:{pathname:path},Date:{now:()=>now},getScopeKeyForLocation:()=>scopeNow,isConversationScope:s=>s.startsWith("conversation:"),
+      isDraftScope:s=>String(s||"").startsWith("draft-tab:"),projectSegment:p=>String(p||"").match(/^\/g\/([^/]+)/)?.[1]||"",projectFromConversationPath:p=>String(p||"").match(/^\/g\/([^/]+)\/c\//)?.[1]||"",sameProject:(a,b)=>a===b,
+      window:{confirm:()=>{confirmCalls++;return confirmResult;}},
       normalizeText:v=>String(v||"").trim(),getComposerText:()=>draft,manualPasteBlocksComposer:()=>false,isConversationViewCurrent:()=>true,
       isConversationReadyToSubmit:()=>!busy,getNativeStopButton:()=>busy,getStreamingIndicator:()=>false,getActiveWorkIndicator:()=>false,
       getActiveDictationControl:()=>false,getTranscriptionIndicator:()=>false,getLatestUserTurn:()=>user,getLatestAssistantTurn:()=>assistant,
@@ -81,6 +85,17 @@ async function runChecks(read, URLCtor = URL) {
     const f=new Function(...Object.keys(env),src+";return {acceptedCompletionEvidence,completedAcceptedSubmissionKey,reconcileAcceptedCompletion,acceptedResponseRetryCandidate,retryPausedAcceptedResponse};")(...Object.values(env));
     check("same durable accepted key and terminal response complete despite DOM text drift",f.completedAcceptedSubmissionKey(head)===key&&await f.reconcileAcceptedCompletion(head)===key&&proofCalls===0);
     check("completion recovery preserves receipt and Unlimited tail",head.submission===sent&&tail.repeatRemaining==="unlimited"&&state.queue.length===2);
+    // Reproduce the actual draft-transfer persistence shape, not a fabricated
+    // already-canonicalized receipt. Background transfer requires queue equality.
+    sent.scopeKey="draft-tab:7";sent.path="/g/g-p-test/project";
+    check("migrated draft receipt is eligible for automatic recovery",f.acceptedResponseRetryCandidate(state,scope,path)&&f.acceptedCompletionEvidence(head)?.migrated);
+    saveOk=false;let migrationFailed=false;try{await f.reconcileAcceptedCompletion(head);}catch(_){migrationFailed=true;}
+    check("failed migration receipt save preserves original draft scope and path",migrationFailed&&sent.scopeKey==="draft-tab:7"&&sent.path==="/g/g-p-test/project");
+    saveOk=true;
+    check("exact migrated receipt is canonicalized without API or resending",await f.reconcileAcceptedCompletion(head)===key&&sent.scopeKey===scope&&sent.path===path&&proofCalls===0);
+    sent.scopeKey="draft-tab:7";sent.path="/g/g-p-other/project";
+    check("another project draft receipt remains blocked",!f.acceptedResponseRetryCandidate(state,scope,path)&&!f.acceptedCompletionEvidence(head));
+    sent.scopeKey=scope;sent.path=path;
     busy=true;check("active generation blocks completion recovery",!f.completedAcceptedSubmissionKey(head));busy=false;
     sameOwner=false;check("unrelated assistant response cannot complete accepted prompt",!f.completedAcceptedSubmissionKey(head));sameOwner=true;
     complete=false;check("incomplete native response cannot be consumed",!f.completedAcceptedSubmissionKey(head));complete=true;
@@ -94,7 +109,12 @@ async function runChecks(read, URLCtor = URL) {
     const repaired=sent.acceptedUserKey;liveKey="user:id:foreign:1439:cccc";count=2;
     check("another user turn cannot impersonate acknowledgement",!await f.reconcileAcceptedCompletion(head)&&sent.acceptedUserKey===repaired);
     count=1;head.bootstrapPhase="execute";check("ordinary execution cannot rebind to another native ID",!await f.reconcileAcceptedCompletion(head));head.bootstrapPhase="ack";
-    liveKey=repaired;
+    proof=false;
+    check("unattended recovery never asks to override failed proof",!await f.reconcileAcceptedCompletion(head)&&confirmCalls===0);
+    check("manual Retry decline preserves receipt",!await f.reconcileAcceptedCompletion(head,true)&&confirmCalls===1&&sent.acceptedUserKey===repaired);
+    confirmResult=true;
+    check("manual Retry explicitly confirmed sole completed ack is recovered",await f.reconcileAcceptedCompletion(head,true)===liveKey&&sent.acceptedUserKey===liveKey&&confirmCalls===2);
+    liveKey=sent.acceptedUserKey;
     check("paused accepted watchdog failure is retryable",f.acceptedResponseRetryCandidate(state,scope,path));
     await f.retryPausedAcceptedResponse();await f.retryPausedAcceptedResponse();
     check("automatic Retry invokes leased reconciliation with 15-second cooldown",retries===1);

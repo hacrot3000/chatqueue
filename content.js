@@ -5652,6 +5652,10 @@
           bootstrapReceiptUserMatches:state.queue[0]?.bootstrapPhase==="execute"?state.queue[0]?.bootstrapReceipt?.userKey===getTurnIdentity(getLatestUserTurn(),"user"):null,
           bootstrapRetryPending:Boolean(state.bootstrapRetry && Date.now()<state.bootstrapRetry.at),
           acceptedCompletionIdentity:Boolean(completedAcceptedSubmissionKey(state.queue[0])),
+          acceptedCompletionRouteKind:state.queue[0]?.submission?.scopeKey===getScopeKeyForLocation()?"conversation":draftSubmissionRouteMatches(state.queue[0]?.submission)?"migrated-draft":"unmatched",
+          acceptedCompletionEvidencePresent:Boolean(acceptedCompletionEvidence(state.queue[0])),
+          acceptedCompletionNativeMatches:acceptedCompletionEvidence(state.queue[0])?.sameNative??null,
+          acceptedResponseRetryEligible:acceptedResponseRetryCandidate(state,state.scopeKey,location.pathname),
           acceptedResponseRetryPending:Boolean(state.acceptedResponseRetry && Date.now()<state.acceptedResponseRetry.at),
           handoffBindingPresent:Boolean(state.rolloverDraft?.binding||state.rolloverJournal?.binding),
           handoffBindingMatches:state.rolloverDraft?.binding?rolloverTargetPromptMatches(state,state.rolloverDraft,state.queue[0]):null,
@@ -5858,7 +5862,7 @@
     if(state.queue[0]!==item || item?.status!=="awaiting-response" || !sent || sent.prepared===true
       || sent.watchdogStopAt || !/^user:(?:id|virtual):/.test(sent.acceptedUserKey||"")
       || !isConversationScope(scope) || scope!==getScopeKeyForLocation()
-      || sent.scopeKey!==scope || sent.path!==path || state.abort || state.userStopped || state.storageFault
+      || !acceptedCompletionRoute(sent,scope,path) || state.abort || state.userStopped || state.storageFault
       || state.leaseInterrupted || state.scopeSwitching || state.rolloverId || state.rolloverJournal?.id
       || normalizeText(getComposerText()) || manualPasteBlocksComposer() || !isConversationViewCurrent()
       || !isConversationReadyToSubmit() || getNativeStopButton() || getStreamingIndicator()
@@ -5871,7 +5875,17 @@
     const id=native(key);
     if(!id || id===native(sent.userKeyBefore) || id===native(sent.knownUserKeyBefore)) return null;
     return {scope,path,key,sameNative:id===native(sent.acceptedUserKey),exact:key===sent.acceptedUserKey,
+      migrated:sent.scopeKey!==scope || sent.path!==path,
       firstAck:item.kind==="rollover" && item.bootstrapPhase==="ack" && getConversationTurns().filter(t=>t.role==="user").length===1};
+  }
+
+  // The atomic draft lease transfer deliberately copies the old queue
+  // byte-for-byte. An accepted submission in the destination therefore
+  // legitimately retains its original draft scope/path until reconciled.
+  // The destination queue itself is bound to the exact conversation.
+  function acceptedCompletionRoute(sent,scope,path) {
+    return Boolean(sent && isConversationScope(scope)
+      && (sent.scopeKey===scope && sent.path===path || draftSubmissionRouteMatches(sent,scope,path)));
   }
 
   function completedAcceptedSubmissionKey(item) {
@@ -5886,21 +5900,33 @@
   async function reconcileAcceptedCompletion(item,manual=false) {
     const before=acceptedCompletionEvidence(item),sent=item?.submission;
     if(!before) return "";
-    if(before.exact) return before.key;
-    if(!before.sameNative && !before.firstAck) return "";
-    const oldKey=sent.acceptedUserKey;
+    if(before.exact && !before.migrated) return before.key;
+    if(!before.exact && !before.sameNative && !before.firstAck) return "";
+    const oldKey=sent.acceptedUserKey,oldScope=sent.scopeKey,oldPath=sent.path;
     const unchanged=()=>{
       const now=acceptedCompletionEvidence(item);
       return Boolean(now && item.submission===sent && sent.acceptedUserKey===oldKey
+        && sent.scopeKey===oldScope && sent.path===oldPath
         && now.scope===before.scope && now.path===before.path && now.key===before.key
-        && (now.sameNative || now.firstAck));
+        && (now.exact || now.sameNative || now.firstAck));
     };
-    if(!await verifyOriginalPrompt(getLatestUserTurn(),item.text,before.firstAck,manual) || !unchanged()) return "";
+    if(!before.exact) {
+      const verified=await verifyOriginalPrompt(getLatestUserTurn(),item.text,before.firstAck,manual);
+      if(!unchanged()) return "";
+      if(!verified) {
+        // Explicit Retry must have a usable escape hatch for an already
+        // answered sole record-only Start when read-only verification fails.
+        // Never ask during unattended recovery and never skip execution.
+        if(!manual || !before.firstAck || !window.confirm("The first Start message has a completed response, but its original text could not be verified. Confirm ONLY if this is the correct record-only Start message. ChatQueue will continue with 'hãy thực hiện' after verifying High, without resending Start.")) return "";
+      }
+    }
     await ensureQueueLeaseBeforeSend(before.scope);
     if(!unchanged()) return "";
     sent.acceptedUserKey=before.key;
+    sent.scopeKey=before.scope;
+    sent.path=before.path;
     if(!(await storageSet(state,before.scope))) {
-      sent.acceptedUserKey=oldKey;
+      sent.acceptedUserKey=oldKey;sent.scopeKey=oldScope;sent.path=oldPath;
       throw new Error("Extension storage unavailable; accepted completion receipt not saved");
     }
     return completedAcceptedSubmissionKey(item);
@@ -5912,7 +5938,7 @@
       && !value.userStopped && !value.abort && !value.storageFault && !value.rolloverId && !value.rolloverJournal?.id
       && value.scopeKey===scope && item?.status==="awaiting-response" && sent && sent.prepared!==true
       && !sent.watchdogStopAt && /^user:(?:id|virtual):/.test(sent.acceptedUserKey||"")
-      && sent.scopeKey===scope && sent.path===path && !value.queue.slice(1).some(row=>row.status==="uncertain"));
+      && acceptedCompletionRoute(sent,scope,path) && !value.queue.slice(1).some(row=>row.status==="uncertain"));
   }
 
   async function retryPausedAcceptedResponse() {
@@ -5958,7 +5984,7 @@
       const verifiedKey=completedKey||acceptedSubmissionKey(item);
       if(!manual && state.lastFailureCode!=="handoff-text-mismatch" && (!completedKey || state.userStopped || state.pausedReason!=="error")) return;
       if(item.bootstrapPhase && (!verifiedKey || verifiedKey!==item.submission.acceptedUserKey)) {
-        showToast("Bootstrap response identity is not verified. Queue preserved; no step will be skipped.",{duration:8000});return;
+        if(manual) showToast("Bootstrap response identity is not verified. Queue preserved; no step will be skipped.",{duration:8000});return;
       }
       const correctionRequired=item.kind==="rollover" && !item.bootstrapPhase && state.lastFailureCode==="handoff-text-mismatch";
       let originalVerified=false;
