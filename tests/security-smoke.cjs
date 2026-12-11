@@ -60,6 +60,51 @@ async function runChecks(read, URLCtor = URL) {
     check("watchdog reuses normal send pipeline and only completes a logical repetition once",content.includes('if(outcome.completed!=="resend") return outcome;')&&content.includes('return "resend";')&&content.includes("delete item.responseRetry;"));
   }
 
+  {
+    // 1cn.json: already accepted record-only Start, final response visible,
+    // rendered prompt length changed, deadline elapsed, queue paused.
+    const src=extract(content,"  function acceptedCompletionEvidence(","  function retryAwaitingDecision(");
+    const scope="conversation:abcdefgh",path="/g/g-p-test/c/abcdefgh",key="user:id:ack:1441:abcd";
+    const sent={scopeKey:scope,path,acceptedUserKey:key,userKeyBefore:"",knownUserKeyBefore:"",submittedAt:1000,prepared:false};
+    const head={id:"rollover-ack",kind:"rollover",bootstrapPhase:"ack",status:"awaiting-response",text:"Start [link](url)\n\nChỉ ghi nhận thông tin, chưa thực hiện",submission:sent};
+    const tail={id:"q",status:"pending",text:"tiếp",repeatRemaining:"unlimited"};
+    const state={queue:[head,tail],scopeKey:scope,pausedReason:"error",lastFailureCode:"response-watchdog-blocked",initialized:true,autoStopEnabled:true};
+    const owner={},other={},user={closest:()=>owner},assistant={closest:()=>sameOwner?owner:other};
+    let liveKey=key,scopeNow=scope,complete=true,busy=false,sameOwner=true,draft="",proof=false,proofCalls=0,writes=0,saveOk=true,count=1,now=1802117,retries=0;
+    const env={state,location:{pathname:path},Date:{now:()=>now},getScopeKeyForLocation:()=>scopeNow,isConversationScope:s=>s.startsWith("conversation:"),
+      normalizeText:v=>String(v||"").trim(),getComposerText:()=>draft,manualPasteBlocksComposer:()=>false,isConversationViewCurrent:()=>true,
+      isConversationReadyToSubmit:()=>!busy,getNativeStopButton:()=>busy,getStreamingIndicator:()=>false,getActiveWorkIndicator:()=>false,
+      getActiveDictationControl:()=>false,getTranscriptionIndicator:()=>false,getLatestUserTurn:()=>user,getLatestAssistantTurn:()=>assistant,
+      getTurnIdentity:()=>liveKey,getModernTurnEvidence:()=>({complete}),getConversationTurns:()=>Array.from({length:count},()=>({role:"user"})),
+      verifyOriginalPrompt:async()=>{proofCalls++;return proof;},ensureQueueLeaseBeforeSend:async()=>{},storageSet:async()=>{writes++;return saveOk;},
+      queueStartPending:()=>false,retryAwaitingResponse:async manual=>{if(manual!==false)throw Error("unexpected manual");retries++;}};
+    const f=new Function(...Object.keys(env),src+";return {acceptedCompletionEvidence,completedAcceptedSubmissionKey,reconcileAcceptedCompletion,acceptedResponseRetryCandidate,retryPausedAcceptedResponse};")(...Object.values(env));
+    check("same durable accepted key and terminal response complete despite DOM text drift",f.completedAcceptedSubmissionKey(head)===key&&await f.reconcileAcceptedCompletion(head)===key&&proofCalls===0);
+    check("completion recovery preserves receipt and Unlimited tail",head.submission===sent&&tail.repeatRemaining==="unlimited"&&state.queue.length===2);
+    busy=true;check("active generation blocks completion recovery",!f.completedAcceptedSubmissionKey(head));busy=false;
+    sameOwner=false;check("unrelated assistant response cannot complete accepted prompt",!f.completedAcceptedSubmissionKey(head));sameOwner=true;
+    complete=false;check("incomplete native response cannot be consumed",!f.completedAcceptedSubmissionKey(head));complete=true;
+    draft="manual";check("unowned composer blocks recovery",!f.completedAcceptedSubmissionKey(head));draft="";
+    sent.watchdogStopAt=100;check("partial response stopped by watchdog cannot complete",!f.completedAcceptedSubmissionKey(head));delete sent.watchdogStopAt;
+    scopeNow="conversation:other";check("foreign conversation blocks receipt recovery",!f.completedAcceptedSubmissionKey(head));scopeNow=scope;
+    liveKey="user:id:ack:1439:dcba";check("changed fingerprint requires exact original server prompt",!await f.reconcileAcceptedCompletion(head)&&proofCalls===1&&sent.acceptedUserKey===key);
+    proof=true;saveOk=false;let blocked=false;try{await f.reconcileAcceptedCompletion(head);}catch(_){blocked=true;}
+    check("receipt write failure rolls back accepted identity",blocked&&sent.acceptedUserKey===key);
+    saveOk=true;check("authoritative prompt proof repairs native key",await f.reconcileAcceptedCompletion(head)===liveKey&&sent.acceptedUserKey===liveKey);
+    const repaired=sent.acceptedUserKey;liveKey="user:id:foreign:1439:cccc";count=2;
+    check("another user turn cannot impersonate acknowledgement",!await f.reconcileAcceptedCompletion(head)&&sent.acceptedUserKey===repaired);
+    count=1;head.bootstrapPhase="execute";check("ordinary execution cannot rebind to another native ID",!await f.reconcileAcceptedCompletion(head));head.bootstrapPhase="ack";
+    liveKey=repaired;
+    check("paused accepted watchdog failure is retryable",f.acceptedResponseRetryCandidate(state,scope,path));
+    await f.retryPausedAcceptedResponse();await f.retryPausedAcceptedResponse();
+    check("automatic Retry invokes leased reconciliation with 15-second cooldown",retries===1);
+    now+=15000;await f.retryPausedAcceptedResponse();check("accepted recovery retries without fixed attempt limit",retries===2);
+    state.userStopped=true;now+=15000;await f.retryPausedAcceptedResponse();check("user Stop takes precedence",retries===2);state.userStopped=false;
+    state.pausedReason="condition-met";await f.retryPausedAcceptedResponse();check("Auto Stop takes precedence",retries===2);
+    check("response waiter reconciles terminal receipt before watchdog timeout",content.indexOf("await reconcileAcceptedCompletion(state.queue[0])")<content.indexOf("const result=await handleResponseDeadline(submission)"));
+    check("manual Retry and bootstrap completion reuse the accepted completion evidence",content.includes('const completedKey=ready()?await reconcileAcceptedCompletion(item,manual):""')&&content.includes("key=completedAcceptedSubmissionKey(current)||acceptedSubmissionKey(current)"));
+  }
+
   const chromeChunks=new Function(extract(bg,"  function* archiveChunkMessages(","  function registerArchiveDownloadPort(")+";return archiveChunkMessages;")();
   const binary=Uint8Array.from({length:150123},(_,i)=>i%256).buffer;
   const jsonChunks=JSON.parse(JSON.stringify([...chromeChunks(binary,0,true)]));

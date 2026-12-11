@@ -42,6 +42,7 @@
     rolloverRetryAt: 0,
     rolloverWatchdog: null,
     bootstrapRetry: null,
+    acceptedResponseRetry: null,
     rolloverDraft: null,
     rolloverTransfer: null,
     standaloneRolloverConfirmed: false,
@@ -749,6 +750,7 @@
       state.scopeKey = nextScopeKey;
       state.rolloverWatchdog=null;
       state.bootstrapRetry=null;
+      state.acceptedResponseRetry=null;
       state.reloadRecoveryCandidate=null;
       state.reloadRecoveryStage="idle";
       state.scopePath = location.pathname;
@@ -3597,6 +3599,8 @@
         setTextIfChanged(preview, "Conversation limit — "+(state.rolloverWatchdog?"Auto recovery active (Retry now available)":"Retry continuation") + (state.rolloverBlock?" ["+state.rolloverBlock+"]":""));
       } else if (state.queue.some(item => item.status === "uncertain")) {
         setTextIfChanged(preview, "Submission uncertain — verify the conversation before retrying");
+      } else if (acceptedResponseRetryCandidate(state,state.scopeKey,location.pathname)) {
+        setTextIfChanged(preview,"Accepted response — automatic completion recovery ["+state.lastFailureCode+"]");
       } else if (state.pausedReason === "error" && bootstrapRetryCandidate(state,state.scopeKey,location.pathname)) {
         setTextIfChanged(preview,"Start execution — automatic retry ["+state.lastFailureCode+"]");
       } else if (state.pausedReason === "error") {
@@ -5647,6 +5651,8 @@
           bootstrapReceiptRouteMatches:state.queue[0]?.bootstrapPhase==="execute"?bootstrapExecutionRoute(state.queue[0]):null,
           bootstrapReceiptUserMatches:state.queue[0]?.bootstrapPhase==="execute"?state.queue[0]?.bootstrapReceipt?.userKey===getTurnIdentity(getLatestUserTurn(),"user"):null,
           bootstrapRetryPending:Boolean(state.bootstrapRetry && Date.now()<state.bootstrapRetry.at),
+          acceptedCompletionIdentity:Boolean(completedAcceptedSubmissionKey(state.queue[0])),
+          acceptedResponseRetryPending:Boolean(state.acceptedResponseRetry && Date.now()<state.acceptedResponseRetry.at),
           handoffBindingPresent:Boolean(state.rolloverDraft?.binding||state.rolloverJournal?.binding),
           handoffBindingMatches:state.rolloverDraft?.binding?rolloverTargetPromptMatches(state,state.rolloverDraft,state.queue[0]):null,
            autoStopEditBlock:autoStopEditBlock(),
@@ -5842,6 +5848,86 @@
     return key;
   }
 
+  // Completion and resending have different proof requirements. Once a
+  // strong native acceptance key was durably captured, matching that exact
+  // key plus its own terminal final response proves completion even when the
+  // rich-text renderer can no longer reproduce the original prompt string.
+  // Never use this exception for Stop, resend or an ambiguous submission.
+  function acceptedCompletionEvidence(item) {
+    const sent=item?.submission,scope=state.scopeKey,path=location.pathname;
+    if(state.queue[0]!==item || item?.status!=="awaiting-response" || !sent || sent.prepared===true
+      || sent.watchdogStopAt || !/^user:(?:id|virtual):/.test(sent.acceptedUserKey||"")
+      || !isConversationScope(scope) || scope!==getScopeKeyForLocation()
+      || sent.scopeKey!==scope || sent.path!==path || state.abort || state.userStopped || state.storageFault
+      || state.leaseInterrupted || state.scopeSwitching || state.rolloverId || state.rolloverJournal?.id
+      || normalizeText(getComposerText()) || manualPasteBlocksComposer() || !isConversationViewCurrent()
+      || !isConversationReadyToSubmit() || getNativeStopButton() || getStreamingIndicator()
+      || getActiveWorkIndicator() || getActiveDictationControl() || getTranscriptionIndicator()) return null;
+    const user=getLatestUserTurn(),assistant=getLatestAssistantTurn();
+    const key=getTurnIdentity(user,"user"),owner=user?.closest?.("[data-talvt-turn-state]");
+    if(!/^user:(?:id|virtual):/.test(key) || !owner || owner!==assistant?.closest?.("[data-talvt-turn-state]")
+      || !getModernTurnEvidence(assistant)?.complete) return null;
+    const native=value=>String(value||"").match(/^(user:(?:id:.+|virtual:\d+:[0-9a-f]+)):\d+:[0-9a-f]+$/)?.[1]||"";
+    const id=native(key);
+    if(!id || id===native(sent.userKeyBefore) || id===native(sent.knownUserKeyBefore)) return null;
+    return {scope,path,key,sameNative:id===native(sent.acceptedUserKey),exact:key===sent.acceptedUserKey,
+      firstAck:item.kind==="rollover" && item.bootstrapPhase==="ack" && getConversationTurns().filter(t=>t.role==="user").length===1};
+  }
+
+  function completedAcceptedSubmissionKey(item) {
+    const evidence=acceptedCompletionEvidence(item);
+    return evidence?.exact?evidence.key:"";
+  }
+
+  // A remounted native user key may have a different text fingerprint.
+  // Verify the exact original prompt via the read-only conversation API
+  // before rebasing the accepted receipt. Only the sole bootstrap ack may
+  // recover across a changed native ID; other prompts require the same ID.
+  async function reconcileAcceptedCompletion(item,manual=false) {
+    const before=acceptedCompletionEvidence(item),sent=item?.submission;
+    if(!before) return "";
+    if(before.exact) return before.key;
+    if(!before.sameNative && !before.firstAck) return "";
+    const oldKey=sent.acceptedUserKey;
+    const unchanged=()=>{
+      const now=acceptedCompletionEvidence(item);
+      return Boolean(now && item.submission===sent && sent.acceptedUserKey===oldKey
+        && now.scope===before.scope && now.path===before.path && now.key===before.key
+        && (now.sameNative || now.firstAck));
+    };
+    if(!await verifyOriginalPrompt(getLatestUserTurn(),item.text,before.firstAck,manual) || !unchanged()) return "";
+    await ensureQueueLeaseBeforeSend(before.scope);
+    if(!unchanged()) return "";
+    sent.acceptedUserKey=before.key;
+    if(!(await storageSet(state,before.scope))) {
+      sent.acceptedUserKey=oldKey;
+      throw new Error("Extension storage unavailable; accepted completion receipt not saved");
+    }
+    return completedAcceptedSubmissionKey(item);
+  }
+
+  function acceptedResponseRetryCandidate(value,scope,path) {
+    const item=value.queue?.[0],sent=item?.submission;
+    return Boolean(value.pausedReason==="error" && ["response-watchdog-blocked","completion-timeout","handoff-unverified"].includes(value.lastFailureCode)
+      && !value.userStopped && !value.abort && !value.storageFault && !value.rolloverId && !value.rolloverJournal?.id
+      && value.scopeKey===scope && item?.status==="awaiting-response" && sent && sent.prepared!==true
+      && !sent.watchdogStopAt && /^user:(?:id|virtual):/.test(sent.acceptedUserKey||"")
+      && sent.scopeKey===scope && sent.path===path && !value.queue.slice(1).some(row=>row.status==="uncertain"));
+  }
+
+  async function retryPausedAcceptedResponse() {
+    const scope=state.scopeKey,path=location.pathname,item=state.queue[0];
+    if(!state.initialized || state.running || state.runPromise || state.scopeSwitching || state.queueStartEditing
+      || state.rolloverRecovering || state.scheduledSendActive || queueStartPending()
+      || !acceptedResponseRetryCandidate(state,scope,path) || !acceptedCompletionEvidence(item)) return;
+    const key=JSON.stringify([scope,path,item.id]);
+    if(state.acceptedResponseRetry?.key===key && Date.now()<state.acceptedResponseRetry.at) return;
+    state.acceptedResponseRetry={key,at:Date.now()+15000};
+    // The ordinary manual/automatic retry handler reloads the snapshot and
+    // proves completion under the lease. Never change an accepted row to pending.
+    await retryAwaitingResponse(false);
+  }
+
   function retryAwaitingDecision(item,ready,key) {
     if (item?.status!=="awaiting-response" || !item.submission) return "blocked";
     if (!ready) return "wait";
@@ -5868,7 +5954,10 @@
       const item=state.queue[0];
       if (!state.pausedReason || state.rolloverId || item?.id!==initial.id || item.text!==initial.text || item.status!=="awaiting-response" || !item.submission) return;
       const ready=()=>!normalizeText(getComposerText()) && isConversationReadyToSubmit() && Boolean(getAssistantCompletionControl());
-      if(item.bootstrapPhase && (!acceptedSubmissionKey(item) || acceptedSubmissionKey(item)!==item.submission.acceptedUserKey)) {
+      const completedKey=ready()?await reconcileAcceptedCompletion(item,manual):"";
+      const verifiedKey=completedKey||acceptedSubmissionKey(item);
+      if(!manual && state.lastFailureCode!=="handoff-text-mismatch" && (!completedKey || state.userStopped || state.pausedReason!=="error")) return;
+      if(item.bootstrapPhase && (!verifiedKey || verifiedKey!==item.submission.acceptedUserKey)) {
         showToast("Bootstrap response identity is not verified. Queue preserved; no step will be skipped.",{duration:8000});return;
       }
       const correctionRequired=item.kind==="rollover" && !item.bootstrapPhase && state.lastFailureCode==="handoff-text-mismatch";
@@ -5895,10 +5984,10 @@
           consumeCompletedRepeat(state.queue,item.id);
         }
       }
-      const decision=correctionRequired?(originalVerified?"resume":"corrected"):retryAwaitingDecision(item,ready(),acceptedSubmissionKey(item));
+      const decision=correctionRequired?(originalVerified?"resume":"corrected"):retryAwaitingDecision(item,ready(),completedKey||acceptedSubmissionKey(item));
       if (decision==="blocked") return;
       if (decision==="confirm-one") {
-        if(item.bootstrapPhase) return;
+        if(item.bootstrapPhase || !manual) return;
         // An old receipt may point to a response no longer mounted. The user
         // may explicitly confirm exactly one completed repetition, not delete
         // the entire repeat row. Never bypass native readiness checks.
@@ -6493,6 +6582,14 @@
       }
 
       const reason = getConversationWaitReason();
+      // A durable accepted receipt and its own terminal response take
+      // precedence over the 30-minute timeout, even if DOM text drifted.
+      const completedKey=!reason && !submission?.watchdogStopAt && state.queue?.[0]?.submission===submission
+        ?await reconcileAcceptedCompletion(state.queue[0]):"";
+      if(completedKey) {
+        notifyResponseCompleted();
+        return true;
+      }
       if (!responseWatchdogDue(submission) && !submission?.watchdogStopAt && (reason==="native-response-error" || reason==="native-retry-exhausted")) {
         autoRetryOnError();
         // Native Retry remains preferred; the watchdog can resend once
@@ -6998,7 +7095,7 @@
   function autoStopMatchesItem(item) {
     if(state.autoStopEnabled!==true || !item?.submission || state.scopeKey!==getScopeKeyForLocation()
       || !isConversationViewCurrent() || !getAssistantCompletionControl()) return false;
-    const accepted=acceptedSubmissionKey(item);
+    const accepted=completedAcceptedSubmissionKey(item)||acceptedSubmissionKey(item);
     return Boolean(accepted && accepted===getTurnIdentity(getLatestUserTurn(),"user")
       && hasAutoStopMarker(getLatestAssistantTurn()));
   }
@@ -7167,7 +7264,7 @@
           const acknowledging=current.bootstrapPhase==="ack";
           const autoStopReached=!acknowledging && state.autoStopEnabled===true && autoStopMatchesItem(current);
           if(acknowledging) {
-            const scope=getScopeKeyForLocation(),key=acceptedSubmissionKey(current);
+            const scope=getScopeKeyForLocation(),key=completedAcceptedSubmissionKey(current)||acceptedSubmissionKey(current);
             if(!getAssistantCompletionControl() || !stageBootstrapExecution(state,current,outcome,scope,location.pathname,key))
               throw new Error("Continuation handoff not yet verified; execution prompt blocked");
           } else {
@@ -7483,6 +7580,7 @@
     setInterval(checkQueueStart, 1000);
     setInterval(checkRolloverRecovery, 1500);
     setInterval(()=>{void recoverPreparedAfterManualSend();},1500);
+    setInterval(()=>{void retryPausedAcceptedResponse().catch(error=>console.warn("[CQS] accepted response retry:",classifyQueueError(error,"after-send",state.storageFault)));},1500);
     setInterval(()=>{void retryBootstrapExecution().catch(error=>console.warn("[CQS] bootstrap retry:",classifyQueueError(error,"before-send",state.storageFault)));},1500);
     const checkOnWake=()=>{checkQueueStart();void checkRolloverRecovery();};
     document.addEventListener("visibilitychange", checkOnWake);
