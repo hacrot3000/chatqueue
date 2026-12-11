@@ -41,6 +41,7 @@
     rolloverNavigationAttempts: 0,
     rolloverRetryAt: 0,
     rolloverWatchdog: null,
+    bootstrapRetry: null,
     rolloverDraft: null,
     rolloverTransfer: null,
     standaloneRolloverConfirmed: false,
@@ -747,6 +748,7 @@
 
       state.scopeKey = nextScopeKey;
       state.rolloverWatchdog=null;
+      state.bootstrapRetry=null;
       state.reloadRecoveryCandidate=null;
       state.reloadRecoveryStage="idle";
       state.scopePath = location.pathname;
@@ -1859,6 +1861,16 @@
       .filter(n=>effortOptionEnabled(n,menu)&&exactHighLabel(n));
     return rows.length===1?rows[0]:null;
   }
+  // Some fresh chats open the model-selection subview instead of the
+  // effort panel. Only reselect the already selected native model, never
+  // guess a different model or treat a model row as High.
+  function selectedReasoningModelRow(menu) {
+    const lists=activeModelPickerLists(menu);
+    if(lists.length!==1) return null;
+    const rows=[...lists[0].querySelectorAll("[role='menuitemradio'][data-model-selected='true'][aria-checked='true']")]
+      .filter(n=>effortOptionEnabled(n,menu));
+    return rows.length===1?rows[0]:null;
+  }
   function findHighReasoningOption(menu) {
     if (!menu) return null;
     const modelLists=activeModelPickerLists(menu);
@@ -2082,14 +2094,14 @@
     reasoningPreference.stage="opening";
     reasoningPreference.sliderActions=[];
     const trace=[effortDebugSnapshot(picker,null,before,"before-open")];
-    let lastMenu=null,completed=false,modelListSeen=false;
+    let lastMenu=null,completed=false,modelListSeen=false,modelSubviewRetried=false;
     try {
       // Radix menu triggers may open on pointerdown rather than click.
       picker.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true,cancelable:true,button:0,buttons:1,pointerId:1,pointerType:"mouse",isPrimary:true}));
       await wait(120);
       if (!valid()) return false;
       if (getReasoningPicker()===picker && picker.getAttribute("aria-expanded")!=="true" && !visibleReasoningMenus().length) picker.click();
-      const start=Date.now();
+      let start=Date.now();
       while (Date.now()-start<3000) {
         if (!valid()||getReasoningPicker()!==picker) return reasoningReady();
         const menu=ownedReasoningMenu(picker,before);
@@ -2112,6 +2124,29 @@
             return completed;
           }
           const high=findHighReasoningOption(menu);
+          if (!high && !modelSubviewRetried) {
+            const selected=selectedReasoningModelRow(menu);
+            if(selected) {
+              modelSubviewRetried=true;
+              reasoningPreference.stage="return-from-model-list";
+              trace.push(effortDebugSnapshot(picker,menu,before,"return-from-model-list"));
+              selected.click();
+              await wait(250);
+              if(!valid()) return false;
+              // Selecting the same model may either reveal the effort panel
+              // in place or close the popup and remount the native trigger.
+              picker=getReasoningPicker();
+              if(!picker || isDisabled(picker)) return false;
+              if(picker.getAttribute("aria-expanded")!=="true" && !visibleReasoningMenus().length) {
+                picker.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true,cancelable:true,button:0,buttons:1,pointerId:1,pointerType:"mouse",isPrimary:true}));
+                await wait(120);
+                if(!valid()) return false;
+                if(getReasoningPicker()===picker && picker.getAttribute("aria-expanded")!=="true" && !visibleReasoningMenus().length) picker.click();
+              }
+              start=Date.now();
+              continue;
+            }
+          }
           if (high) {
             reasoningPreference.stage="activating-high";
             trace.push(effortDebugSnapshot(picker,menu,before,"before-click"));
@@ -3562,6 +3597,8 @@
         setTextIfChanged(preview, "Conversation limit — "+(state.rolloverWatchdog?"Auto recovery active (Retry now available)":"Retry continuation") + (state.rolloverBlock?" ["+state.rolloverBlock+"]":""));
       } else if (state.queue.some(item => item.status === "uncertain")) {
         setTextIfChanged(preview, "Submission uncertain — verify the conversation before retrying");
+      } else if (state.pausedReason === "error" && bootstrapRetryCandidate(state,state.scopeKey,location.pathname)) {
+        setTextIfChanged(preview,"Start execution — automatic retry ["+state.lastFailureCode+"]");
       } else if (state.pausedReason === "error") {
         setTextIfChanged(preview, tr("發送暫停，請重試：{preview}", "Sending paused. Retry: {preview}", { preview: shorten(state.queue[0]?.text || "") }) + (state.lastFailureCode ? " [" + state.lastFailureCode + "]" : ""));
       } else if (state.pausedReason === "stopped") {
@@ -4065,6 +4102,10 @@
         return;
       }
       if (state.pausedReason==="condition-met") { await changeAutoStopSetting(undefined,true); return; }
+      if (bootstrapRetryCandidate(state,state.scopeKey,location.pathname)) {
+        await retryBootstrapExecution(true);
+        return;
+      }
       if (state.queue[0]?.status==="awaiting-response") {
         autoRetry.count=0;autoRetry.exhausted=false;autoRetry.observedKey="";autoRetry.observedAt=0;
         await retryAwaitingResponse();
@@ -5602,6 +5643,10 @@
           runStage:state.runStage, handoffMarkerPresent:Boolean(state.rolloverDraft?.id), handoffMarkerAccepted:Boolean(state.rolloverDraft?.acceptedUserKey),
           reloadRecoveryStage:state.reloadRecoveryStage, reloadRecoveryCandidateCount:state.reloadRecoveryCandidate?.scope===state.scopeKey?state.reloadRecoveryCandidate.count:0,
           headKind:state.queue[0]?.kind||"ordinary", bootstrapPhase:state.queue[0]?.bootstrapPhase||"",
+          bootstrapReceiptPresent:Boolean(state.queue[0]?.bootstrapReceipt),
+          bootstrapReceiptRouteMatches:state.queue[0]?.bootstrapPhase==="execute"?bootstrapExecutionRoute(state.queue[0]):null,
+          bootstrapReceiptUserMatches:state.queue[0]?.bootstrapPhase==="execute"?state.queue[0]?.bootstrapReceipt?.userKey===getTurnIdentity(getLatestUserTurn(),"user"):null,
+          bootstrapRetryPending:Boolean(state.bootstrapRetry && Date.now()<state.bootstrapRetry.at),
           handoffBindingPresent:Boolean(state.rolloverDraft?.binding||state.rolloverJournal?.binding),
           handoffBindingMatches:state.rolloverDraft?.binding?rolloverTargetPromptMatches(state,state.rolloverDraft,state.queue[0]):null,
            autoStopEditBlock:autoStopEditBlock(),
@@ -6642,15 +6687,104 @@
     return item?.bootstrapPhase==="ack" && bootstrapFreshDraft(item) && bootstrapMenuClosed();
   }
 
-  function bootstrapExecutionContext(item) {
+  function bootstrapExecutionRoute(item) {
     const receipt=item?.bootstrapReceipt;
     return Boolean(item?.kind==="rollover" && item.bootstrapPhase==="execute" && item.text==="hãy thực hiện"
       && state.queue[0]===item && receipt?.scope===state.scopeKey && isConversationScope(receipt.scope)
       && receipt.scope===getScopeKeyForLocation() && receipt.path===location.pathname
-      && /^user:(?:id|virtual):/.test(receipt.userKey||"")
-      && getTurnIdentity(getLatestUserTurn(),"user")===receipt.userKey
+      && /^user:(?:id|virtual):/.test(receipt.userKey||""));
+  }
+
+  function bootstrapExecutionContext(item) {
+    return Boolean(bootstrapExecutionRoute(item)
+      && getTurnIdentity(getLatestUserTurn(),"user")===item.bootstrapReceipt.userKey
       && isConversationViewCurrent() && getAssistantCompletionControl()
       && isConversationReadyToSubmit());
+  }
+
+  // The acceptance key includes a render-dependent fingerprint. A completed
+  // record-only Start can be remounted with a different key in the same chat.
+  // Recover legacy receipts only by verifying the original sole user prompt
+  // via the existing read-only conversation API, not by guessing from DOM.
+  async function repairBootstrapExecutionReceipt(item) {
+    const receipt=item?.bootstrapReceipt, scope=state.scopeKey, path=location.pathname;
+    const user=getLatestUserTurn(), key=getTurnIdentity(user,"user");
+    const eligible=()=>bootstrapExecutionRoute(item) && item.bootstrapReceipt===receipt
+      && ["pending","waiting"].includes(item.status) && !item.submission && !item.responseRetry
+      && !state.abort && !state.userStopped && !state.storageFault && !state.leaseInterrupted
+      && !state.rolloverId && !state.rolloverJournal?.id && !state.rolloverDraft?.id
+      && !normalizeText(getComposerText()) && !manualPasteBlocksComposer()
+      && getConversationTurns().filter(t=>t.role==="user").length===1
+      && /^user:(?:id|virtual):/.test(key||"") && key===getTurnIdentity(getLatestUserTurn(),"user")
+      && scope===getScopeKeyForLocation() && path===location.pathname
+      && isConversationViewCurrent() && Boolean(getAssistantCompletionControl())
+      && isConversationReadyToSubmit();
+    if(!eligible() || key===receipt.userKey) return false;
+    const expected=receipt.ackText?[receipt.ackText]:[...new Set([state.autoStopEnabled===true,state.autoStopEnabled!==true]
+      .map(autoStopEnabled=>composeRolloverMessage({...state,autoStopEnabled}))
+      .filter(Boolean).map(bootstrapAckText))];
+    let verified="";
+    for(const prompt of expected) {
+      if(!eligible()) return false;
+      if(await verifyOriginalPrompt(getLatestUserTurn(),prompt,true)) {verified=prompt;break;}
+    }
+    if(!verified || !eligible()) return false;
+    await ensureQueueLeaseBeforeSend(scope);
+    if(!eligible()) return false;
+    item.bootstrapReceipt={...receipt,userKey:key,ackText:verified};
+    if(!(await storageSet(state))) {
+      item.bootstrapReceipt=receipt;
+      throw new Error("Extension storage unavailable; bootstrap receipt not saved");
+    }
+    return bootstrapExecutionContext(item);
+  }
+
+  function bootstrapRetryCandidate(value,scope,path) {
+    const item=value.queue?.[0], receipt=item?.bootstrapReceipt;
+    return Boolean(value.pausedReason==="error" && ["handoff-unverified","reasoning-high-unavailable"].includes(value.lastFailureCode)
+      && !value.userStopped && !value.abort && !value.storageFault && !value.rolloverId && !value.rolloverJournal?.id
+      && !value.rolloverDraft?.id && value.scopeKey===scope
+      && item?.kind==="rollover" && item.bootstrapPhase==="execute" && item.text==="hãy thực hiện"
+      && item.status==="pending" && !item.submission && !item.responseRetry
+      && receipt?.scope===scope && receipt.path===path && /^user:(?:id|virtual):/.test(receipt.userKey||"")
+      && !value.queue.slice(1).some(row=>row.status==="uncertain"));
+  }
+
+  // Automatic retry is limited to an unsent execution. It never resends the
+  // acknowledgement, consumes repeats, or bypasses the final High guard.
+  async function retryBootstrapExecution(manual=false) {
+    const scope=state.scopeKey,path=location.pathname,head=state.queue[0];
+    if(!state.initialized || state.running || state.runPromise || state.scopeSwitching || state.queueStartEditing
+      || state.rolloverRecovering || state.scheduledSendActive || queueStartPending()
+      || !bootstrapRetryCandidate(state,scope,path) || scope!==getScopeKeyForLocation()
+      || normalizeText(getComposerText()) || manualPasteBlocksComposer() || findConversationLimitNotice()
+      || !isConversationReadyToSubmit()) return false;
+    const key=JSON.stringify([scope,path,head.id]);
+    if(!manual && state.bootstrapRetry?.key===key && Date.now()<state.bootstrapRetry.at) return false;
+    state.bootstrapRetry={key,at:Date.now()+15000};
+    state.queueStartEditing=true;
+    let acquired=false;
+    try {
+      await state.pendingPersist;
+      if(scope!==getScopeKeyForLocation() || path!==location.pathname || state.userStopped || state.storageFault) return false;
+      const lease=await acquireQueueLease(scope);
+      if(!lease.ok) return false;
+      acquired=true;
+      const saved=await storageGet(scope);
+      if(!saved || scope!==getScopeKeyForLocation() || path!==location.pathname || state.userStopped || state.storageFault) return false;
+      applySavedQueueState(saved);
+      if(state.queue[0]?.id!==head.id || !bootstrapRetryCandidate(state,scope,path)
+        || normalizeText(getComposerText()) || manualPasteBlocksComposer() || findConversationLimitNotice()
+        || !isConversationReadyToSubmit()) return false;
+      state.pausedReason="";state.lastFailureCode="";state.lastError="";
+      const ok=await storageSet(state,scope);
+      if(!ok) {applySavedQueueState(saved);return false;}
+      return true;
+    } finally {
+      if(acquired) await releaseQueueLease(scope);
+      state.queueStartEditing=false;
+      markManagerDirty();renderUi();requestAutoRun();
+    }
   }
 
   function bootstrapReasoningReady(item) {
@@ -6672,7 +6806,7 @@
       return;
     }
     if(item.bootstrapPhase==="execute") {
-      if(!bootstrapExecutionContext(item)) throw new Error("Continuation handoff not yet verified; execution prompt blocked");
+      if(!bootstrapExecutionContext(item) && !await repairBootstrapExecutionReceipt(item)) throw new Error("Continuation handoff not yet verified; execution prompt blocked");
       if(reasoningPreference.pending) await reasoningPreference.pending;
       if(reasoningEffortStatus()!=="high") await ensureHighReasoningEffort();
       if(!bootstrapReasoningReady(item)) throw new Error("High reasoning effort could not be confirmed; execution prompt preserved.");
@@ -6720,7 +6854,7 @@
       || !isConversationScope(scope) || !/^user:(?:id|virtual):/.test(key||"") || item.submission?.acceptedUserKey!==key) return false;
     value.rolloverDraft=null;
     value.queue[0]={id:item.id+"-execute",kind:"rollover",text:"hãy thực hiện",repeatRemaining:1,status:"pending",submission:null,
-      bootstrapPhase:"execute",bootstrapReceipt:{scope,path,userKey:key}};
+      bootstrapPhase:"execute",bootstrapReceipt:{scope,path,userKey:key,ackText:item.text}};
     return true;
   }
 
@@ -7349,6 +7483,7 @@
     setInterval(checkQueueStart, 1000);
     setInterval(checkRolloverRecovery, 1500);
     setInterval(()=>{void recoverPreparedAfterManualSend();},1500);
+    setInterval(()=>{void retryBootstrapExecution().catch(error=>console.warn("[CQS] bootstrap retry:",classifyQueueError(error,"before-send",state.storageFault)));},1500);
     const checkOnWake=()=>{checkQueueStart();void checkRolloverRecovery();};
     document.addEventListener("visibilitychange", checkOnWake);
     window.addEventListener("focus", checkOnWake);

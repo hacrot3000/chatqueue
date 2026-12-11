@@ -708,7 +708,7 @@ async function runChecks(read, URLCtor = URL) {
     const next={id:"repeat",text:"tiếp",repeatRemaining:"unlimited",status:"pending"};
     const fixture={queue:[row,next],rolloverDraft:{id:"bootstrap",project:"g-p-test"},scopeKey:scope,activeRunScope:scope,leaseScope:scope,running:true};
     const loc={pathname:path};
-    let nativeScope=scope,effort="medium",pickerAvailable=true,opened=false,turns=[],user=null,draft="",complete=false,saved=[],saveOk=true,strictCalls=0,selectionCalls=0,leaseCalls=0;
+    let nativeScope=scope,effort="medium",pickerAvailable=true,opened=false,turns=[],user=null,draft="",complete=false,saved=[],saveOk=true,strictCalls=0,selectionCalls=0,leaseCalls=0,proof=false,proofCalls=0;
     const env={state:fixture,location:loc,document:{querySelector:()=>null},reasoningPreference:{pending:null},
       getScopeKeyForLocation:()=>nativeScope,isDraftScope:s=>s.startsWith("draft-tab:"),isConversationScope:s=>s.startsWith("conversation:"),
       isVerifiedProjectDraft:p=>p===path,rolloverTargetPromptMatches:(_v,_m,item)=>item.text===row.text,
@@ -718,12 +718,14 @@ async function runChecks(read, URLCtor = URL) {
       visibleReasoningMenus:()=>opened?[{}]:[],getReasoningPicker:()=>pickerAvailable?{getAttribute:()=>String(opened)}:null,
       reasoningEffortStatus:()=>pickerAvailable?(effort==="high"?"high":"not-high"):"unsupported",
       ensureHighReasoningEffort:async()=>{selectionCalls++;return effort==="high"||!pickerAvailable;},
+      verifyOriginalPrompt:async(_user,text,firstOnly)=>{proofCalls++;return proof&&firstOnly&&text===row.text;},
+      composeRolloverMessage:()=>startText,
       requireHighReasoningEffort:async()=>{strictCalls++;},throwIfAborted:()=>{},ensureQueueLeaseBeforeSend:async()=>{leaseCalls++;},
       normalizeText:v=>String(v||"").trim(),getComposerText:()=>draft,ownsPreparedComposer:()=>draft===row.text,
       storageSet:async()=>{saved.push(JSON.parse(JSON.stringify(fixture.queue)));return saveOk;},
       preparedViewMatches:()=>true,composerTextMatches:text=>draft===text,setComposerText:text=>{draft=text;},
       waitForPreparedSendControl:async()=>{},markManagerDirty:()=>{},renderUi:()=>{},showToast:()=>{}};
-    const flow=new Function(...Object.keys(env),textSource+phaseSource+";return {ensureQueueItemReasoning,bootstrapReasoningReady,stageBootstrapExecution,bootstrapAckText};")(...Object.values(env));
+    const flow=new Function(...Object.keys(env),textSource+phaseSource+";return {ensureQueueItemReasoning,bootstrapReasoningReady,stageBootstrapExecution,bootstrapAckText,repairBootstrapExecutionReceipt,bootstrapRetryCandidate};")(...Object.values(env));
     const startText=row.text;
     effort="high";await flow.ensureQueueItemReasoning(row);
     check("available High keeps the original one-shot Start",row.text===startText&&!row.bootstrapPhase&&saved.length===0);
@@ -750,12 +752,31 @@ async function runChecks(read, URLCtor = URL) {
     user={key:"user:id:manual:5:abcd"};check("intervening manual prompt blocks execution",!flow.bootstrapReasoningReady(execute));
     user={key:row.submission.acceptedUserKey};complete=false;check("missing completed reply blocks execution",!flow.bootstrapReasoningReady(execute));complete=true;
     await flow.ensureQueueItemReasoning(next);check("ordinary queue does not receive bootstrap bypass",strictCalls===1);
+    // A completed Start may rerender after the draft becomes a conversation.
+    // Recover only the exact sole acknowledgement via read-only proof.
+    user={key:"user:virtual:11:abcd:5:dcba"};
+    check("different DOM identity without authoritative prompt proof is blocked",!await flow.repairBootstrapExecutionReceipt(execute)&&proofCalls===1);
+    proof=true;turns.push({role:"user"});
+    check("intervening user blocks receipt repair",!await flow.repairBootstrapExecutionReceipt(execute));
+    turns.pop();draft="manual";
+    check("unowned draft blocks receipt repair",!await flow.repairBootstrapExecutionReceipt(execute));draft="";
+    saveOk=false;let saveFailed=false;try{await flow.repairBootstrapExecutionReceipt(execute);}catch(_){saveFailed=true;}
+    check("failed receipt persistence restores original key",saveFailed&&execute.bootstrapReceipt.userKey===row.submission.acceptedUserKey);
+    saveOk=true;
+    check("verified completed Start repairs changed DOM key and permits High execution",await flow.repairBootstrapExecutionReceipt(execute)&&flow.bootstrapReasoningReady(execute)&&execute.bootstrapReceipt.userKey===user.key);
+    const retry={...fixture,pausedReason:"error",lastFailureCode:"handoff-unverified"};
+    check("unsent execution can retry automatically after handoff error",flow.bootstrapRetryCandidate(retry,conversation,chatPath));
+    check("High selection failure can retry automatically",flow.bootstrapRetryCandidate({...retry,lastFailureCode:"reasoning-high-unavailable"},conversation,chatPath));
+    check("bootstrap retry cannot override stop, accepted submission, other chat or Auto Stop",!flow.bootstrapRetryCandidate({...retry,userStopped:true},conversation,chatPath)
+      &&!flow.bootstrapRetryCandidate({...retry,pausedReason:"condition-met"},conversation,chatPath)
+      &&!flow.bootstrapRetryCandidate({...retry,queue:[{...execute,status:"uncertain",submission:{}},next]},conversation,chatPath)
+      &&!flow.bootstrapRetryCandidate(retry,conversation,"/c/other"));
     const serialize=new Function("state","location","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function serializeQueueState(","  function storageSet(")+";return serializeQueueState;")({},loc,v=>v||"",v=>v);
     const serialized=JSON.parse(JSON.stringify(serialize(fixture,conversation)));
     const restored={};
     const restore=new Function("state","uid","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function applySavedQueueState(","  async function refreshQueueLimit(")+";return applySavedQueueState;")(restored,()=>"id",v=>v||"",v=>v);
     restore(serialized);
-    check("execution phase and original receipt survive storage reload",restored.queue[0].bootstrapPhase==="execute"&&restored.queue[0].bootstrapReceipt.userKey===row.submission.acceptedUserKey&&restored.queue[1].repeatRemaining==="unlimited");
+    check("execution phase and original receipt survive storage reload",restored.queue[0].bootstrapPhase==="execute"&&restored.queue[0].bootstrapReceipt.userKey===user.key&&restored.queue[0].bootstrapReceipt.ackText===row.text&&restored.queue[1].repeatRemaining==="unlimited");
     const run=extract(content,"  async function startQueue(","  let scheduled = false;");
     const completion=run.slice(run.indexOf("if (outcome.submitted && outcome.completed)"),run.indexOf("if (!outcome.completed || state.abort)"));
     check("acknowledgement does not trigger Auto Stop and stages execution before save",completion.includes("!acknowledging && state.autoStopEnabled")&&completion.indexOf("stageBootstrapExecution(")<completion.indexOf("await storageSet(state)"));
