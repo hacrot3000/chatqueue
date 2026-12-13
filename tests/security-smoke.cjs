@@ -879,6 +879,42 @@ async function runChecks(read, URLCtor = URL) {
   retryFn.autoRetry.count=5;retryNow+=100000;retryFn.autoRetryOnError();retryNow+=3000;check("retry exhaustion preserves submitted row",!retryFn.autoRetryOnError()&&retryFn.autoRetry.exhausted&&retryClicks===1);
 
   {
+    let foreign=false,hiddenButton=false,disabled=false,wrongAlert=false,insideProse=false,duplicate=false,clicks=0;
+    const other={},modern={getAttribute:()=>"in_progress",closest:()=>transcript,querySelectorAll:()=>[]};
+    const wrapper={contains:n=>n===modern,closest:()=>transcript,querySelectorAll:s=>s==="aside[role='alert']"?[alert]:[]};
+    const transcript={querySelectorAll:s=>s==="[data-virtualized-turn]"?(foreign?[wrapper,other]:[wrapper]):[modern]};
+    const user={closest:s=>s.includes("virtualized-turn")?wrapper:s.includes("talvt")?modern:null};
+    const assistant={closest:s=>s.includes("virtualized-turn")?wrapper:modern};
+    const button={innerText:"Retry",textContent:"Retry",get disabled(){return disabled},isConnected:true,getAttribute:()=>null,closest:s=>s==="aside[role='alert']"?alert:null,click:()=>clicks++};
+    const alert={get innerText(){return wrongAlert?"Other error Retry":"Error in message stream Retry"},closest:s=>s==="[data-virtualized-turn]"?wrapper:insideProse?{}:null,querySelectorAll:()=>duplicate?[button,{...button}]:[button]};
+    const scope="conversation:fixture",key="user:id:abc:4:abcd";
+    const state={running:true,initialized:true,scopeKey:scope,activeRunScope:scope,leaseScope:scope,leaseToken:"token",leaseExpiresAt:999999,queue:[{status:"awaiting-response",submission:{acceptedUserKey:key}}]};
+    const env={state,normalizeText:v=>String(v||"").trim(),getLatestUserTurn:()=>user,getLatestAssistantTurn:()=>assistant,isConversationViewCurrent:()=>true,getTurnIdentity:()=>key,isVisible:n=>n!==button||!hiddenButton,isCqsUi:()=>false,getScopeKeyForLocation:()=>scope,getComposerText:()=>"",findConversationLimitNotice:()=>false,getNativeStopButton:()=>false,getStreamingIndicator:()=>false,getActiveDictationControl:()=>false,getTranscriptionIndicator:()=>false,isWorkComposer:()=>false,getComposerInput:()=>({}),getActiveWorkIndicator:()=>false,Date:{now:()=>10000},captureQueueDiagnostic:()=>{},showToast:()=>{},tr:(_z,en)=>en};
+    const f=new Function(...Object.keys(env),retrySource+";return {findErrorRetryEvidence,autoRetryOnError};")(...Object.values(env));
+    check("actual selector recognizes sibling stream alert with text-only Retry",f.findErrorRetryEvidence()?.streamAlert===true&&f.findErrorRetryEvidence()?.button===button);
+    check("stream alert is excluded from native click path",!f.autoRetryOnError()&&clicks===0);
+    foreign=true;check("historical virtualized turn excluded",!f.findErrorRetryEvidence());foreign=false;
+    wrongAlert=true;check("unrelated alert excluded",!f.findErrorRetryEvidence());wrongAlert=false;
+    hiddenButton=true;check("hidden Retry excluded",!f.findErrorRetryEvidence());hiddenButton=false;
+    disabled=true;check("disabled Retry excluded",!f.findErrorRetryEvidence());disabled=false;
+    insideProse=true;check("rendered prose excluded",!f.findErrorRetryEvidence());insideProse=false;
+    duplicate=true;check("ambiguous buttons excluded",!f.findErrorRetryEvidence());duplicate=false;
+    const rsource=extract(content,"  const STREAM_RECOVERY_TEXT=","  async function stageResponseResend(");
+    let draft="",sig="sig",currentKey=key,stream=true,complete=false;
+    const item={text:"bị lỗi, hãy thử lại",status:"pending",streamRecovery:{originalText:"tiếp",beforeSend:true},responseRetry:{scope,path:"/c/fixture",userKey:key,assistantSignature:"sig",reason:"stream-recovery"}};
+    state.queue=[item];
+    const ctx={...env,state,location:{pathname:"/c/fixture"},navigator:{onLine:true},document:{querySelectorAll:()=>[]},getTurnIdentity:()=>currentKey,getComposerText:()=>draft,acceptedPromptTextMatches:()=>false,getLastAssistantSignature:()=>sig,responseRetryIdle:()=>true,findErrorRetryEvidence:()=>stream?{streamAlert:true,userKey:key,modern}:null,nativeRetryHardBlocked:()=>false,getAssistantCompletionControl:()=>complete,composerTextMatches:s=>s===draft};
+    const fn=new Function(...Object.keys(ctx),rsource+";return responseRetryReady;")(...Object.values(ctx));
+    check("special recovery bypasses old-prompt equality only on bound error",fn(item));
+    item.status="prepared";draft=item.text;check("prepared recovery draft passes native Send guard",fn(item));
+    draft="manual";check("unowned draft blocks recovery Send",!fn(item));draft=item.text;
+    currentKey="other";check("changed latest user blocks special Send",!fn(item));currentKey=key;
+    stream=false;check("disappearing stream alert blocks special Send",!fn(item));stream=true;
+    complete=true;check("late real completion blocks special Send",!fn(item));complete=false;
+    sig="new";check("changed assistant signature blocks special Send",!fn(item));sig="sig";
+    state.abort=true;check("Stop blocks special Send",!fn(item));state.abort=false;
+  }
+  {
     const source=extract(content,"  const STREAM_RECOVERY_TEXT=","  function responseRetryReady(");
     const scope="conversation:fixture-stream",path="/c/fixture-stream",key="user:id:old:4:abcd";
     const item={id:"row",text:"tiếp",status:"waiting",repeatRemaining:"unlimited"};

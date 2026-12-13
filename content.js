@@ -1747,7 +1747,8 @@
       }
       const failed=modern && /^(?:failed|error|interrupted)$/.test(modern.getAttribute("data-talvt-turn-state")||"");
       if (!errorNode && !(nativeId && failed)) continue;
-      return {button,owner,userKey,modern,errorNode};
+      return {button,owner,userKey,modern,errorNode,
+        streamAlert:Boolean(errorNode && /\berror in message stream\b/i.test(normalizeText(errorNode.innerText||errorNode.textContent||"")))};
     }
     return null;
   }
@@ -5955,12 +5956,14 @@
       const retryItem=state.queue?.[0]?.responseRetry?state.queue[0]:null;
       const reason = retryItem ? (responseRetryReady(retryItem)?"":"response-watchdog-blocked") : getConversationWaitReason();
       const stream=!retryItem && !preparedItem ? findErrorRetryEvidence() : null;
-      if(stream?.streamAlert) {
-        if(streamRecoveryEligible(state.queue[0],stream)) {
-          const observation=observeStreamError(streamObservation,stream);
-          streamObservation=observation.record;
-          if(observation.ready && await stageStreamRecovery(state.queue[0],stream)) return "stream-recovery";
-        } else streamObservation=null;
+      if(stream?.streamAlert && !nativeRetryHardBlocked(stream)) {
+        const observation=observeStreamError(streamObservation,stream);
+        streamObservation=observation.record;
+        if(observation.ready) {
+          if(streamRecoveryEligible(state.queue[0],stream) && await stageStreamRecovery(state.queue[0],stream)) return "stream-recovery";
+          if(streamRecoveryRequiresManual(state.queue[0]) && !state.scheduledSendActive)
+            throw new Error("Response watchdog: stream recovery requires manual review of the Start or Work prompt; queue preserved.");
+        }
       } else streamObservation=null;
       reportQueueWait(reason, "before-send");
       if (!reason) {
@@ -6662,8 +6665,12 @@
     return {record,ready:Boolean(same && now-record.since>=2500)};
   }
 
+  function streamRecoveryRequiresManual(item) {
+    return Boolean(item && (item.bootstrapPhase || item.kind==="rollover" || item.kind==="handoff" || isWorkComposer(getComposerInput())));
+  }
+
   function streamRecoveryEligible(item,evidence) {
-    if(!evidence?.streamAlert || !item || state.queue[0]!==item || item.bootstrapPhase
+    if(!evidence?.streamAlert || !/^user:(?:id|virtual):/.test(evidence.userKey||"") || !item || state.queue[0]!==item || item.bootstrapPhase
       || item.kind==="rollover" || item.kind==="handoff" || state.autoRetryDisabled
       || !state.running || state.abort || state.userStopped || state.storageFault || state.pausedReason
       || state.leaseInterrupted || state.scopeSwitching || state.rolloverId || state.rolloverJournal?.id
@@ -6697,7 +6704,7 @@
     const backup={...item};
     item.streamRecovery={originalText,beforeSend,originalSubmission,attempts:(prior?.attempts||0)+1};
     item.text=STREAM_RECOVERY_TEXT;
-    item.responseRetry={scope,path,userKey:evidence.userKey,assistantSignature:signature,previousSubmission,reason:"stream-recovery",at:Date.now()};
+    item.responseRetry={scope,path,userKey:evidence.userKey,assistantSignature:signature,previousSubmission,previousWasRecovery:Boolean(prior),reason:"stream-recovery",at:Date.now()};
     item.status="pending";item.submission=null;
     if(!(await storageSet(state,scope))) {
       Object.assign(item,backup);
@@ -6706,7 +6713,7 @@
       throw new Error("Extension storage unavailable; stream recovery blocked");
     }
     markManagerDirty();renderUi();
-    captureQueueDiagnostic("native-retry-click","native-response-error",beforeSend?"before-send":"after-send");
+    captureQueueDiagnostic("stream-recovery-staged","native-response-error",beforeSend?"before-send":"after-send");
     showToast("ChatGPT stream error: sending a recovery message; queue preserved.",{duration:5000});
     return true;
   }
@@ -6850,14 +6857,17 @@
       }
       const stream=(reason==="native-response-error" || reason==="native-retry-exhausted")?findErrorRetryEvidence():null;
       if(stream?.streamAlert && !submission?.watchdogStopAt) {
-        if(streamRecoveryEligible(state.queue[0],stream)) {
+        if(!nativeRetryHardBlocked(stream)) {
           const observation=observeStreamError(streamObservation,stream);
           streamObservation=observation.record;
-          if(observation.ready && await stageStreamRecovery(state.queue[0],stream)) return "resend";
-        } else {
-          streamObservation=null;
-          if(responseWatchdogDue(submission)) throw new Error("Response watchdog: stream recovery identity or composer could not be verified");
-        }
+          if(observation.ready) {
+            if(streamRecoveryEligible(state.queue[0],stream) && await stageStreamRecovery(state.queue[0],stream)) return "resend";
+            if(streamRecoveryRequiresManual(state.queue[0]))
+              throw new Error("Response watchdog: stream recovery requires manual review of the Start or Work prompt; queue preserved.");
+          }
+        } else streamObservation=null;
+        if(responseWatchdogDue(submission) && !streamRecoveryEligible(state.queue[0],stream))
+          throw new Error("Response watchdog: stream recovery identity or composer could not be verified");
         reportQueueWait("native-response-error","after-send");
         await wait(650);
         continue;
@@ -7252,7 +7262,7 @@
         await ensureQueueLeaseBeforeSend(retry.scope);
         throwIfAborted();
         if(recovered()) {
-          if(retry.previousSubmission && recovery.attempts>1) {
+          if(retry.previousSubmission && (retry.previousWasRecovery===true || (retry.previousWasRecovery===undefined && recovery.attempts>1))) {
             // A previous recovery prompt completed; count it normally.
             item.status="awaiting-response";item.submission=retry.previousSubmission;delete item.responseRetry;
           } else {
