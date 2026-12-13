@@ -478,6 +478,16 @@
     const index=queue.findIndex(item=>item.id===id);
     if (index<0) return false;
     const item=queue[index];
+    if(item.streamRecovery) {
+      const recovery=item.streamRecovery;
+      item.text=recovery.originalText;
+      delete item.streamRecovery;delete item.responseRetry;
+      // Recovering a previous response before the next queued prompt was
+      // sent must not count as a repetition of that next prompt.
+      if(recovery.beforeSend) {
+        item.status="pending";item.submission=null;return true;
+      }
+    }
     const remaining=item.kind==="rollover"?1:normalizeRepeatRemaining(item.repeatRemaining);
     if (remaining===1) queue.splice(index,1);
     else {
@@ -506,7 +516,7 @@
       rolloverTransfer: value.rolloverTransfer?.sourceScope===normalizedScopeKey ? value.rolloverTransfer : null,
       standaloneRolloverConfirmed: value.standaloneRolloverConfirmed===true,
       rolloverDraft: value.rolloverDraft?.id && (normalizedScopeKey.startsWith("draft-tab:") || value.queue[0]?.kind==="rollover" && !value.rolloverDraft.acceptedUserKey) ? value.rolloverDraft : null,
-      queue: value.queue.map(({ id, text, status, submission, kind, promptId, repeatRemaining, bootstrapPhase, bootstrapReceipt, responseRetry }) => ({
+      queue: value.queue.map(({ id, text, status, submission, kind, promptId, repeatRemaining, bootstrapPhase, bootstrapReceipt, responseRetry, streamRecovery }) => ({
         id,
         text,
         repeatRemaining: kind === "rollover" ? 1 : normalizeRepeatRemaining(repeatRemaining),
@@ -514,6 +524,7 @@
         promptId: kind === "saved-prompt" ? String(promptId || "") : "",
         ...(kind==="rollover" && ["ack","execute"].includes(bootstrapPhase) ? {bootstrapPhase,bootstrapReceipt:bootstrapReceipt||null} : {}),
         ...(responseRetry ? {responseRetry} : {}),
+        ...(streamRecovery ? {streamRecovery} : {}),
         status: status || "pending",
         submission: submission && typeof submission === "object"
           ? {
@@ -584,6 +595,7 @@
             promptId: item.kind === "saved-prompt" ? String(item.promptId || "") : "",
             ...(item.kind==="rollover" && ["ack","execute"].includes(item.bootstrapPhase) ? {bootstrapPhase:item.bootstrapPhase,bootstrapReceipt:item.bootstrapReceipt||null} : {}),
             ...(item.responseRetry ? {responseRetry:item.responseRetry} : {}),
+            ...(item.streamRecovery ? {streamRecovery:item.streamRecovery} : {}),
             status: item.status === "prepared" && item.submission?.prepared === true ? "prepared" : item.status === "awaiting-response" && item.submission ? "awaiting-response" : ["sending", "uncertain"].includes(item.status) ? "uncertain" : "pending",
             // Preserve pre-click provenance for an ambiguous first handoff.
             // Its uncertain status still forbids automatic replay.
@@ -1675,6 +1687,32 @@
       .some(value=>ERROR_RETRY_LABEL.test(normalizeText(value)));
   }
 
+  // error_stream.json: the native error alert is outside the state node,
+  // but inside the current virtualized turn. The Retry button is text-only.
+  function findNativeStreamRetry(user,userKey) {
+    const wrapper=user?.closest?.("[data-virtualized-turn]");
+    const modern=user?.closest?.("[data-talvt-turn-state]");
+    if(!wrapper || !modern || !wrapper.contains(modern) || !isVisible(wrapper) || isCqsUi(wrapper)) return null;
+    const transcript=wrapper.closest("[data-rail-chat-transcript],[data-chatgpt-conversation-selection-target][data-thread-find-target]");
+    if(!transcript || [...transcript.querySelectorAll("[data-virtualized-turn]")].filter(n=>isVisible(n)&&!isCqsUi(n)).at(-1)!==wrapper) return null;
+    const assistant=getLatestAssistantTurn();
+    if(assistant && assistant.closest("[data-virtualized-turn]")!==wrapper) return null;
+    const excluded="form,[role='menu'],[role='dialog'],[role='alertdialog'],nav,pre,code,[data-testid*='code-block'],[data-accepted-prompt-id],[data-markdown-text-style],.markdown,[data-dil-response],[data-final-response]";
+    const matches=[];
+    for(const alert of wrapper.querySelectorAll("aside[role='alert']")) {
+      if(!isVisible(alert)||isCqsUi(alert)||alert.closest(excluded)||alert.closest("[data-virtualized-turn]")!==wrapper) continue;
+      const label=normalizeText(alert.innerText||alert.textContent||"");
+      if(label.length>600 || !/\berror in message stream\b/i.test(label)) continue;
+      for(const button of alert.querySelectorAll("button,[role='button']")) {
+        if(!isVisible(button)||isCqsUi(button)||button.disabled||button.isConnected===false
+          || button.getAttribute("aria-disabled")==="true" || button.closest(excluded)
+          || button.closest("aside[role='alert']")!==alert || !retryButtonLabel(button)) continue;
+        matches.push({button,owner:modern,userKey,modern,errorNode:alert,streamAlert:true});
+      }
+    }
+    return matches.length===1?matches[0]:null;
+  }
+
   // Native turn ownership is essential: an old error or a Retry button in
   // rendered prose, a dialog, a tool approval, or another chat must not click.
   function findErrorRetryEvidence() {
@@ -1682,6 +1720,8 @@
     if (!user || !isConversationViewCurrent()) return null;
     const userKey=getTurnIdentity(user,"user");
     if (!userKey) return null;
+    const stream=findNativeStreamRetry(user,userKey);
+    if(stream) return stream;
     const modern=user.closest("[data-talvt-turn-state]");
     const transcript=modern?.closest("[data-rail-chat-transcript]");
     if (modern && (!transcript || [...transcript.querySelectorAll("[data-talvt-turn-state]")].filter(n=>isVisible(n)&&!isCqsUi(n)).at(-1)!==modern)) return null;
@@ -1737,7 +1777,7 @@
   function autoRetryOnError() {
     if (state.autoRetryDisabled || findConversationLimitNotice()) return false;
     const evidence=findErrorRetryEvidence();
-    if (!evidence || !nativeRetryOwnsQueue(evidence) || nativeRetryHardBlocked(evidence)) {
+    if (!evidence || evidence.streamAlert || !nativeRetryOwnsQueue(evidence) || nativeRetryHardBlocked(evidence)) {
       autoRetry.observedKey="";autoRetry.observedAt=0;
       return false;
     }
@@ -3341,7 +3381,7 @@
       actions.appendChild(makeActionButton(tr("下移", "Move down"), "move-down", !canMoveQueueMessage(item.id,1)));
       actions.appendChild(makeActionButton("Edit", "edit-item", !canEditQueueMessage(item)));
       actions.appendChild(makeActionButton(tr("複製", "Copy"), "copy-item"));
-      actions.appendChild(makeActionButton(tr("刪除", "Delete"), "delete-item", Boolean(item.bootstrapPhase || item.responseRetry) || state.running && index === 0));
+      actions.appendChild(makeActionButton(tr("刪除", "Delete"), "delete-item", Boolean(item.bootstrapPhase || item.responseRetry || item.streamRecovery) || state.running && index === 0));
 
       const repeat=document.createElement("div");
       repeat.className="cqs-item-repeat";
@@ -3557,7 +3597,7 @@
   }
 
   function canEditRepeat(item) {
-    return Boolean(item && item.kind!=="rollover" && !item.responseRetry && state.initialized && !state.storageFault
+    return Boolean(item && item.kind!=="rollover" && !item.responseRetry && !item.streamRecovery && state.initialized && !state.storageFault
       && !state.scopeSwitching && !state.queueStartEditing && !state.rolloverId && !state.rolloverRecovering
       && !state.scheduledSendActive && state.scopeKey===getScopeKeyForLocation()
       && (state.running ? !state.abort && !state.leaseInterrupted && state.leaseScope===state.scopeKey
@@ -3565,7 +3605,7 @@
   }
 
   function queueItemHeading(item) {
-    return (item.bootstrapPhase==="ack"?"Start message · Record only":item.bootstrapPhase==="execute"?"Start execution · One-shot":item.kind==="rollover"?"Start message · One-shot":item.kind==="handoff"?"Handoff summary":item.kind==="saved-prompt"?"Saved prompt":"Queued message")+" · "+String(item.status||"pending").replace(/-/g," ");
+    return (item.streamRecovery?"Stream recovery · One-shot":item.bootstrapPhase==="ack"?"Start message · Record only":item.bootstrapPhase==="execute"?"Start execution · One-shot":item.kind==="rollover"?"Start message · One-shot":item.kind==="handoff"?"Handoff summary":item.kind==="saved-prompt"?"Saved prompt":"Queued message")+" · "+String(item.status||"pending").replace(/-/g," ");
   }
 
   function renderRepeatControls(manager) {
@@ -3823,7 +3863,7 @@
   }
 
   function editableQueueMessage(item, value=state) {
-    return Boolean(item && item.kind!=="rollover" && item.status==="pending" && !item.submission && !item.responseRetry
+    return Boolean(item && item.kind!=="rollover" && item.status==="pending" && !item.submission && !item.responseRetry && !item.streamRecovery
       && !(value.running && value.queue[0]===item));
   }
 
@@ -4189,7 +4229,7 @@
       const id = getItemIdFromAction(actionEl);
       const index = state.queue.findIndex((item) => item.id === id);
       if (index < 0) return;
-      if (state.queue[index].bootstrapPhase || state.queue[index].responseRetry || state.running && index === 0) return;
+      if (state.queue[index].bootstrapPhase || state.queue[index].responseRetry || state.queue[index].streamRecovery || state.running && index === 0) return;
       state.queue.splice(index, 1);
       syncRunTotal();
       storageSet(state);
@@ -4740,6 +4780,14 @@
     const retained=[], pending=[];
     for (const item of saved.queue) {
       const remaining=normalizeRepeatRemaining(item.repeatRemaining);
+      if(item.streamRecovery) {
+        const recovery=item.streamRecovery,attempted=["sending","uncertain","awaiting-response"].includes(item.status);
+        if(attempted) retained.push({...item,repeatRemaining:1,status:"uncertain",streamRecovery:null,responseRetry:null});
+        else if(!recovery.beforeSend && recovery.originalSubmission) retained.push({...item,text:recovery.originalText,repeatRemaining:1,status:"uncertain",submission:recovery.originalSubmission,streamRecovery:null,responseRetry:null});
+        const left=recovery.beforeSend?remaining:remaining==="unlimited"?"unlimited":remaining-1;
+        if(left==="unlimited"||left>0) pending.push({...item,id:item.id+"-rollover-"+id,text:recovery.originalText,repeatRemaining:left,status:"pending",submission:null,streamRecovery:null,responseRetry:null});
+        continue;
+      }
       if (["sending","uncertain","awaiting-response"].includes(item.status)) {
         // Preserve only the possibly submitted attempt in the source; all
         // never-attempted repetitions travel with the continuation.
@@ -5812,6 +5860,8 @@
           voice: diagnosticAncestry(getIdleVoiceButton()), stop: diagnosticAncestry(getNativeStopButton()),
           streaming: diagnosticAncestry(getStreamingIndicator()), activeWork: diagnosticAncestry(getActiveWorkIndicator()),
           completion: diagnosticAncestry(getAssistantCompletionControl()), nativeRetry: diagnosticAncestry(findErrorRetryButton()),
+          nativeStreamRetryAlert:diagnosticAncestry(findErrorRetryEvidence()?.streamAlert?findErrorRetryEvidence()?.errorNode:null),
+          streamRecoveryPending:Boolean(state.queue[0]?.streamRecovery),streamRecoveryAttempts:state.queue[0]?.streamRecovery?.attempts||0,
           nativeRetryAttempts:autoRetry.count, nativeRetryExhausted:autoRetry.exhausted,
           reasoningEffort:reasoningEffortStatus(), reasoningSelectionStage:reasoningPreference.stage,
           reasoningSelectionFailure:reasoningPreference.lastFailure,
@@ -5881,6 +5931,7 @@
     let stableTicks = 0;
     let lastSignature = "";
     let lastUserKey = "";
+    let streamObservation=null;
     while (Date.now() - start < timeoutMs) {
       throwIfAborted();
       throwIfConversationLimit();
@@ -5903,6 +5954,14 @@
       // button never substitute for a completion control on the current response.
       const retryItem=state.queue?.[0]?.responseRetry?state.queue[0]:null;
       const reason = retryItem ? (responseRetryReady(retryItem)?"":"response-watchdog-blocked") : getConversationWaitReason();
+      const stream=!retryItem && !preparedItem ? findErrorRetryEvidence() : null;
+      if(stream?.streamAlert) {
+        if(streamRecoveryEligible(state.queue[0],stream)) {
+          const observation=observeStreamError(streamObservation,stream);
+          streamObservation=observation.record;
+          if(observation.ready && await stageStreamRecovery(state.queue[0],stream)) return "stream-recovery";
+        } else streamObservation=null;
+      } else streamObservation=null;
       reportQueueWait(reason, "before-send");
       if (!reason) {
         stableTicks += 1;
@@ -6129,6 +6188,7 @@
         if (scope!==getScopeKeyForLocation() || !ready() || state.leaseScope!==scope || state.leaseExpiresAt<=Date.now()) return;
         consumeCompletedRepeat(state.queue,item.id);
       }
+      if(manual && item.streamRecovery && state.lastFailureCode==="native-retry-exhausted") item.streamRecovery.attempts=0;
       if(state.pausedReason!=="condition-met") {state.pausedReason="";state.lastFailureCode="";state.lastError="";}
       state.userStopped=false;
       state.leaseFailure="";state.leaseFailureCount=0;state.leaseRetryAt=0;
@@ -6594,6 +6654,63 @@
       && hasStrongIdleComposerControl() && !manualPasteBlocksComposer());
   }
 
+  const STREAM_RECOVERY_TEXT="bị lỗi, hãy thử lại";
+  const STREAM_RECOVERY_MAX=5;
+  function observeStreamError(previous,evidence,now=Date.now()) {
+    const same=previous && previous.userKey===evidence.userKey && previous.alert===evidence.errorNode;
+    const record=same?previous:{userKey:evidence.userKey,alert:evidence.errorNode,since:now};
+    return {record,ready:Boolean(same && now-record.since>=2500)};
+  }
+
+  function streamRecoveryEligible(item,evidence) {
+    if(!evidence?.streamAlert || !item || state.queue[0]!==item || item.bootstrapPhase
+      || item.kind==="rollover" || item.kind==="handoff" || state.autoRetryDisabled
+      || !state.running || state.abort || state.userStopped || state.storageFault || state.pausedReason
+      || state.leaseInterrupted || state.scopeSwitching || state.rolloverId || state.rolloverJournal?.id
+      || state.scheduledSendActive || state.leaseTransferInFlight || state.queueStartEditing
+      || !isConversationScope(state.scopeKey) || state.activeRunScope!==state.scopeKey
+      || state.leaseScope!==state.scopeKey || !state.leaseToken || state.leaseExpiresAt<=Date.now()
+      || state.scopeKey!==getScopeKeyForLocation() || navigator.onLine===false
+      || !isConversationViewCurrent() || findConversationLimitNotice() || normalizeText(getComposerText())
+      || getTurnIdentity(getLatestUserTurn(),"user")!==evidence.userKey
+      || evidence.modern?.getAttribute("data-talvt-turn-state")==="complete"
+      || nativeRetryHardBlocked(evidence) || !responseRetryIdle()
+      || [...document.querySelectorAll("[role='dialog'],[role='alertdialog'],[aria-modal='true']")].some(n=>isVisible(n)&&!isCqsUi(n))) return false;
+    if(item.status==="awaiting-response")
+      return Boolean(item.submission?.acceptedUserKey===evidence.userKey && !item.submission.watchdogStopAt
+        && acceptedCompletionRoute(item.submission,state.scopeKey,location.pathname));
+    return ["pending","waiting"].includes(item.status) && !item.submission && !item.responseRetry && !item.streamRecovery;
+  }
+
+  async function stageStreamRecovery(item,evidence) {
+    if(!streamRecoveryEligible(item,evidence)) return false;
+    const prior=item.streamRecovery,scope=state.scopeKey,path=location.pathname,signature=getLastAssistantSignature();
+    if(prior?.attempts>=STREAM_RECOVERY_MAX) throw new Error("Native response Retry exhausted; stream recovery limit reached; queue preserved.");
+    const beforeSend=prior?prior.beforeSend:item.status!=="awaiting-response";
+    const originalText=prior?prior.originalText:item.text;
+    const previousSubmission=item.submission?{...item.submission}:null;
+    const originalSubmission=prior?prior.originalSubmission:previousSubmission;
+    await ensureQueueLeaseBeforeSend(scope);
+    const current=findErrorRetryEvidence();
+    if(!current?.streamAlert || current.errorNode!==evidence.errorNode || current.userKey!==evidence.userKey
+      || !streamRecoveryEligible(item,current) || location.pathname!==path || getLastAssistantSignature()!==signature) return false;
+    const backup={...item};
+    item.streamRecovery={originalText,beforeSend,originalSubmission,attempts:(prior?.attempts||0)+1};
+    item.text=STREAM_RECOVERY_TEXT;
+    item.responseRetry={scope,path,userKey:evidence.userKey,assistantSignature:signature,previousSubmission,reason:"stream-recovery",at:Date.now()};
+    item.status="pending";item.submission=null;
+    if(!(await storageSet(state,scope))) {
+      Object.assign(item,backup);
+      if(!backup.streamRecovery) delete item.streamRecovery;
+      if(!backup.responseRetry) delete item.responseRetry;
+      throw new Error("Extension storage unavailable; stream recovery blocked");
+    }
+    markManagerDirty();renderUi();
+    captureQueueDiagnostic("native-retry-click","native-response-error",beforeSend?"before-send":"after-send");
+    showToast("ChatGPT stream error: sending a recovery message; queue preserved.",{duration:5000});
+    return true;
+  }
+
   function responseRetryReady(item) {
     const retry=item?.responseRetry;
     if(!retry || state.queue[0]!==item || !state.running || state.abort || state.userStopped || state.storageFault
@@ -6602,9 +6719,16 @@
       || state.activeRunScope!==retry.scope || state.leaseScope!==retry.scope || !state.leaseToken
       || state.leaseExpiresAt<=Date.now() || getScopeKeyForLocation()!==retry.scope || location.pathname!==retry.path
       || navigator.onLine===false || !isConversationViewCurrent() || findConversationLimitNotice()
-      || getTurnIdentity(getLatestUserTurn(),"user")!==retry.userKey || !acceptedPromptTextMatches(getLatestUserTurn(),item.text)
+      || getTurnIdentity(getLatestUserTurn(),"user")!==retry.userKey
+      || (retry.reason!=="stream-recovery" && !acceptedPromptTextMatches(getLatestUserTurn(),item.text))
       || getLastAssistantSignature()!==retry.assistantSignature || !responseRetryIdle()
       || [...document.querySelectorAll("[role='dialog'],[role='alertdialog'],[aria-modal='true']")].some(n=>isVisible(n)&&!isCqsUi(n))) return false;
+    if(retry.reason==="stream-recovery") {
+      const evidence=findErrorRetryEvidence();
+      if(!item.streamRecovery || item.text!==STREAM_RECOVERY_TEXT || !evidence?.streamAlert
+        || evidence.userKey!==retry.userKey || nativeRetryHardBlocked(evidence)
+        || evidence.modern?.getAttribute("data-talvt-turn-state")==="complete") return false;
+    }
     // After Stop, a partial response can legitimately have a completion
     // control. Otherwise do not replay once a real response has appeared.
     if(!retry.stopped && getAssistantCompletionControl()) return false;
@@ -6671,7 +6795,7 @@
     let stableIdleTicks = 0;
     let assistantProgressSeen = false;
     let lastSignature = getLastAssistantSignature();
-    let missingObservation=null;
+    let missingObservation=null,streamObservation=null;
     // Old receipts without a timestamp get one durable deadline on resume.
     if(submission && !(Number(submission.submittedAt)>0) && state.queue?.[0]?.submission===submission) {
       submission.submittedAt=start;
@@ -6724,6 +6848,21 @@
         notifyResponseCompleted();
         return true;
       }
+      const stream=(reason==="native-response-error" || reason==="native-retry-exhausted")?findErrorRetryEvidence():null;
+      if(stream?.streamAlert && !submission?.watchdogStopAt) {
+        if(streamRecoveryEligible(state.queue[0],stream)) {
+          const observation=observeStreamError(streamObservation,stream);
+          streamObservation=observation.record;
+          if(observation.ready && await stageStreamRecovery(state.queue[0],stream)) return "resend";
+        } else {
+          streamObservation=null;
+          if(responseWatchdogDue(submission)) throw new Error("Response watchdog: stream recovery identity or composer could not be verified");
+        }
+        reportQueueWait("native-response-error","after-send");
+        await wait(650);
+        continue;
+      }
+      streamObservation=null;
       if (!responseWatchdogDue(submission) && !submission?.watchdogStopAt && (reason==="native-response-error" || reason==="native-retry-exhausted")) {
         autoRetryOnError();
         // Native Retry remains preferred; the watchdog can resend once
@@ -6780,7 +6919,7 @@
     if (getScopeKeyForLocation() !== scopeKey || state.scopeKey !== scopeKey) {
       return { ok: false, message: tr("目標分頁已切換到其他聊天室，為避免誤送已取消本次發送。", "The target tab switched to another conversation, so the scheduled send was canceled to prevent a mis-send.") };
     }
-    if (state.running || state.scheduledSendActive || state.rolloverId || state.rolloverRecovering || state.rolloverJournal?.id || state.queue.some(item=>item.bootstrapPhase || item.responseRetry)) {
+    if (state.running || state.scheduledSendActive || state.rolloverId || state.rolloverRecovering || state.rolloverJournal?.id || state.queue.some(item=>item.bootstrapPhase || item.responseRetry || item.streamRecovery)) {
       return { ok: false, message: tr("目標聊天室目前正在執行其他佇列或定時發送。", "The target conversation is already running another queue or scheduled send.") };
     }
 
@@ -7104,7 +7243,29 @@
     throwIfConversationLimit();
     // A late genuine completion before preparation wins over a missing-
     // response retry. Never discard a draft or adopt an unrelated response.
-    if(item.responseRetry && item.status==="pending" && !item.responseRetry.stopped) {
+    if(item.responseRetry?.reason==="stream-recovery" && item.status==="pending" && item.streamRecovery) {
+      const retry=item.responseRetry,recovery=item.streamRecovery;
+      const recovered=()=>retry.scope===state.scopeKey && retry.scope===getScopeKeyForLocation() && retry.path===location.pathname
+        && !normalizeText(getComposerText()) && isConversationViewCurrent() && !getConversationWaitReason()
+        && getTurnIdentity(getLatestUserTurn(),"user")===retry.userKey && Boolean(getAssistantCompletionControl());
+      if(recovered()) {
+        await ensureQueueLeaseBeforeSend(retry.scope);
+        throwIfAborted();
+        if(recovered()) {
+          if(retry.previousSubmission && recovery.attempts>1) {
+            // A previous recovery prompt completed; count it normally.
+            item.status="awaiting-response";item.submission=retry.previousSubmission;delete item.responseRetry;
+          } else {
+            item.text=recovery.originalText;
+            item.status=recovery.beforeSend?"pending":"awaiting-response";
+            item.submission=recovery.beforeSend?null:recovery.originalSubmission;
+            delete item.responseRetry;delete item.streamRecovery;
+          }
+          if(!(await storageSet(state))) throw new Error("Extension storage unavailable; late stream completion blocked");
+        }
+      }
+    }
+    if(item.responseRetry && item.responseRetry.reason!=="stream-recovery" && item.status==="pending" && !item.responseRetry.stopped) {
       const retry=item.responseRetry;
       if(retry.scope===state.scopeKey && retry.scope===getScopeKeyForLocation() && retry.path===location.pathname
         && !normalizeText(getComposerText()) && isConversationViewCurrent() && !getConversationWaitReason()
@@ -7140,7 +7301,8 @@
       const valid=reasoningOperationGuard();
       if(!await closeReasoningMenu(valid)) throw new Error("High reasoning effort menu could not be closed; queue and draft preserved.");
     }
-    await waitUntilReadyBeforeSend(item.responseRetry?30000:undefined,alreadyPrepared?item:null);
+    const readyOutcome=await waitUntilReadyBeforeSend(item.responseRetry?30000:undefined,alreadyPrepared?item:null);
+    if(readyOutcome==="stream-recovery") return {submitted:false,completed:"resend"};
     await ensureQueueItemReasoning(item);
     throwIfAborted();
     const snapshot=alreadyPrepared?item.submission:makeSubmissionSnapshot();
@@ -7400,6 +7562,7 @@
         if (outcome.submitted && outcome.completed) {
           state.runStage="commit-completion";
           const acknowledging=current.bootstrapPhase==="ack";
+          const recoveringPrevious=current.streamRecovery?.beforeSend===true;
           const autoStopReached=!acknowledging && state.autoStopEnabled===true && autoStopMatchesItem(current);
           if(acknowledging) {
             const scope=getScopeKeyForLocation(),key=completedAcceptedSubmissionKey(current)||acceptedSubmissionKey(current);
@@ -7410,13 +7573,13 @@
             consumeCompletedRepeat(state.queue,current.id);
           }
           if(autoStopReached) markAutoStopReached(state);
-          state.runDone += 1;
+          if(!recoveringPrevious) state.runDone += 1;
           syncRunTotal();
           if (!(await storageSet(state))) throw new Error("Completed repetition could not be saved; queue paused");
           // Auxiliary prompt UI must not interrupt the durable queue lifecycle.
           try {
             const hook=window.__CQS_HANDOFF_PROMPT__?.onQueueItemCompleted;
-            if(!acknowledging && typeof hook==="function") Promise.resolve(hook.call(window.__CQS_HANDOFF_PROMPT__,current.kind||"")).catch(()=>{});
+            if(!acknowledging && !recoveringPrevious && typeof hook==="function") Promise.resolve(hook.call(window.__CQS_HANDOFF_PROMPT__,current.kind||"")).catch(()=>{});
           } catch (_) {}
           state.queueWaitReason="";
           state.queueWaitPhase="";

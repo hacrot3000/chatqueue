@@ -878,6 +878,49 @@ async function runChecks(read, URLCtor = URL) {
   retryTranscript.querySelectorAll=()=>[retryOwner,{}];check("historical Retry button cannot be clicked",!retryFn.findErrorRetryEvidence());retryTranscript.querySelectorAll=()=>[retryOwner];
   retryFn.autoRetry.count=5;retryNow+=100000;retryFn.autoRetryOnError();retryNow+=3000;check("retry exhaustion preserves submitted row",!retryFn.autoRetryOnError()&&retryFn.autoRetry.exhausted&&retryClicks===1);
 
+  {
+    const source=extract(content,"  const STREAM_RECOVERY_TEXT=","  function responseRetryReady(");
+    const scope="conversation:fixture-stream",path="/c/fixture-stream",key="user:id:old:4:abcd";
+    const item={id:"row",text:"tiếp",status:"waiting",repeatRemaining:"unlimited"};
+    const state={queue:[item],scopeKey:scope,activeRunScope:scope,leaseScope:scope,leaseToken:"token",leaseExpiresAt:999999, running:true};
+    const alert={},owner={getAttribute:()=>complete?"complete":"in_progress"};
+    const evidence={streamAlert:true,userKey:key,errorNode:alert,modern:owner};
+    let now=10000,complete=false,busy=false,draft="",online=true,saveOk=true,scopeNow=scope,writes=0;
+    const env={state,location:{pathname:path},navigator:{get onLine(){return online;}},document:{querySelectorAll:()=>[]},Date:{now:()=>now},
+      normalizeText:v=>String(v||"").trim(),getComposerText:()=>draft,getScopeKeyForLocation:()=>scopeNow,isConversationScope:s=>s.startsWith("conversation:"),
+      isConversationViewCurrent:()=>true,findConversationLimitNotice:()=>false,getTurnIdentity:()=>key,getLatestUserTurn:()=>({}),
+      nativeRetryHardBlocked:()=>busy,responseRetryIdle:()=>!busy,acceptedCompletionRoute:()=>true,isVisible:()=>true,isCqsUi:()=>false,
+      getLastAssistantSignature:()=>"sig",ensureQueueLeaseBeforeSend:async()=>{},findErrorRetryEvidence:()=>evidence,
+      storageSet:async()=>{writes++;return saveOk;},markManagerDirty:()=>{},renderUi:()=>{},captureQueueDiagnostic:()=>{},showToast:()=>{}};
+    const f=new Function(...Object.keys(env),source+";return {observeStreamError,streamRecoveryEligible,stageStreamRecovery};")(...Object.values(env));
+    const observation=f.observeStreamError(null,evidence);
+    check("stream alert must be stable for 2.5 seconds",!observation.ready&&!f.observeStreamError(observation.record,evidence,now+2000).ready&&f.observeStreamError(observation.record,evidence,now+2500).ready);
+    check("before-send stream recovery eligible on current leased conversation",f.streamRecoveryEligible(item,evidence));
+    busy=true;check("live activity blocks stream recovery",!f.streamRecoveryEligible(item,evidence));busy=false;
+    draft="manual";check("manual composer text blocks stream recovery",!f.streamRecoveryEligible(item,evidence));draft="";
+    complete=true;check("completed turn blocks stream recovery",!f.streamRecoveryEligible(item,evidence));complete=false;
+    scopeNow="conversation:other";check("foreign conversation blocks stream recovery",!f.streamRecoveryEligible(item,evidence));scopeNow=scope;
+    saveOk=false;let failed=false;try{await f.stageStreamRecovery(item,evidence);}catch(_){failed=true;}
+    check("failed durable write restores original queue item",failed&&item.text==="tiếp"&&item.status==="waiting"&&!item.streamRecovery&&!item.responseRetry);
+    saveOk=true;
+    check("stream recovery stages exact special message without consuming Unlimited",await f.stageStreamRecovery(item,evidence)&&item.text==="bị lỗi, hãy thử lại"&&item.streamRecovery.originalText==="tiếp"&&item.streamRecovery.beforeSend&&item.repeatRemaining==="unlimited"&&item.responseRetry.reason==="stream-recovery");
+    const consume=new Function(extract(content,"  function normalizeRepeatRemaining(","  function serializeQueueState(")+";return consumeCompletedRepeat;")();
+    consume(state.queue,item.id);
+    check("previous-response recovery restores unsent original queue row",state.queue[0]===item&&item.status==="pending"&&item.text==="tiếp"&&!item.streamRecovery&&item.repeatRemaining==="unlimited");
+    item.status="awaiting-response";item.submission={acceptedUserKey:key};item.repeatRemaining=3;
+    check("after-send stream recovery retains original accepted receipt",await f.stageStreamRecovery(item,evidence)&&!item.streamRecovery.beforeSend&&item.streamRecovery.originalSubmission.acceptedUserKey===key);
+    consume(state.queue,item.id);
+    check("after-send completed recovery counts just one original repetition",item.text==="tiếp"&&item.repeatRemaining===2&&item.status==="pending");
+    item.status="awaiting-response";item.submission={acceptedUserKey:"foreign"};
+    check("mismatched accepted receipt blocks recovery",!f.streamRecoveryEligible(item,evidence));
+    item.submission={acceptedUserKey:key};item.bootstrapPhase="ack";
+    check("bootstrap acknowledgement cannot use ordinary stream recovery",!f.streamRecoveryEligible(item,evidence));delete item.bootstrapPhase;
+    item.streamRecovery={attempts:5,originalText:"tiếp",beforeSend:false};
+    failed=false;try{await f.stageStreamRecovery(item,evidence);}catch(_){failed=true;}
+    check("recovery chain has bounded attempt budget",failed);
+    check("special recovery uses regular durable send loop rather than native click",content.includes('if(readyOutcome==="stream-recovery") return {submitted:false,completed:"resend"}')&&content.includes('evidence.streamAlert || !nativeRetryOwnsQueue(evidence)'));
+  }
+
   const effortSource=extract(content,"  const REASONING_PICKER=","  function isAttachmentPreviewControl(");
   let effort="medium",effortOpen=false,effortClick=0,effortNow=20000,effortPath="/c/fixture",effortBusy=false,effortDraft="",effortPresent=true,effortDisabled=false;
   const option=(label,disabled=false)=>({innerText:label,textContent:label,childElementCount:0,isConnected:true,getAttribute:k=>k==="data-disabled"&&disabled?"":null,closest:()=>effortMenu,querySelectorAll:()=>[],click:()=>{effortClick++;effort="high";effortOpen=false;}});
