@@ -773,7 +773,7 @@ async function runChecks(read, URLCtor = URL) {
     const next={id:"repeat",text:"tiếp",repeatRemaining:"unlimited",status:"pending"};
     const fixture={queue:[row,next],rolloverDraft:{id:"bootstrap",project:"g-p-test"},scopeKey:scope,activeRunScope:scope,leaseScope:scope,running:true};
     const loc={pathname:path};
-    let nativeScope=scope,effort="medium",pickerAvailable=true,opened=false,turns=[],user=null,draft="",complete=false,saved=[],saveOk=true,strictCalls=0,selectionCalls=0,leaseCalls=0,proof=false,proofCalls=0;
+    let nativeScope=scope,effort="medium",pickerAvailable=true,opened=false,turns=[],user=null,draft="",complete=false,saved=[],saveOk=true,strictCalls=0,selectionCalls=0,leaseCalls=0,proof=false,proofCalls=0,preparedView=true,mutateProof=false;
     const env={state:fixture,location:loc,document:{querySelector:()=>null},reasoningPreference:{pending:null},
       getScopeKeyForLocation:()=>nativeScope,isDraftScope:s=>s.startsWith("draft-tab:"),isConversationScope:s=>s.startsWith("conversation:"),
       isVerifiedProjectDraft:p=>p===path,rolloverTargetPromptMatches:(_v,_m,item)=>item.text===row.text,
@@ -783,12 +783,12 @@ async function runChecks(read, URLCtor = URL) {
       visibleReasoningMenus:()=>opened?[{}]:[],getReasoningPicker:()=>pickerAvailable?{getAttribute:()=>String(opened)}:null,
       reasoningEffortStatus:()=>pickerAvailable?(effort==="high"?"high":"not-high"):"unsupported",
       ensureHighReasoningEffort:async()=>{selectionCalls++;return effort==="high"||!pickerAvailable;},
-      verifyOriginalPrompt:async(_user,text,firstOnly)=>{proofCalls++;return proof&&firstOnly&&text===row.text;},
+      verifyOriginalPrompt:async(_user,text,firstOnly,_manual,owned)=>{proofCalls++;const valid=!draft||owned?.();if(mutateProof) draft="changed";return valid&&proof&&firstOnly&&text===row.text;},
       composeRolloverMessage:()=>startText,
       requireHighReasoningEffort:async()=>{strictCalls++;},throwIfAborted:()=>{},ensureQueueLeaseBeforeSend:async()=>{leaseCalls++;},
-      normalizeText:v=>String(v||"").trim(),getComposerText:()=>draft,ownsPreparedComposer:()=>draft===row.text,
+      normalizeText:v=>String(v||"").trim(),getComposerText:()=>draft,ownsPreparedComposer:item=>preparedView&&draft===item.text,
       storageSet:async()=>{saved.push(JSON.parse(JSON.stringify(fixture.queue)));return saveOk;},
-      preparedViewMatches:()=>true,composerTextMatches:text=>draft===text,setComposerText:text=>{draft=text;},
+      preparedViewMatches:()=>preparedView,composerTextMatches:text=>draft===text,setComposerText:text=>{draft=text;},
       waitForPreparedSendControl:async()=>{},markManagerDirty:()=>{},renderUi:()=>{},showToast:()=>{}};
     const flow=new Function(...Object.keys(env),textSource+phaseSource+";return {ensureQueueItemReasoning,bootstrapReasoningReady,stageBootstrapExecution,bootstrapAckText,repairBootstrapExecutionReceipt,bootstrapRetryCandidate};")(...Object.values(env));
     const startText=row.text;
@@ -836,6 +836,28 @@ async function runChecks(read, URLCtor = URL) {
       &&!flow.bootstrapRetryCandidate({...retry,pausedReason:"condition-met"},conversation,chatPath)
       &&!flow.bootstrapRetryCandidate({...retry,queue:[{...execute,status:"uncertain",submission:{}},next]},conversation,chatPath)
       &&!flow.bootstrapRetryCandidate(retry,conversation,"/c/other"));
+    // ctt.json: the editor is filled and pre-click view matches, but the
+    // original Start fingerprint changed since the initial receipt.
+    const priorReceipt=execute.bootstrapReceipt;
+    const snap={prepared:true,scopeKey:conversation,path:chatPath,userKeyBefore:"user:id:ack:5:changed"};
+    execute.status="prepared";execute.submission=snap;draft=execute.text;user={key:snap.userKeyBefore};
+    check("prepared execution is eligible for automatic Retry",flow.bootstrapRetryCandidate(retry,conversation,chatPath));
+    proof=false;
+    check("prepared draft cannot bypass original Start proof",!await flow.repairBootstrapExecutionReceipt(execute)&&execute.bootstrapReceipt===priorReceipt);
+    proof=true;draft="manual";
+    check("unrelated prepared editor blocks repair",!await flow.repairBootstrapExecutionReceipt(execute));draft=execute.text;
+    preparedView=false;
+    check("stale prepared snapshot blocks repair",!await flow.repairBootstrapExecutionReceipt(execute));preparedView=true;
+    mutateProof=true;
+    check("editor mutation during proof aborts repair",!await flow.repairBootstrapExecutionReceipt(execute)&&execute.bootstrapReceipt===priorReceipt);
+    mutateProof=false;draft=execute.text;
+    saveOk=false;saveFailed=false;try{await flow.repairBootstrapExecutionReceipt(execute);}catch(_){saveFailed=true;}
+    check("failed prepared receipt save restores old binding",saveFailed&&execute.bootstrapReceipt===priorReceipt&&execute.submission===snap);saveOk=true;
+    check("ctt.json prepared repair keeps exact draft, snapshot and unlimited tail",await flow.repairBootstrapExecutionReceipt(execute)&&flow.bootstrapReasoningReady(execute)&&execute.submission===snap&&draft===execute.text&&next.repeatRemaining==="unlimited");
+    effort="medium";check("prepared recovery still requires High",!flow.bootstrapReasoningReady(execute));effort="high";
+    execute.submission.acceptedUserKey="user:id:already:1:aaaa";
+    check("accepted pre-click record cannot auto retry",!flow.bootstrapRetryCandidate(retry,conversation,chatPath));delete execute.submission.acceptedUserKey;
+    execute.status="pending";execute.submission=null;draft="";
     const serialize=new Function("state","location","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function serializeQueueState(","  function storageSet(")+";return serializeQueueState;")({},loc,v=>v||"",v=>v);
     const serialized=JSON.parse(JSON.stringify(serialize(fixture,conversation)));
     const restored={};

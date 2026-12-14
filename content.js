@@ -4256,8 +4256,12 @@
       }
       if (state.pausedReason==="condition-met") { await changeAutoStopSetting(undefined,true); return; }
       if (bootstrapRetryCandidate(state,state.scopeKey,location.pathname)) {
-        await retryBootstrapExecution(true);
-        return;
+        if(await retryBootstrapExecution(true)) return;
+        // Preserve explicit review/rebase for a stale pre-click snapshot.
+        if(!preparedRetryNeedsReview(state.queue[0])) {
+          showToast("Start acknowledgement could not be verified. Queue and draft preserved.");
+          return;
+        }
       }
       if (state.queue[0]?.status==="awaiting-response") {
         autoRetry.count=0;autoRetry.exhausted=false;autoRetry.observedKey="";autoRetry.observedAt=0;
@@ -5808,6 +5812,8 @@
           bootstrapReceiptRouteMatches:state.queue[0]?.bootstrapPhase==="execute"?bootstrapExecutionRoute(state.queue[0]):null,
           bootstrapReceiptUserMatches:state.queue[0]?.bootstrapPhase==="execute"?state.queue[0]?.bootstrapReceipt?.userKey===getTurnIdentity(getLatestUserTurn(),"user"):null,
           bootstrapRetryPending:Boolean(state.bootstrapRetry && Date.now()<state.bootstrapRetry.at),
+          bootstrapRetryEligible:bootstrapRetryCandidate(state,state.scopeKey,location.pathname),
+          bootstrapPreparedEditorOwned:state.queue[0]?.bootstrapPhase==="execute" && state.queue[0]?.status==="prepared"?bootstrapUnsentEditor(state.queue[0]):null,
           acceptedCompletionIdentity:Boolean(completedAcceptedSubmissionKey(state.queue[0])),
           acceptedCompletionRouteKind:state.queue[0]?.submission?.scopeKey===getScopeKeyForLocation()?"conversation":draftSubmissionRouteMatches(state.queue[0]?.submission)?"migrated-draft":"unmatched",
           acceptedCompletionEvidencePresent:Boolean(acceptedCompletionEvidence(state.queue[0])),
@@ -6316,14 +6322,14 @@
       && p.count===getConversationTurns().filter(turn=>turn.role==="user").length);
   }
 
-  async function verifyOriginalPrompt(user,text,firstOnly=true,manual=false) {
+  async function verifyOriginalPrompt(user,text,firstOnly=true,manual=false,ownedDraft=null) {
     if(!user || !String(text||"").trim()) return false;
     const scope=getScopeKeyForLocation(),path=location.pathname,key=getTurnIdentity(user,"user");
     const count=getConversationTurns().filter(turn=>turn.role==="user").length;
     const current=()=>scope===getScopeKeyForLocation()&&path===location.pathname
       && getTurnIdentity(getLatestUserTurn(),"user")===key
       && getConversationTurns().filter(turn=>turn.role==="user").length===count
-      && !normalizeText(getComposerText());
+      && (!normalizeText(getComposerText()) || (typeof ownedDraft==="function" && ownedDraft()));
     if(!isConversationScope(scope)||!/^user:(?:id|virtual):/.test(key)||!count||(firstOnly&&count!==1)||!current()) return false;
     if(hasOriginalPromptProof(user,text)) return true;
     if(originalPromptProbe?.pending) return false;
@@ -7086,14 +7092,31 @@
   // record-only Start can be remounted with a different key in the same chat.
   // Recover legacy receipts only by verifying the original sole user prompt
   // via the existing read-only conversation API, not by guessing from DOM.
-  async function repairBootstrapExecutionReceipt(item) {
+  // Preserve an exact unsent pre-click editor while re-verifying Start.
+  function bootstrapUnsentShape(item) {
+    if(!item || item.responseRetry || item.streamRecovery) return false;
+    if(["pending","waiting"].includes(item.status)) return !item.submission;
+    const sent=item.submission;
+    return item.status==="prepared" && sent?.prepared===true && !sent.acceptedUserKey
+      && sent.scopeKey===item.bootstrapReceipt?.scope && sent.path===item.bootstrapReceipt?.path;
+  }
+
+  function bootstrapUnsentEditor(item) {
+    if(!bootstrapUnsentShape(item)) return false;
+    if(item.status!=="prepared") return !normalizeText(getComposerText());
+    return preparedViewMatches(item,true) && (!normalizeText(getComposerText()) || ownsPreparedComposer(item));
+  }
+
+  async function repairBootstrapExecutionReceipt(item,manual=false) {
     const receipt=item?.bootstrapReceipt, scope=state.scopeKey, path=location.pathname;
-    const user=getLatestUserTurn(), key=getTurnIdentity(user,"user");
+    const user=getLatestUserTurn(), key=getTurnIdentity(user,"user"),snapshot=item?.submission;
+    const draft=normalizeText(getComposerText());
+    const ownedDraft=()=>item.submission===snapshot && normalizeText(getComposerText())===draft && bootstrapUnsentEditor(item);
     const eligible=()=>bootstrapExecutionRoute(item) && item.bootstrapReceipt===receipt
-      && ["pending","waiting"].includes(item.status) && !item.submission && !item.responseRetry
+      && bootstrapUnsentShape(item) && ownedDraft()
       && !state.abort && !state.userStopped && !state.storageFault && !state.leaseInterrupted
       && !state.rolloverId && !state.rolloverJournal?.id && !state.rolloverDraft?.id
-      && !normalizeText(getComposerText()) && !manualPasteBlocksComposer()
+      && !manualPasteBlocksComposer()
       && getConversationTurns().filter(t=>t.role==="user").length===1
       && /^user:(?:id|virtual):/.test(key||"") && key===getTurnIdentity(getLatestUserTurn(),"user")
       && scope===getScopeKeyForLocation() && path===location.pathname
@@ -7106,7 +7129,7 @@
     let verified="";
     for(const prompt of expected) {
       if(!eligible()) return false;
-      if(await verifyOriginalPrompt(getLatestUserTurn(),prompt,true)) {verified=prompt;break;}
+      if(await verifyOriginalPrompt(getLatestUserTurn(),prompt,true,manual,ownedDraft)) {verified=prompt;break;}
     }
     if(!verified || !eligible()) return false;
     await ensureQueueLeaseBeforeSend(scope);
@@ -7125,7 +7148,7 @@
       && !value.userStopped && !value.abort && !value.storageFault && !value.rolloverId && !value.rolloverJournal?.id
       && !value.rolloverDraft?.id && value.scopeKey===scope
       && item?.kind==="rollover" && item.bootstrapPhase==="execute" && item.text==="hãy thực hiện"
-      && item.status==="pending" && !item.submission && !item.responseRetry
+      && bootstrapUnsentShape(item)
       && receipt?.scope===scope && receipt.path===path && /^user:(?:id|virtual):/.test(receipt.userKey||"")
       && !value.queue.slice(1).some(row=>row.status==="uncertain"));
   }
@@ -7137,7 +7160,8 @@
     if(!state.initialized || state.running || state.runPromise || state.scopeSwitching || state.queueStartEditing
       || state.rolloverRecovering || state.scheduledSendActive || queueStartPending()
       || !bootstrapRetryCandidate(state,scope,path) || scope!==getScopeKeyForLocation()
-      || normalizeText(getComposerText()) || manualPasteBlocksComposer() || findConversationLimitNotice()) return false;
+      || (!bootstrapUnsentEditor(head) && !preparedSubmissionAccepted(head))
+      || manualPasteBlocksComposer() || findConversationLimitNotice()) return false;
     const key=JSON.stringify([scope,path,head.id]);
     if(!manual && state.bootstrapRetry?.key===key && Date.now()<state.bootstrapRetry.at) return false;
     state.bootstrapRetry={key,at:Date.now()+15000};
@@ -7152,10 +7176,24 @@
       const saved=await storageGet(scope);
       if(!saved || scope!==getScopeKeyForLocation() || path!==location.pathname || state.userStopped || state.storageFault) return false;
       applySavedQueueState(saved);
-      if(state.queue[0]?.id!==head.id || !bootstrapRetryCandidate(state,scope,path)
-        || normalizeText(getComposerText()) || manualPasteBlocksComposer() || findConversationLimitNotice()) return false;
-      if(getReasoningPicker()?.getAttribute("aria-expanded")==="true" && !await closeReasoningMenu(reasoningOperationGuard())) return false;
-      if(!isConversationReadyToSubmit() || scope!==getScopeKeyForLocation() || path!==location.pathname || state.userStopped || state.storageFault) return false;
+      const item=state.queue[0];
+      if(item?.id!==head.id || !bootstrapRetryCandidate(state,scope,path)
+        || manualPasteBlocksComposer() || findConversationLimitNotice()) return false;
+      // Adopt a manually accepted execution rather than replaying it.
+      if(preparedSubmissionAccepted(item)) {
+        const acceptedKey=acceptedSubmissionKey(item);
+        if(!acceptedKey) return false;
+        item.status="awaiting-response";item.submission.prepared=false;
+        item.submission.acceptedUserKey=acceptedKey;
+        rememberRolloverAcceptance(item);
+      } else {
+        if(!bootstrapUnsentEditor(item)) return false;
+        if(getReasoningPicker()?.getAttribute("aria-expanded")==="true" && !await closeReasoningMenu(reasoningOperationGuard())) return false;
+        if(!bootstrapUnsentEditor(item) || !isConversationReadyToSubmit()) return false;
+        if(!bootstrapExecutionContext(item) && !await repairBootstrapExecutionReceipt(item,manual)) return false;
+        if(!bootstrapUnsentEditor(item) || !bootstrapExecutionContext(item)) return false;
+      }
+      if(scope!==getScopeKeyForLocation() || path!==location.pathname || state.userStopped || state.storageFault || state.leaseInterrupted) return false;
       state.pausedReason="";state.lastFailureCode="";state.lastError="";
       const ok=await storageSet(state,scope);
       if(!ok) {applySavedQueueState(saved);return false;}
