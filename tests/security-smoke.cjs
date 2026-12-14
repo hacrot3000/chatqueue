@@ -1339,6 +1339,25 @@ async function runChecks(read, URLCtor = URL) {
     editor.innerText="0123456789 alpha beta gamma end";editor.textContent="0123456789alphabeta gamma end";check("raw word boundaries must match",!match(original));
     editor.textContent=original;editor.querySelector=()=>({});check("embedded attachments cannot use raw fallback",!match(original));
     editor.querySelector=()=>null;editor.innerText="";editor.textContent=original;check("raw fallback cannot ignore hidden text",!match(original));
+    // notc/nott2: exact normalized raw and rendered text, but a
+    // non-editable inline decoration prevents structured serialization.
+    const textNode=v=>({nodeType:3,nodeValue:v});
+    const decoration=(tag="SPAN",txt="",attrs={})=>({nodeType:1,tagName:tag,innerText:txt,textContent:txt,childNodes:txt?[textNode(txt)]:[],attributes:Object.keys(attrs).map(name=>({name})),getAttribute:k=>attrs[k]??null,querySelector:()=>null});
+    let widget=decoration(),payload=null;
+    editor.querySelector=selector=>selector.includes("img,video")?payload:null;
+    editor.querySelectorAll=()=>widget?[widget]:[];
+    editor.innerText="0123456789alpha beta gamma end";editor.textContent=original;
+    check("both exact text representations permit an empty noneditable decoration",match(original)==="dual-text-with-empty-decorations");
+    editor.innerText="0123456789 alpha beta gamma end";check("decoration exception requires both normalized texts",!match(original));editor.innerText=original;
+    widget=decoration("SPAN","attachment");check("nonempty widget cannot be ignored",!match(original));
+    widget=decoration("CUSTOM-CHIP");check("unknown custom widget cannot be ignored",!match(original));
+    widget=decoration("SPAN","",{role:"button"});check("interactive decoration cannot be ignored",!match(original));
+    widget=decoration("SPAN","",{"aria-label":"file"});check("labelled widget cannot be ignored",!match(original));
+    widget=decoration("SPAN","",{"data-upload-id":"id"});check("empty upload widget cannot be ignored",!match(original));
+    widget=decoration();widget.childNodes=[decoration("A")];check("nested link widget cannot be ignored",!match(original));
+    widget=decoration();payload={tagName:"IMG"};check("attachment still blocks exact dual text",!match(original));payload=null;
+    widget=decoration();editor.innerText=original+" changed";check("user editing still blocks Send",!match(original));editor.innerText=original;
+    check("corrected matcher accepts owned exact Start with empty decoration",match(original)==="dual-text-with-empty-decorations");
     check("same matcher used for prepared retry and final click",content.includes("preparedViewMatches(item, true) && composerTextMatches(item.text)")&&content.includes("return !draft || composerTextMatches(item.text)")&&content.includes("if (!composerTextMatches(expectedText))"));
     const user={id:"first"},other={id:"other"},state={rolloverDraft:{id:"continuation"}};
     let verified=user;

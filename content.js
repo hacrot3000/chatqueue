@@ -2479,6 +2479,33 @@
     return input.innerText||input.textContent||"";
   }
 
+  // Empty non-editable caret/spellcheck decorations are not attachments.
+  // Require exact normalized raw AND rendered text for this exception.
+  const COMPOSER_PAYLOAD_SELECTOR="img,video,audio,iframe,object,embed,canvas,svg,input,textarea,select,button,[data-attachment-id],[data-file-id],[data-testid*='attachment' i],[data-testid*='file-preview' i],[data-testid*='image-preview' i]";
+  function emptyEditorDecoration(node) {
+    if(!node || node.nodeType!==1 || !/^(?:SPAN|DIV|BR|WBR)$/.test(String(node.tagName||"").toUpperCase())
+      || normalizeText(node.textContent) || normalizeText(node.innerText) || node.shadowRoot
+      || node.getAttribute?.("aria-label") || node.getAttribute?.("title")
+      || node.getAttribute?.("tabindex")!=null
+      || node.getAttribute?.("role") && !/^(?:presentation|none)$/.test(node.getAttribute("role"))
+      || node.querySelector?.(COMPOSER_PAYLOAD_SELECTOR)) return false;
+    if([...(node.attributes||[])].some(a=>/attachment|file-id|file-preview|image-preview|upload|href|src|onclick/i.test(a.name))) return false;
+    for(const child of [...(node.childNodes||[])]) {
+      if(child.nodeType===3 && !normalizeText(child.nodeValue)) continue;
+      if(!emptyEditorDecoration(child)) return false;
+    }
+    return true;
+  }
+
+  function composerEmbeddedEvidence(input) {
+    const payload=input?.querySelector?.(COMPOSER_PAYLOAD_SELECTOR);
+    if(payload) return {blocked:"payload",node:payload,decorations:0};
+    const nodes=input?.querySelectorAll ? [...input.querySelectorAll("[contenteditable='false']")]
+      : input?.querySelector?.("[contenteditable='false']")?[input.querySelector("[contenteditable='false']")]:[];
+    const bad=nodes.find(n=>!emptyEditorDecoration(n));
+    return {blocked:bad?"noneditable-content":"",node:bad||null,decorations:nodes.length};
+  }
+
   // Firefox may introduce rendered line breaks inside an editor text node.
   // Exact normalized raw text plus the same visible non-whitespace
   // characters is sufficient; whitespace-stripped equality alone is not.
@@ -2488,13 +2515,19 @@
     if(!wanted) return "";
     const rich=!("value" in input) && input.matches?.(".ProseMirror,[data-composer-markdown]");
     if(!rich) return normalizeText(readComposerInputText(input))===wanted?"primary":"";
-    if(input.querySelector?.("img,video,audio,iframe,object,embed,canvas,[data-attachment-id],[data-file-id],[contenteditable='false']")) return "";
+    const embedded=composerEmbeddedEvidence(input);
+    if(embedded.blocked) return "";
     // Require agreement of every representation on non-whitespace
     // characters, and one exact normalized representation for word boundaries.
     const compact=v=>String(v||"").replace(/\s+/g,"");
     const rendered=input.innerText,raw=input.textContent,letters=compact(expected);
     if(typeof rendered!=="string"||!normalizeText(rendered)||compact(rendered)!==letters
       ||typeof raw!=="string"||compact(raw)!==letters) return "";
+    if(embedded.decorations) {
+      // Never accept a non-editable decoration on compact equality alone.
+      return normalizeText(rendered)===wanted && normalizeText(raw)===wanted
+        ?"dual-text-with-empty-decorations":"";
+    }
     if(normalizeText(readComposerInputText(input))===wanted) return "primary";
     if(normalizeText(raw)===wanted) return "raw-with-rendered-whitespace-check";
     return "";
@@ -2507,11 +2540,14 @@
   function composerMismatchDiagnostic(expected) {
     const input=getComposerInput(),actual=readComposerInputText(input),wanted=String(expected||"");
     const a=normalizeText(actual),b=normalizeText(wanted);
+    const embedded=composerEmbeddedEvidence(input);
     let at=0;while(at<Math.min(a.length,b.length)&&a[at]===b[at])at++;
     const shape=s=>({length:s.length,lines:s.split(/\r\n?|\n/).length,normalizedLength:normalizeText(s).length});
     return {method:composerWriteMethod,expected:shape(wanted),actual:shape(actual),firstDifference:a===b?-1:at,
       renderedMatches:normalizeText(input?.innerText)===b,rawMatches:normalizeText(input?.textContent)===b,
       structuredAvailable:plainEditorText(input)!==null,
+      embeddedBlock:embedded.blocked,embeddedTag:embedded.node?String(embedded.node.tagName||"").toUpperCase().slice(0,32):"",
+      emptyDecorationCount:embedded.decorations,
       comparisonMethod:composerComparisonMethod(expected,input)||"mismatch",
       renderedNonWhitespaceMatches:String(input?.innerText||"").replace(/\s+/g,"")===wanted.replace(/\s+/g,""),
       childTags:[...(input?.children||[])].slice(0,32).map(n=>String(n.tagName||"").toUpperCase()).filter(n=>/^(?:P|DIV|BR|SPAN|PRE|BLOCKQUOTE|LI|UL|OL|STRONG|B|EM|I|U|S|CODE|A|MARK|DEL|INS)$/.test(n))};
