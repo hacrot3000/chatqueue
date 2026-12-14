@@ -1358,6 +1358,28 @@ async function runChecks(read, URLCtor = URL) {
     widget=decoration();payload={tagName:"IMG"};check("attachment still blocks exact dual text",!match(original));payload=null;
     widget=decoration();editor.innerText=original+" changed";check("user editing still blocks Send",!match(original));editor.innerText=original;
     check("corrected matcher accepts owned exact Start with empty decoration",match(original)==="dual-text-with-empty-decorations");
+    // snt.json: a textless SVG caused the old blanket payload check to fail.
+    const svgNode=(tag,children=[],attrs={})=>({nodeType:1,tagName:tag,namespaceURI:"http://www.w3.org/2000/svg",childNodes:children,children:children.filter(x=>x.nodeType===1),textContent:children.map(x=>x.textContent||x.nodeValue||"").join(""),attributes:Object.entries(attrs).map(([name,value])=>({name,value})),getAttribute:k=>attrs[k]??null,querySelector:()=>null});
+    const path=svgNode("path",[],{d:"M1 1L3 3",fill:"currentColor"});
+    let svg=svgNode("svg",[svgNode("g",[path])],{"aria-hidden":"true",viewBox:"0 0 16 16"});
+    widget=null;
+    editor.querySelectorAll=selector=>selector==="svg"?(svg?[svg]:[]):(widget?[widget]:[]);
+    editor.innerText=original.replace(/\n/g," ");editor.textContent=original;
+    check("snt.json exact raw and rendered text passes with inline SVG icon",match(original)==="dual-text-with-empty-decorations");
+    widget=decoration();widget.childNodes=[svg];check("geometric SVG in noneditable wrapper is accepted",match(original)==="dual-text-with-empty-decorations");widget=null;
+    editor.innerText="0123456789 alpha beta gamma end";check("SVG does not weaken exact word boundary checks",!match(original));editor.innerText=original;
+    const icon=svg;
+    for(const tag of ["image","foreignObject","text","use","script","a","animate"]) {
+      svg=svgNode("svg",[svgNode(tag)]);
+      check("semantic or embedded SVG "+tag+" blocked",!match(original));
+    }
+    svg=svgNode("svg",[path],{role:"button"});check("interactive SVG blocked",!match(original));
+    svg=svgNode("svg",[path],{"aria-label":"file"});check("labelled SVG blocked",!match(original));
+    svg=svgNode("svg",[path],{"data-attachment-id":"id"});check("attachment SVG blocked",!match(original));
+    svg=svgNode("svg",[svgNode("path",[],{fill:"url(https://example.invalid/a)"})]);check("external SVG resource blocked",!match(original));
+    svg=svgNode("svg",[svgNode("path",[],{onclick:"x()"})]);check("SVG event handler blocked",!match(original));
+    svg=icon;payload={tagName:"IMG"};check("an SVG icon cannot hide another attachment",!match(original));payload=null;
+    check("exact SVG icon draft is again eligible",match(original)==="dual-text-with-empty-decorations");
     check("same matcher used for prepared retry and final click",content.includes("preparedViewMatches(item, true) && composerTextMatches(item.text)")&&content.includes("return !draft || composerTextMatches(item.text)")&&content.includes("if (!composerTextMatches(expectedText))"));
     const user={id:"first"},other={id:"other"},state={rolloverDraft:{id:"continuation"}};
     let verified=user;

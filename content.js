@@ -2481,8 +2481,32 @@
 
   // Empty non-editable caret/spellcheck decorations are not attachments.
   // Require exact normalized raw AND rendered text for this exception.
-  const COMPOSER_PAYLOAD_SELECTOR="img,video,audio,iframe,object,embed,canvas,svg,input,textarea,select,button,[data-attachment-id],[data-file-id],[data-testid*='attachment' i],[data-testid*='file-preview' i],[data-testid*='image-preview' i]";
+  const COMPOSER_PAYLOAD_SELECTOR="img,video,audio,iframe,object,embed,canvas,input,textarea,select,button,[data-attachment-id],[data-file-id],[data-testid*='attachment' i],[data-testid*='file-preview' i],[data-testid*='image-preview' i]";
+  // An inline geometric icon (including an icon in a noneditable decoration)
+  // is not an attachment. SVG image/text/foreignObject/use/script and linked
+  // resources are deliberately excluded. Do not mutate the native editor.
+  const EDITOR_ICON_TAGS=new Set(["SVG","G","PATH","CIRCLE","ELLIPSE","RECT","LINE","POLYLINE","POLYGON","DEFS","CLIPPATH","MASK","LINEARGRADIENT","RADIALGRADIENT","STOP"]);
+  function geometricEditorIcon(node) {
+    if(!node || node.nodeType!==1 || String(node.tagName||"").toUpperCase()!=="SVG") return false;
+    function shape(n,root=false) {
+      if(n.nodeType===3) return !normalizeText(n.nodeValue);
+      if(n.nodeType!==1 || !EDITOR_ICON_TAGS.has(String(n.tagName||"").toUpperCase())
+        || (n.namespaceURI && n.namespaceURI!=="http://www.w3.org/2000/svg")
+        || normalizeText(n.textContent) || normalizeText(n.innerText)
+        || n.getAttribute?.("aria-label") || n.getAttribute?.("aria-labelledby")
+        || n.getAttribute?.("title") || n.getAttribute?.("tabindex")!=null
+        || n.getAttribute?.("role") && !/^(?:presentation|none|img)$/.test(n.getAttribute("role"))) return false;
+      for(const a of [...(n.attributes||[])]) {
+        const name=String(a.name||"").toLowerCase(),value=String(a.value||"");
+        if(/^on|href|src|attachment|file-id|file-preview|image-preview|upload|data-action|data-interactive|aria-controls|aria-expanded|aria-pressed/.test(name)
+          || /(?:url\s*\(\s*['"]?\s*(?!#)|javascript:|data:)/i.test(value)) return false;
+      }
+      return [...(n.childNodes||[])].every(child=>shape(child));
+    }
+    return shape(node,true);
+  }
   function emptyEditorDecoration(node) {
+    if(String(node?.tagName||"").toUpperCase()==="SVG") return geometricEditorIcon(node);
     if(!node || node.nodeType!==1 || !/^(?:SPAN|DIV|BR|WBR)$/.test(String(node.tagName||"").toUpperCase())
       || normalizeText(node.textContent) || normalizeText(node.innerText) || node.shadowRoot
       || node.getAttribute?.("aria-label") || node.getAttribute?.("title")
@@ -2502,8 +2526,11 @@
     if(payload) return {blocked:"payload",node:payload,decorations:0};
     const nodes=input?.querySelectorAll ? [...input.querySelectorAll("[contenteditable='false']")]
       : input?.querySelector?.("[contenteditable='false']")?[input.querySelector("[contenteditable='false']")]:[];
+    const icons=[...(input?.querySelectorAll?.("svg")||[])].filter(n=>String(n.tagName||"").toUpperCase()==="SVG");
+    const badIcon=icons.find(n=>!geometricEditorIcon(n));
+    if(badIcon) return {blocked:"svg-content",node:badIcon,decorations:0,icons:icons.length};
     const bad=nodes.find(n=>!emptyEditorDecoration(n));
-    return {blocked:bad?"noneditable-content":"",node:bad||null,decorations:nodes.length};
+    return {blocked:bad?"noneditable-content":"",node:bad||null,decorations:nodes.length+icons.length,icons:icons.length};
   }
 
   // Firefox may introduce rendered line breaks inside an editor text node.
@@ -2547,7 +2574,8 @@
       renderedMatches:normalizeText(input?.innerText)===b,rawMatches:normalizeText(input?.textContent)===b,
       structuredAvailable:plainEditorText(input)!==null,
       embeddedBlock:embedded.blocked,embeddedTag:embedded.node?String(embedded.node.tagName||"").toUpperCase().slice(0,32):"",
-      emptyDecorationCount:embedded.decorations,
+      emptyDecorationCount:embedded.decorations,inlineSvgCount:embedded.icons||0,
+      embeddedNodeShape:embedded.node?{attributeNames:[...(embedded.node.attributes||[])].map(a=>String(a.name||"").slice(0,48)).slice(0,32),childTags:[...(embedded.node.children||[])].map(n=>String(n.tagName||"").toUpperCase().slice(0,32)).slice(0,24),parentTags:(()=>{const tags=[];for(let n=embedded.node.parentElement;n&&n!==input&&tags.length<5;n=n.parentElement)tags.push(String(n.tagName||"").toUpperCase().slice(0,32));return tags;})()}:null,
       comparisonMethod:composerComparisonMethod(expected,input)||"mismatch",
       renderedNonWhitespaceMatches:String(input?.innerText||"").replace(/\s+/g,"")===wanted.replace(/\s+/g,""),
       childTags:[...(input?.children||[])].slice(0,32).map(n=>String(n.tagName||"").toUpperCase()).filter(n=>/^(?:P|DIV|BR|SPAN|PRE|BLOCKQUOTE|LI|UL|OL|STRONG|B|EM|I|U|S|CODE|A|MARK|DEL|INS)$/.test(n))};
