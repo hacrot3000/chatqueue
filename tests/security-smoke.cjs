@@ -125,6 +125,49 @@ async function runChecks(read, URLCtor = URL) {
     check("manual Retry and bootstrap completion reuse the accepted completion evidence",content.includes('const completedKey=ready()?await reconcileAcceptedCompletion(item,manual):""')&&content.includes("key=completedAcceptedSubmissionKey(current)||acceptedSubmissionKey(current)"));
   }
 
+  {
+    // 01q.json: native history mounted, newer turns below, valid lease.
+    const source=extract(content,"  function getConversationTailGap(","  function isTerminalWorkElement(");
+    const scope="conversation:abcdefgh",path="/g/g-p-test/c/abcdefgh";
+    const receipt={acceptedUserKey:"user:id:accepted:4:abcd",scopeKey:scope,path};
+    const head={id:"head",status:"awaiting-response",submission:receipt,repeatRemaining:"unlimited"};
+    const state={initialized:true,queue:[head],scopeKey:scope,running:true,activeRunScope:scope,leaseScope:scope,leaseToken:"lease",leaseExpiresAt:1000000,responseMonitor:{initialized:true,lastUserKey:"new",lastAssistantKey:"new-assistant"}};
+    let gapPresent=true,activeScope=scope,attached=false,draft="",owned=false,work=false,startPending=false,recoverable=false,visible=true,ownedUi=false,rootPresent=true;
+    let scrolls=0,top=20;
+    const host={isConnected:true,scrollHeight:2000,clientHeight:500,get scrollTop(){return top;},set scrollTop(v){top=v;scrolls++;}};
+    const root={};
+    const gap={isConnected:true,parentElement:host,scrollHeight:1500,clientHeight:1500,closest:s=>s.includes("data-mcp-app-scroll-host")?host:rootPresent?root:null};
+    let latest={closest:s=>gapPresent?gap:null,key:"old"};
+    const assistant={closest:s=>gapPresent?gap:null,key:"old-assistant"};
+    const document={visibilityState:"hidden"};
+    const env={state,document,location:{pathname:path},window:{getComputedStyle:()=>({overflowY:"visible"})},getLatestUserTurn:()=>latest,getLatestAssistantTurn:()=>assistant,
+      isVisible:()=>visible,isCqsUi:()=>ownedUi,getTurnIdentity:n=>n?.key||"",isConversationScope:s=>s.startsWith("conversation:"),getScopeKeyForLocation:()=>activeScope,queueStartPending:()=>startPending,
+      manualPasteBlocksComposer:()=>attached,isWorkComposer:()=>work,getComposerInput:()=>({}),normalizeText:v=>String(v||"").trim(),getComposerText:()=>draft,ownsPreparedComposer:()=>owned,acceptedResponseRetryCandidate:()=>recoverable};
+    const f=new Function(...Object.keys(env),source+";return {getConversationTailGap,getQueueTailScrollHost,recoverQueueTailView,isConversationViewCurrent};")(...Object.values(env));
+    check("virtualized older mounted history is not a current view",f.getConversationTailGap()===gap&&!f.isConversationViewCurrent());
+    latest.key="new";check("even matching mounted user cannot certify a known tail gap",!f.isConversationViewCurrent());latest.key="old";
+    check("background recovery scrolls native host without focus",f.recoverQueueTailView(1000)&&top===1500&&scrolls===1);
+    check("background recovery rate limited",!f.recoverQueueTailView(2000)&&scrolls===1);
+    check("stale old bottom nudges virtualizer within host",f.recoverQueueTailView(4000)&&top===1436);
+    check("nudge returns to bottom",f.recoverQueueTailView(7000)&&top===1500);
+    gapPresent=false;latest.key="new";check("tail remounted allows exact monitor identity",!f.recoverQueueTailView(10000)&&f.isConversationViewCurrent());
+    gapPresent=true;latest.key="old";document.visibilityState="visible";check("foreground scrollback not disturbed",!f.recoverQueueTailView(13000));document.visibilityState="hidden";
+    activeScope="conversation:foreign";check("foreign route not scrolled",!f.recoverQueueTailView(13000));activeScope=scope;
+    state.userStopped=true;check("manual Stop prevents recovery",!f.recoverQueueTailView(13000));state.userStopped=false;
+    state.leaseExpiresAt=100;check("expired active lease prevents recovery",!f.recoverQueueTailView(13000));state.leaseExpiresAt=1000000;
+    attached=true;check("attachment blocks background recovery",!f.recoverQueueTailView(13000));attached=false;
+    draft="manual";check("unowned draft not disturbed",!f.recoverQueueTailView(13000));draft="";
+    work=true;check("Work mode is not scrolled automatically",!f.recoverQueueTailView(13000));work=false;
+    rootPresent=false;check("unrelated DOM marker ignored",!f.recoverQueueTailView(13000));rootPresent=true;
+    ownedUi=true;check("extension DOM marker ignored",!f.recoverQueueTailView(13000));ownedUi=false;
+    visible=false;check("hidden element is not a live transcript",!f.recoverQueueTailView(13000));visible=true;
+    state.running=false;state.pausedReason="error";recoverable=true;
+    check("paused accepted watchdog recovery scrolls without active run",f.recoverQueueTailView(13000));
+    check("recovery preserves accepted receipt and unlimited repetitions",head.submission===receipt&&head.repeatRemaining==="unlimited"&&state.queue[0]===head);
+    recoverable=false;state.pausedReason="condition-met";check("Auto Stop prevents paused recovery",!f.recoverQueueTailView(16000));
+    check("background recovery has its own interval",content.includes("setInterval(recoverQueueTailView, 1500)"));
+    check("monitor preserves current identity while gap remains",extract(content,"  function responseMonitorTick(","  const ERROR_RETRY_LABEL").includes("if(getConversationTailGap()) return;"));
+  }
   const chromeChunks=new Function(extract(bg,"  function* archiveChunkMessages(","  function registerArchiveDownloadPort(")+";return archiveChunkMessages;")();
   const binary=Uint8Array.from({length:150123},(_,i)=>i%256).buffer;
   const jsonChunks=JSON.parse(JSON.stringify([...chromeChunks(binary,0,true)]));
@@ -675,7 +718,7 @@ async function runChecks(read, URLCtor = URL) {
     const monitorCode=extract(content,"  function responseMonitorTick(","  const ERROR_RETRY_LABEL");
     const monitor={initialized:true,path:"/g/g-p-test/c/abcdefgh",lastUserKey:"u",lastUserTurnOrder:1,seenUserKeys:new Set(["u"]),seenUserTurnOrders:new Set([1]),active:true,pendingUser:true,activitySeen:false,assistantSeen:true,stableIdleTicks:0};
     let busy=false,notifications=0;
-    const env={state:{responseMonitor:monitor},location:{pathname:monitor.path},getConversationTurns:()=>[{role:"user",node:{}}],getTurnIdentity:()=>"u",getTurnOrder:()=>1,getConversationCounts:()=>({user:1,assistant:7}),isConversationViewCurrent:()=>true,getLastAssistantSignature:()=>"sig",findConversationLimitNotice:()=>warning,rolloverSourceBusy:()=>busy,getLatestAssistantTurn:()=>null,hasBusyEvidence:()=>busy,getAssistantCompletionControl:()=>null,isComposerReadyForQueue:()=>false,notifyResponseCompleted:()=>{notifications++;}};
+    const env={state:{responseMonitor:monitor},getConversationTailGap:()=>null,location:{pathname:monitor.path},getConversationTurns:()=>[{role:"user",node:{}}],getTurnIdentity:()=>"u",getTurnOrder:()=>1,getConversationCounts:()=>({user:1,assistant:7}),isConversationViewCurrent:()=>true,getLastAssistantSignature:()=>"sig",findConversationLimitNotice:()=>warning,rolloverSourceBusy:()=>busy,getLatestAssistantTurn:()=>null,hasBusyEvidence:()=>busy,getAssistantCompletionControl:()=>null,isComposerReadyForQueue:()=>false,notifyResponseCompleted:()=>{notifications++;}};
     const tick=new Function(...Object.keys(env),monitorCode+";return responseMonitorTick;")(...Object.values(env));
     busy=true;tick();check("real activity still keeps response monitor waiting",monitor.active&&monitor.pendingUser);
     busy=false;tick();check("terminal context limit clears stale waiting without completion notification",!monitor.active&&!monitor.pendingUser&&notifications===0);

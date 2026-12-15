@@ -978,7 +978,71 @@
     return Boolean(user.compareDocumentPosition(owner) & 4);
   }
 
+  // New native transcript virtualization: a mounted final answer can be
+  // historical when the viewport advertises more turns below it.
+  function getConversationTailGap() {
+    const user=getLatestUserTurn(),assistant=getLatestAssistantTurn();
+    const selector="[data-virtualized-turns-below='true']";
+    for(const turn of [user,assistant]) {
+      const gap=turn?.closest?.(selector);
+      if(gap && gap.isConnected!==false && !isCqsUi(gap) && isVisible(gap)
+        && gap.closest?.("[data-rail-chat-transcript],[data-chatgpt-conversation-selection-target][data-thread-find-target]")) return gap;
+    }
+    return null;
+  }
+
+  // Only scroll the native transcript host that contains the stale mounted
+  // turns. Never click a button, focus/activate a tab, or scroll the page.
+  function getQueueTailScrollHost(gap) {
+    const host=gap?.closest?.("[data-mcp-app-scroll-host='true'],[data-app-action-timeline-scroll]");
+    if(!host || host.isConnected===false || isCqsUi(host) || !isVisible(host)) return null;
+    for(let node=gap;node;node=node.parentElement) {
+      const range=Number(node.scrollHeight)-Number(node.clientHeight);
+      if(range>2 && (node===host || /^(?:auto|scroll|overlay)$/.test(window.getComputedStyle(node).overflowY))) return node;
+      if(node===host) break;
+    }
+    return null;
+  }
+
+  // The repair does not change any durable queue state. The normal receipt
+  // and completion checks still decide whether to send the next message.
+  let queueTailRecovery=null;
+  function recoverQueueTailView(now=Date.now()) {
+    const scope=state.scopeKey,head=state.queue?.[0],path=location.pathname;
+    if(!state.initialized || !head || !isConversationScope(scope) || scope!==getScopeKeyForLocation()
+      || document.visibilityState!=="hidden" || state.userStopped || state.abort || state.storageFault
+      || state.scopeSwitching || state.leaseInterrupted || state.rolloverId || state.rolloverJournal?.id
+      || state.rolloverRecovering || state.queueStartEditing || state.scheduledSendActive
+      || state.queueMessageEditor || state.schedulePanelOpen || queueStartPending()) return false;
+    const active=state.running && state.activeRunScope===scope && state.leaseScope===scope
+      && Boolean(state.leaseToken) && state.leaseExpiresAt>now && !state.pausedReason;
+    const paused=!state.running && !state.runPromise && acceptedResponseRetryCandidate(state,scope,path);
+    if(!active && !paused) return false;
+    const gap=getConversationTailGap();
+    if(!gap) {queueTailRecovery=null;return false;}
+    // No side effects while user input, native approval, or an attachment
+    // requires attention. A prepared owned text is left intact.
+    if(manualPasteBlocksComposer() || isWorkComposer(getComposerInput())
+      || (normalizeText(getComposerText()) && !ownsPreparedComposer(head))) return false;
+    const host=getQueueTailScrollHost(gap);
+    if(!host) return false;
+    const prior=queueTailRecovery;
+    const same=prior?.scope===scope && prior?.path===path && prior?.id===head.id && prior?.host===host;
+    if(same && now-prior.at<3000) return false;
+    const max=Math.max(0,host.scrollHeight-host.clientHeight);
+    if(max<=2) return false;
+    const atBottom=Math.abs(host.scrollTop-max)<=2;
+    // A native virtualizer may not react if already at the old bottom.
+    // After a failed bottom request, nudge within the same scroll host,
+    // then return to bottom on the next retry. No synthetic input events.
+    const nudge=atBottom && same && !prior.nudged;
+    queueTailRecovery={scope,path,id:head.id,host,at:now,nudged:nudge,attempts:same?prior.attempts+1:1};
+    host.scrollTop=nudge?Math.max(0,max-64):max;
+    return true;
+  }
+
   function isConversationViewCurrent() {
+    if(getConversationTailGap()) return false;
     const monitor = state.responseMonitor;
     if (!monitor.initialized || !monitor.lastUserKey) return true;
     const user = getLatestUserTurn();
@@ -1580,6 +1644,9 @@
   }
 
   function responseMonitorTick() {
+    // Never overwrite the known active user/assistant identity with older
+    // mounted history while the native transcript advertises newer turns.
+    if(getConversationTailGap()) return;
     const monitor = state.responseMonitor;
     if (!monitor.initialized || monitor.path !== location.pathname) {
       const previousConversationId = getConversationId(monitor.path);
@@ -3668,7 +3735,7 @@
       && (value.leaseInterrupted || runningLeaseExpired(value)
         || (value.queueWaitPhase==="after-send" && value.queueWaitSince>0
           && Date.now()-value.queueWaitSince>=60000
-          && ["completion-control-missing","assistant-response-missing","assistant-progress-not-observed","conversation-turns-not-detected","idle-control-missing"].includes(value.queueWaitReason))));
+          && ["completion-control-missing","assistant-response-missing","assistant-progress-not-observed","conversation-turns-not-detected","conversation-view-not-current","idle-control-missing"].includes(value.queueWaitReason))));
     const visible = Boolean(value.queue.length && ((!value.running && (pause || value.leaseFailure)) || stalled));
     return { visible, retry: stalled || pause==="error" || (!pause && Boolean(value.leaseFailure)), stalled,
       enabled: visible && !value.storageFault && (stalled || !value.runPromise) && !value.scopeSwitching
@@ -5852,6 +5919,7 @@
 
   function getConversationWaitReason() {
     if (findConversationLimitNotice()) return "conversation-length-limit";
+    if(getConversationTailGap()) return "conversation-view-not-current";
     if (findErrorRetryButton()) return autoRetry.exhausted ? "native-retry-exhausted" : "native-response-error";
     const composerReason = getComposerWaitReason();
     if (composerReason) return composerReason;
@@ -5991,6 +6059,8 @@
           reasoningSelectionFailure:reasoningPreference.lastFailure,
           latestRole: getLatestConversationRole(),
           counts: getConversationCounts(), currentView: isConversationViewCurrent(),
+        virtualizedTailGap:Boolean(getConversationTailGap()),
+        tailRecoveryAttempts:queueTailRecovery?.scope===state.scopeKey?queueTailRecovery.attempts:0,
           latestUser: diagnosticAncestry(getLatestUserTurn()), latestAssistant: diagnosticAncestry(getLatestAssistantTurn()) },
         monitor: { active: monitor.active, pendingUser: monitor.pendingUser, assistantSeen: monitor.assistantSeen,
           activitySeen: monitor.activitySeen, stableIdleTicks: monitor.stableIdleTicks },
@@ -8046,6 +8116,9 @@
     observer.observe(document.documentElement, { childList: true, subtree: true });
     setInterval(scheduleUiRefresh, 1800);
     setInterval(responseMonitorTick, 650);
+    // This is independent of focus/visibility-change events, so a hidden
+    // tab can remount its newest turns and resume without user interaction.
+    setInterval(recoverQueueTailView, 1500);
     setInterval(autoRetryOnError, 1500);
     setInterval(maintainHighOnNewDraft, 1500);
     // Local wall-clock gate. Timers may be throttled or suspended; a due
