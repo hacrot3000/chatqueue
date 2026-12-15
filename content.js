@@ -1010,6 +1010,7 @@
       "button[data-testid='stop-button']",
       "button[data-testid='composer-stop-button']",
       "button[data-testid*='stop-generating']",
+      "button[aria-label='Stop']",
       "button[aria-label='Stop generating']",
       "button[aria-label*='Stop generating']",
       "button[aria-label*='Stop response']",
@@ -1039,7 +1040,15 @@
         const explicitStop = /(stop-button|composer-stop-button|stop-generating)/i.test(testid);
         const looksStop = /(stop generating|stop response|停止產生|停止生成|停止回覆|中止回覆)/i.test(label);
         const looksVoiceOrAudio = /(voice|dictate|mic|microphone|audio|語音|麥克風|錄音|音訊)/i.test(label);
-        return explicitStop || (looksStop && !looksVoiceOrAudio);
+        // Plain Stop must belong to the current native composer, not a
+        // sidebar, queue, audio or unrelated conversation control.
+        const plainStop=button.getAttribute("aria-label")==="Stop";
+        const editor=plainStop?getComposerInput():null;
+        const form=editor?.closest?.("form[data-chatgpt-composer],form[data-thread-find-composer]");
+        const trailing=plainStop?button.closest?.("[data-composer-trailing-controls]"):null;
+        const scopedStop=Boolean(form && trailing && form.contains(button) && form.contains(trailing)
+          && button.closest?.("form")===form && !isCqsUi(button));
+        return explicitStop || ((looksStop || scopedStop) && !looksVoiceOrAudio);
       })
       .sort((a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top)[0] || null;
   }
@@ -3654,11 +3663,29 @@
   }
 
   function getQueueResumeState(value) {
-    const visible = Boolean(value.queue.length && value.pausedReason && !value.running);
-    return { visible, retry: value.pausedReason === "error",
-      enabled: visible && !value.storageFault && !value.runPromise && !value.scopeSwitching
+    const pause=effectiveQueuePause(value);
+    const stalled=Boolean(value.running && !value.userStopped && !value.abort
+      && (value.leaseInterrupted || runningLeaseExpired(value)
+        || (value.queueWaitPhase==="after-send" && value.queueWaitSince>0
+          && Date.now()-value.queueWaitSince>=60000
+          && ["completion-control-missing","assistant-response-missing","assistant-progress-not-observed","conversation-turns-not-detected","idle-control-missing"].includes(value.queueWaitReason))));
+    const visible = Boolean(value.queue.length && ((!value.running && (pause || value.leaseFailure)) || stalled));
+    return { visible, retry: stalled || pause==="error" || (!pause && Boolean(value.leaseFailure)), stalled,
+      enabled: visible && !value.storageFault && (stalled || !value.runPromise) && !value.scopeSwitching
         && !value.queueStartEditing && !value.rolloverRecovering && !value.rolloverId
         && !value.scheduledSendActive && !value.rolloverJournal?.id };
+  }
+
+  // A local Stop can outlive a durable snapshot written before the stop.
+  // Never hide the only recovery action because that snapshot is older.
+  function effectiveQueuePause(value) {
+    return value.pausedReason || (value.userStopped && value.queue.length ? "stopped" : "");
+  }
+
+  function runningLeaseExpired(value,now=Date.now()) {
+    return Boolean(value.running && value.activeRunScope && value.leaseScope===value.activeRunScope
+      && value.leaseToken && !value.leaseTransferInFlight && !value.scopeSwitching
+      && Number(value.leaseExpiresAt)>0 && value.leaseExpiresAt<=now);
   }
 
   function canEditRepeat(item) {
@@ -3818,7 +3845,7 @@
         setTextIfChanged(preview,"Start execution — automatic retry ["+state.lastFailureCode+"]");
       } else if (state.pausedReason === "error") {
         setTextIfChanged(preview, tr("發送暫停，請重試：{preview}", "Sending paused. Retry: {preview}", { preview: shorten(state.queue[0]?.text || "") }) + (state.lastFailureCode ? " [" + state.lastFailureCode + "]" : ""));
-      } else if (state.pausedReason === "stopped") {
+      } else if (effectiveQueuePause(state) === "stopped") {
         setTextIfChanged(preview, tr("已停止後續發送：{preview}", "Future sending stopped: {preview}", { preview: shorten(state.queue[0]?.text || "") }));
       } else if (state.leaseFailure) {
         setTextIfChanged(preview, "Waiting for queue lock [" + state.leaseFailure + "]");
@@ -4310,8 +4337,33 @@
     }
 
     if (action === "continue") {
-      if (!getQueueResumeState(state).enabled || state.scopeKey !== getScopeKeyForLocation()) return;
+      const resume=getQueueResumeState(state);
+      if (!resume.enabled || state.scopeKey !== getScopeKeyForLocation()) return;
       if (state.storageFault) { showToast(state.lastError || "Extension storage unavailable"); return; }
+      if(resume.stalled) {
+        // Stop only the local wait loop; do not click native Stop or replay
+        // the already accepted message. Restart through the leased path.
+        const scope=state.scopeKey,promise=state.runPromise;
+        state.runStopCause="completion-timeout";
+        state.abort=true;
+        if(runningLeaseExpired(state)) markLeaseInterrupted(state.leaseFailure||"lease-lost");
+        showToast("Retrying queue wait; the submitted response is preserved.");
+        if(promise) await Promise.resolve(promise).catch(()=>{});
+        await wait(0);
+        if(scope!==state.scopeKey || scope!==getScopeKeyForLocation() || state.userStopped || state.storageFault) return;
+        if(state.running || state.runPromise) {renderUi();return;}
+        if(state.queue[0]?.status==="awaiting-response" && state.pausedReason==="error") await retryAwaitingResponse();
+        else requestAutoRun();
+        renderUi();
+        return;
+      }
+      if(!state.pausedReason && state.userStopped && state.queue.length) state.pausedReason="stopped";
+      if(!state.pausedReason && state.leaseFailure && !state.userStopped) {
+        state.leaseRetryAt=0;state.leaseFailure="";state.leaseFailureCount=0;
+        if(state.leaseRetryTimer) clearTimeout(state.leaseRetryTimer);
+        state.leaseRetryTimer=null;
+        requestAutoRun();renderUi();return;
+      }
       if (findConversationLimitNotice()) {
         // Retry on an exhausted chat means continuation, never resetting an
         // uncertain submission to pending or sending another prompt there.
@@ -5758,6 +5810,7 @@
       throw new QueueAbortError(tr("聊天室已切換，佇列已留在原聊天室。", "The conversation changed. The queue remains in the original conversation."));
     }
     if (state.storageFault) throw new Error("Extension storage unavailable; queue paused");
+    if(runningLeaseExpired(state)) markLeaseInterrupted(state.leaseFailure||"lease-lost");
     if (state.abort || state.rolloverJournal?.id) throw new QueueAbortError();
   }
 
@@ -6218,7 +6271,8 @@
       if (!saved || state.storageFault || state.scopeKey!==scope || getScopeKeyForLocation()!==scope) return;
       applySavedQueueState(saved);
       const item=state.queue[0];
-      if (!state.pausedReason || state.rolloverId || item?.id!==initial.id || item.text!==initial.text || item.status!=="awaiting-response" || !item.submission) return;
+      if (!effectiveQueuePause(state) || state.rolloverId || item?.id!==initial.id || item.text!==initial.text || item.status!=="awaiting-response" || !item.submission) return;
+      if(!state.pausedReason && state.userStopped) state.pausedReason="stopped";
       const ready=()=>!normalizeText(getComposerText()) && isConversationReadyToSubmit() && Boolean(getAssistantCompletionControl());
       const completedKey=ready()?await reconcileAcceptedCompletion(item,manual):"";
       const verifiedKey=completedKey||acceptedSubmissionKey(item);
@@ -6314,7 +6368,7 @@
       if (!saved || state.storageFault || state.scopeKey !== scope || getScopeKeyForLocation() !== scope) return;
       applySavedQueueState(saved);
       const item = state.queue[0];
-      if (!state.pausedReason || state.rolloverId || state.queue.some(entry => entry!==item && entry.status === "uncertain")
+      if (!effectiveQueuePause(state) || state.rolloverId || state.queue.some(entry => entry!==item && entry.status === "uncertain")
         || !item || item.id !== initial.id || item.text !== initial.text || !["prepared","uncertain"].includes(item.status)) return;
       const first=rolloverFirstPrompt(item);
       if (first) {
@@ -6883,6 +6937,7 @@
       if (state.activeRunScope && getScopeKeyForLocation() !== state.activeRunScope) {
         if (!(await waitForActiveResponseScope(submission))) return false;
       }
+      if(runningLeaseExpired(state)) markLeaseInterrupted(state.leaseFailure||"lease-lost");
       if (state.abort || state.rolloverJournal?.id) return false;
       if (state.storageFault) throw new Error("Extension storage unavailable; queue paused");
       throwIfConversationLimit();
@@ -7672,6 +7727,10 @@
         // An accepted submission remains awaiting-response until completion.
         // Losing a lease or stopping while waiting must not consume that head.
         if (outcome.submitted && outcome.completed) {
+          // A hidden tab can wake after expiration before the renewal
+          // timer executes. Never consume an accepted receipt in that gap.
+          if(runningLeaseExpired(state)) markLeaseInterrupted(state.leaseFailure||"lease-lost");
+          if(state.leaseInterrupted) {stopped=true;break;}
           state.runStage="commit-completion";
           const acknowledging=current.bootstrapPhase==="ack";
           const recoveringPrevious=current.streamRecovery?.beforeSend===true;
@@ -7788,8 +7847,12 @@
         const saved=await storageGet(finalRunScope);
         if (saved && Array.isArray(saved.queue) && state.scopeKey===finalRunScope && getScopeKeyForLocation()===finalRunScope) {
           applySavedQueueState(saved);
-          if (userStopped) state.pausedReason=state.queue.length?"stopped":"";
-          else if (!state.pausedReason && !state.rolloverId && !state.queue.some(item=>item.status==="uncertain")) {
+          if (userStopped && state.queue.length && state.pausedReason!=="condition-met") state.pausedReason="stopped";
+          else if (!userStopped && state.pausedReason==="error" && ["lease-lost","lease-timeout","runtime-disconnected","background-unavailable","lease-storage-unavailable"].includes(state.lastFailureCode)
+            && !state.rolloverId && !state.rolloverJournal?.id && !state.queue.some(item=>item.status==="uncertain")) {
+            state.pausedReason="";state.lastFailureCode="";
+          }
+          if (!userStopped && !state.pausedReason && !state.rolloverId && !state.rolloverJournal?.id && !state.queue.some(item=>item.status==="uncertain")) {
             state.leaseRetryAt=Date.now()+2000;
             recover=state.queue.length>0;
           }
@@ -7995,7 +8058,12 @@
     setInterval(()=>{void recoverPreparedAfterManualSend();},1500);
     setInterval(()=>{void retryPausedAcceptedResponse().catch(error=>console.warn("[CQS] accepted response retry:",classifyQueueError(error,"after-send",state.storageFault)));},1500);
     setInterval(()=>{void retryBootstrapExecution().catch(error=>console.warn("[CQS] bootstrap retry:",classifyQueueError(error,"before-send",state.storageFault)));},1500);
-    const checkOnWake=()=>{checkQueueStart();void checkRolloverRecovery();};
+    const checkOnWake=()=>{
+      if(runningLeaseExpired(state)) markLeaseInterrupted(state.leaseFailure||"lease-lost");
+      checkQueueStart();void checkRolloverRecovery();
+      if(!state.running && !state.runPromise) requestAutoRun();
+      renderUi();
+    };
     document.addEventListener("visibilitychange", checkOnWake);
     window.addEventListener("focus", checkOnWake);
     setInterval(() => { void switchQueueScopeIfNeeded(); }, 400);

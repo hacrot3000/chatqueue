@@ -490,8 +490,37 @@ async function runChecks(read, URLCtor = URL) {
   const pausedFixture={queue:[{status:"pending"}],pausedReason:"stopped"};
   check("stopped nonempty queue has Resume",resumeFn(pausedFixture).visible&&resumeFn(pausedFixture).enabled&&!resumeFn(pausedFixture).retry);
   check("error queue has Retry",resumeFn({...pausedFixture,pausedReason:"error"}).retry);
-  check("empty or running queue hides Resume",!resumeFn({...pausedFixture,queue:[]}).visible&&!resumeFn({...pausedFixture,running:true}).visible);
+  check("empty or normally running queue hides Resume",!resumeFn({...pausedFixture,queue:[]}).visible&&!resumeFn({...pausedFixture,running:true}).visible);
+  check("0st.json local stop without durable pause exposes Resume",resumeFn({...pausedFixture,pausedReason:"",userStopped:true}).enabled&&!resumeFn({...pausedFixture,pausedReason:"",userStopped:true}).retry);
+  check("idle lock timeout exposes Retry",resumeFn({...pausedFixture,pausedReason:"",leaseFailure:"lease-timeout"}).enabled&&resumeFn({...pausedFixture,pausedReason:"",leaseFailure:"lease-timeout"}).retry);
+  const hiddenRun={queue:[{status:"awaiting-response"}],running:true,activeRunScope:"conversation:abc",leaseScope:"conversation:abc",leaseToken:"lease",leaseExpiresAt:Date.now()-1,runPromise:Promise.resolve(),queueWaitPhase:"after-send"};
+  check("expired hidden-tab lease exposes running Retry",resumeFn(hiddenRun).stalled&&resumeFn(hiddenRun).enabled);
+  check("lease transfer cannot expose expired-lock Retry",!resumeFn({...hiddenRun,leaseTransferInFlight:true}).visible);
+  check("normal active work is not a stalled response",!resumeFn({...hiddenRun,leaseExpiresAt:Date.now()+180000,queueWaitReason:"active-work",queueWaitSince:Date.now()-120000}).visible);
+  check("ambiguous wait exposes Retry after sixty seconds",resumeFn({...hiddenRun,leaseExpiresAt:Date.now()+180000,queueWaitReason:"completion-control-missing",queueWaitSince:Date.now()-61000}).stalled);
+  check("short wait does not expose Retry",!resumeFn({...hiddenRun,leaseExpiresAt:Date.now()+180000,queueWaitReason:"completion-control-missing",queueWaitSince:Date.now()-1000}).visible);
+  check("explicit Stop wins over running retry",!resumeFn({...hiddenRun,userStopped:true}).visible);
   check("resume is blocked by unsafe scope, active run and storage failure",["storageFault","scopeSwitching","runPromise","rolloverId","rolloverRecovering","queueStartEditing","scheduledSendActive"].every(k=>!resumeFn({...pausedFixture,[k]:true}).enabled));
+  {
+    const source=extract(content,"  function getNativeStopButton(","  function getStreamingIndicator(");
+    const form={contains:n=>n===button||n===trailing},trailing={};
+    let current=true,visible=true,disabled=false,owned=false,inForm=true,inTrailing=true,voice=false,label="Stop",native=true;
+    const button={dataset:{},get disabled(){return disabled;},getAttribute:k=>k==="aria-label"?label:k==="title"&&voice?"Stop voice":null,
+      closest:s=>s==="form"?(inForm?form:null):s==="[data-composer-trailing-controls]"?(inTrailing?trailing:null):null,
+      getBoundingClientRect:()=>({top:1})};
+    const ctx={document:{querySelectorAll:s=>s==="button[aria-label='Stop']"&&label==="Stop"?[button]:[]},isCurrentResponseElement:()=>current,isTerminalWorkElement:()=>false,
+      isVisible:()=>visible,isCqsUi:()=>owned,getComposerInput:()=>native?{closest:()=>form}:null};
+    const get=new Function(...Object.keys(ctx),source+";return getNativeStopButton;")(...Object.values(ctx));
+    check("0st.json plain Stop recognized in active native trailing composer",get()===button);
+    inForm=false;check("foreign Stop excluded",!get());inForm=true;
+    inTrailing=false;check("Stop outside trailing controls excluded",!get());inTrailing=true;
+    owned=true;check("extension Stop excluded",!get());owned=false;
+    voice=true;check("audio Stop excluded",!get());voice=false;
+    disabled=true;check("disabled Stop excluded",!get());disabled=false;
+    visible=false;check("hidden Stop excluded",!get());visible=true;
+    native=false;check("no current composer blocks plain Stop",!get());native=true;
+    current=false;check("unrelated response Stop excluded",!get());
+  }
   check("resume rendered in both preview and manager",content.includes('const continueBtns = [bar, manager]')&&extract(content,"  function ensurePreviewBar(","  function placePreviewBar(").includes('data-cqs-action="continue"'));
   check("lease-induced stop is reported as error",content.includes('reportQueueStopped();')&&content.includes('captureQueueDiagnostic("queue-stop", failure, "run-stop")'));
   check("manager has separately scrollable settings and list",content.includes('class="cqs-manager-body"')&&load("content.css").includes("#cqs-manager .cqs-manager-body"));
