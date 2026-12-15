@@ -29,6 +29,26 @@
   let leaseMutationChain = Promise.resolve();
   let legacyMigrationChain = Promise.resolve();
 
+  // Wake hint independent of throttled content timers; never send prompts
+  // or renew a lease on behalf of a tab.
+  const QUEUE_WAKE_ALARM="cqs-queue-health-wake";
+  async function wakeQueueTabs() {
+    if(!api.tabs?.query || !api.tabs?.sendMessage) return;
+    let tabs;
+    try {tabs=await api.tabs.query({url:["https://chatgpt.com/*","https://chat.openai.com/*"]});} catch (_) {return;}
+    for(const tab of tabs||[]) {
+      if(!Number.isInteger(tab.id) || tab.id<0 || tab.discarded || tab.status==="loading") continue;
+      Promise.resolve().then(()=>api.tabs.sendMessage(tab.id,{type:"CQS_QUEUE_HEALTH_WAKE",sentAt:Date.now()})).catch(()=>{});
+    }
+  }
+  async function ensureQueueWakeAlarm() {
+    if(!api.alarms?.create) return;
+    try {
+      if(api.alarms.get && await api.alarms.get(QUEUE_WAKE_ALARM)) return;
+      await api.alarms.create(QUEUE_WAKE_ALARM,{delayInMinutes:1,periodInMinutes:1});
+    } catch (_) {}
+  }
+
   const SCHEDULE_STORAGE_KEY = "cqs_scheduled_messages_v1";
   const SCHEDULE_ALARM_PREFIX = "cqs-schedule:";
   const SCHEDULE_LATE_GRACE_MS = 2 * 60 * 1000;
@@ -1394,6 +1414,7 @@
   try {
     api.alarms?.onAlarm?.addListener((alarm) => {
       const name = String(alarm?.name || "");
+      if(name===QUEUE_WAKE_ALARM) {void wakeQueueTabs();return;}
       if (!name.startsWith(SCHEDULE_ALARM_PREFIX)) return;
       const id = name.slice(SCHEDULE_ALARM_PREFIX.length);
       if (id) void scheduleStartup.then(()=>fireScheduledItem(id));
@@ -1403,6 +1424,7 @@
   // Gate incoming schedule actions on startup reconciliation.
   const scheduleStartup=syncScheduledAlarms().catch((error) => console.error("[CQS] scheduled alarm sync failed", error));
 
+  void ensureQueueWakeAlarm();
   registerNotificationClickListener();
   registerArchiveDownloadPort();
   api.permissions?.onAdded?.addListener(registerNotificationClickListener);

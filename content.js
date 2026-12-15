@@ -5984,6 +5984,7 @@
         version: (firefoxApi || chromeApi)?.runtime?.getManifest?.().version || "unknown",
         trigger, reason: reason || "unknown", phase: phase || "unknown",
         waitMs: state.queueWaitSince ? Date.now() - state.queueWaitSince : 0,
+        backgroundHealth:{...queueHealth,lastTickAgeMs:queueHealth.lastTickAt?Math.max(0,Date.now()-queueHealth.lastTickAt):null},
         queue: { count: state.queue.length, autoStopEnabled: state.autoStopEnabled===true, useCurrentModel:state.useCurrentModel===true, remainingSends: queueRemainingSends(state.queue)===Infinity?"unlimited":queueRemainingSends(state.queue), running: state.running, pausedReason: state.pausedReason,
           startScheduled: state.queueStartAt > 0, startPending: queueStartPending(),
           status: state.queue[0]?.status || "", failureCode: safeFailureCode(state.lastFailureCode), scheduled: state.scheduledSendActive,
@@ -6166,7 +6167,7 @@
         stableTicks = 0;
       }
       renderUi();
-      await wait(650);
+      await waitForQueuePoll();
     }
     throw new Error(tr("尚未確認 ChatGPT 已完成回覆，佇列已暫停。請確認回覆完成後再繼續。", "ChatGPT response completion could not be confirmed. The queue is paused; confirm the response is finished before continuing."));
   }
@@ -7105,7 +7106,7 @@
         if(autoRetry.exhausted && reason==="native-retry-exhausted" && await stageResponseResend(submission,"native-retry-exhausted")) return "resend";
       }
       renderUi();
-      await wait(650);
+      await waitForQueuePoll();
     }
     throw new Error(tr("尚未確認 ChatGPT 回覆完成，佇列已暫停並保留已送出狀態。確認完成後可再繼續。", "ChatGPT response completion could not be confirmed. The queue is paused and the submitted state was preserved. Continue after confirming completion."));
   }
@@ -8023,10 +8024,110 @@
     }
   }
 
+  // Wake ordinary queue polling, but never shorten safety delays.
+  const queuePollWaiters=new Set();
+  function waitForQueuePoll() {
+    return new Promise(resolve=>{
+      const began=Date.now();
+      let timer;
+      const done=()=>{clearTimeout(timer);queuePollWaiters.delete(wake);resolve();};
+      const wake=()=>{if(Date.now()-began>=650) done();};
+      queuePollWaiters.add(wake);
+      timer=setTimeout(done,650);
+    });
+  }
+  function wakeQueuePoll() {
+    for(const wake of [...queuePollWaiters]) wake();
+  }
+  const queueHealth={lastTickAt:0,lastAlarmAt:0,lastAlarmDelayMs:null,maxTickGapMs:0,hiddenAt:0,lastHidden:null};
+  function queueHealthSample(now=Date.now()) {
+    const gap=queueHealth.lastTickAt?now-queueHealth.lastTickAt:0;
+    queueHealth.maxTickGapMs=Math.max(queueHealth.maxTickGapMs,gap);
+    queueHealth.lastTickAt=now;
+    if(document.visibilityState==="hidden" && state.queue.length) {
+      if(!queueHealth.hiddenAt) queueHealth.hiddenAt=now;
+      queueHealth.lastHidden={atMs:now,hiddenForMs:Math.max(0,now-queueHealth.hiddenAt),tickGapMs:gap,
+        running:state.running,pausedReason:effectiveQueuePause(state),failureCode:safeFailureCode(state.lastFailureCode),
+        waitReason:safeFailureCode(state.queueWaitReason),status:state.queue[0]?.status||"",
+        leaseValid:Boolean(state.leaseToken && state.leaseExpiresAt>now),tailGap:Boolean(getConversationTailGap())};
+    }
+  }
+  function queueHealthVisibilityChanged() {
+    const now=Date.now();
+    if(document.visibilityState==="hidden") {queueHealth.hiddenAt=now;queueHealthSample(now);}
+    else {
+      if(queueHealth.hiddenAt && queueHealth.lastHidden) queueHealth.lastHidden={...queueHealth.lastHidden,
+        hiddenDurationMs:Math.max(0,now-queueHealth.hiddenAt),lastHiddenSampleAgeMs:Math.max(0,now-queueHealth.lastHidden.atMs)};
+      queueHealth.hiddenAt=0;queueHealthSample(now);
+    }
+  }
+
+  let reasoningPauseRetry=null;
+  async function retryUnsentReasoningPause() {
+    const scope=state.scopeKey,path=location.pathname,head=state.queue[0];
+    if(!state.initialized || state.running || state.runPromise || state.scopeSwitching || state.queueStartEditing
+      || state.rolloverRecovering || state.scheduledSendActive || queueStartPending() || state.abort
+      || !canResumeReasoningPause(state) || state.queue.some(row=>row.status==="uncertain")
+      || manualPasteBlocksComposer() || findConversationLimitNotice()) return false;
+    const key=JSON.stringify([scope,path,head.id]);
+    if(reasoningPauseRetry?.key===key && Date.now()<reasoningPauseRetry.at) return false;
+    reasoningPauseRetry={key,at:Date.now()+15000};
+    state.queueStartEditing=true;
+    let acquired=false;
+    try {
+      await state.pendingPersist;
+      if(scope!==state.scopeKey || scope!==getScopeKeyForLocation() || path!==location.pathname || state.userStopped || state.storageFault) return false;
+      const lease=await acquireQueueLease(scope);
+      if(!lease.ok) return false;
+      acquired=true;
+      const saved=await storageGet(scope);
+      if(!saved || scope!==state.scopeKey || scope!==getScopeKeyForLocation() || path!==location.pathname || state.userStopped || state.storageFault) return false;
+      applySavedQueueState(saved);
+      const item=state.queue[0];
+      if(item?.id!==head.id || item.text!==head.text || !canResumeReasoningPause(state)
+        || state.queue.some(row=>row.status==="uncertain") || manualPasteBlocksComposer() || findConversationLimitNotice()) return false;
+      state.pausedReason="";state.lastFailureCode="";
+      const result=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_SAVE",scopeKey:scope,token:state.leaseToken,snapshot:serializeQueueState(state,scope)});
+      if(!result.ok) {applySavedQueueState(saved);return false;}
+      return true;
+    } finally {
+      if(acquired) await releaseQueueLease(scope);
+      state.queueStartEditing=false;markManagerDirty();renderUi();requestAutoRun();
+    }
+  }
+
+  let queueHealthBusy=false;
+  async function runQueueHealthWake(sentAt=0) {
+    if(sentAt>0) {queueHealth.lastAlarmAt=Date.now();queueHealth.lastAlarmDelayMs=Math.max(0,queueHealth.lastAlarmAt-sentAt);}
+    if(!state.initialized || !state.queue.length && !state.rolloverJournal?.id) return;
+    wakeQueuePoll();
+    if(queueHealthBusy) return;
+    queueHealthBusy=true;
+    try {
+      queueHealthSample();
+      if(runningLeaseExpired(state)) markLeaseInterrupted(state.leaseFailure||"lease-lost");
+      recoverQueueTailView();
+      responseMonitorTick();
+      if(!state.running && !state.runPromise && !state.userStopped && !state.storageFault) {
+        await checkRolloverRecovery();
+        await recoverPreparedAfterManualSend();
+        await retryPausedAcceptedResponse();
+        await retryBootstrapExecution();
+        await retryUnsentReasoningPause();
+        requestAutoRun();
+      }
+      renderUi();
+    } finally {queueHealthBusy=false;}
+  }
   function registerContentRuntimeMessages() {
     const runtime = (firefoxApi || chromeApi)?.runtime;
     if (!runtime?.onMessage?.addListener) return;
     runtime.onMessage.addListener((message, _sender, sendResponse) => {
+      if(message?.type==="CQS_QUEUE_HEALTH_WAKE") {
+        void runQueueHealthWake(Number(message.sentAt)||0).catch(error=>console.warn("[CQS] health wake:",classifyQueueError(error,state.queueWaitPhase,state.storageFault)));
+        if(firefoxApi && !isChromiumBuild) return Promise.resolve({ok:true});
+        sendResponse({ok:true});return false;
+      }
       if (!message || message.type !== "CQS_SCHEDULE_FIRE") return undefined;
       const task = sendScheduledText(message).finally(() => {
         setTimeout(() => { void refreshScheduledItems(); }, 250);
@@ -8111,9 +8212,10 @@
     });
 
     const observer = new MutationObserver((mutations) => {
-      if (mutations.some((mutation) => !isCqsUi(mutation.target))) scheduleUiRefresh();
+      if (mutations.some((mutation) => !isCqsUi(mutation.target))) {scheduleUiRefresh();wakeQueuePoll();}
     });
-    observer.observe(document.documentElement, { childList: true, subtree: true });
+    observer.observe(document.documentElement, { childList: true, subtree: true, attributes:true,
+      attributeFilter:["data-talvt-turn-state","data-virtualized-turns-below","data-selected-reasoning-effort","aria-busy"] });
     setInterval(scheduleUiRefresh, 1800);
     setInterval(responseMonitorTick, 650);
     // This is independent of focus/visibility-change events, so a hidden
@@ -8137,6 +8239,8 @@
       if(!state.running && !state.runPromise) requestAutoRun();
       renderUi();
     };
+    setInterval(()=>{void runQueueHealthWake().catch(error=>console.warn("[CQS] health tick:",classifyQueueError(error,state.queueWaitPhase,state.storageFault)));},5000);
+    document.addEventListener("visibilitychange", queueHealthVisibilityChanged);
     document.addEventListener("visibilitychange", checkOnWake);
     window.addEventListener("focus", checkOnWake);
     setInterval(() => { void switchQueueScopeIfNeeded(); }, 400);

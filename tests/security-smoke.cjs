@@ -168,6 +168,39 @@ async function runChecks(read, URLCtor = URL) {
     check("background recovery has its own interval",content.includes("setInterval(recoverQueueTailView, 1500)"));
     check("monitor preserves current identity while gap remains",extract(content,"  function responseMonitorTick(","  const ERROR_RETRY_LABEL").includes("if(getConversationTailGap()) return;"));
   }
+  {
+    const source=extract(bg,"  const QUEUE_WAKE_ALARM=","  const SCHEDULE_STORAGE_KEY");
+    let queried=null,created=[],existing=null,delivered=[];
+    const api={tabs:{query:async q=>{queried=q;return [{id:1,status:"complete"},{id:2,discarded:true},{id:3,status:"loading"},{id:-1},{id:4}];},sendMessage:async(id,msg)=>{delivered.push([id,msg.type]);}},alarms:{get:async()=>existing,create:async(name,opts)=>created.push([name,opts])}};
+    const f=new Function("api",source+";return {wakeQueueTabs,ensureQueueWakeAlarm};")(api);
+    await f.ensureQueueWakeAlarm();check("independent background wake uses one minute alarm",created.length===1&&created[0][1].periodInMinutes===1);
+    existing={};await f.ensureQueueWakeAlarm();check("existing alarm not reset on startup",created.length===1);
+    await f.wakeQueueTabs();await Promise.resolve();
+    check("only loaded ChatGPT tabs receive wake hint",queried.url.length===2&&JSON.stringify(delivered)==='[[1,"CQS_QUEUE_HEALTH_WAKE"],[4,"CQS_QUEUE_HEALTH_WAKE"]]');
+    check("wake never activates reloads or renews",!/(tabs\.update|tabs\.reload|renewQueueLease|CQS_SCHEDULE_FIRE)/.test(source));
+    const retry=extract(content,"  let reasoningPauseRetry=null;","  let queueHealthBusy=false;");
+    const scope="draft-tab:7",path="/g/g-p-test/project";
+    const head={id:"start",text:"Start",status:"pending",submission:null},tail={id:"tail",text:"tiếp",repeatRemaining:"unlimited"};
+    const state={initialized:true,queue:[head,tail],scopeKey:scope,pausedReason:"error",lastFailureCode:"reasoning-high-unavailable",leaseToken:"t"};
+    let now=1000,scopeNow=scope,acquires=0,releases=0,writes=0,starts=0,attached=false,ready=true,saveOk=true;
+    const saved={queue:[head,tail],pausedReason:"error",lastFailureCode:"reasoning-high-unavailable"};
+    const env={state,location:{pathname:path},Date:{now:()=>now},getScopeKeyForLocation:()=>scopeNow,queueStartPending:()=>false,
+      canResumeReasoningPause:v=>scopeNow===v.scopeKey&&ready&&v.pausedReason==="error"&&v.lastFailureCode==="reasoning-high-unavailable"&&!v.userStopped&&!v.storageFault&&["pending","prepared"].includes(v.queue[0].status),
+      manualPasteBlocksComposer:()=>attached,findConversationLimitNotice:()=>null,acquireQueueLease:async()=>{acquires++;return {ok:true}},storageGet:async()=>saved,
+      applySavedQueueState:v=>Object.assign(state,v),sendLeaseMessage:async()=>{writes++;return {ok:saveOk}},serializeQueueState:v=>v,
+      releaseQueueLease:async()=>{releases++},markManagerDirty:()=>{},renderUi:()=>{},requestAutoRun:()=>{starts++;}};
+    const retryFn=new Function(...Object.keys(env),retry+";return retryUnsentReasoningPause;")(...Object.values(env));
+    check("unsent High failure reenters normal run under lease",await retryFn()&&state.pausedReason===""&&writes===1&&acquires===releases&&starts===1);
+    Object.assign(state,saved);check("reasoning retry cooldown",!await retryFn()&&writes===1);
+    now+=15000;saveOk=false;check("failed save keeps pause and queue",!await retryFn()&&state.pausedReason==="error"&&state.queue[1]===tail);
+    now+=15000;saveOk=true;state.userStopped=true;check("manual Stop blocks reasoning retry",!await retryFn());state.userStopped=false;
+    head.status="awaiting-response";check("accepted response not reentered as unsent",!await retryFn());head.status="pending";
+    attached=true;check("attachment blocks reasoning retry",!await retryFn());attached=false;
+    scopeNow="draft-tab:9";check("foreign scope cannot retry",!await retryFn());scopeNow=scope;
+    ready=false;check("non-ready composer blocks retry",!await retryFn());ready=true;
+    check("subsequent valid retry preserves Unlimited",await retryFn()&&state.queue[1].repeatRemaining==="unlimited"&&acquires===releases);
+    check("background diagnostics retain hidden snapshot",content.includes("backgroundHealth:{...queueHealth")&&content.includes("lastHiddenSampleAgeMs"));
+  }
   const chromeChunks=new Function(extract(bg,"  function* archiveChunkMessages(","  function registerArchiveDownloadPort(")+";return archiveChunkMessages;")();
   const binary=Uint8Array.from({length:150123},(_,i)=>i%256).buffer;
   const jsonChunks=JSON.parse(JSON.stringify([...chromeChunks(binary,0,true)]));
