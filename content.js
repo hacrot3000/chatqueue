@@ -540,6 +540,7 @@
               prepared: submission.prepared === true,
               missingResponseReloads: Number.isInteger(submission.missingResponseReloads) ? Math.max(0,Math.min(2,submission.missingResponseReloads)) : 0,
               missingResponseReloadAt: Number(submission.missingResponseReloadAt) || 0,
+              tailRecoveryReloadAt: Number(submission.tailRecoveryReloadAt) || 0,
               watchdogStopAt: Number(submission.watchdogStopAt)||0,
             }
           : null,
@@ -994,11 +995,13 @@
   // Only scroll the native transcript host that contains the stale mounted
   // turns. Never click a button, focus/activate a tab, or scroll the page.
   function getQueueTailScrollHost(gap) {
-    const host=gap?.closest?.("[data-mcp-app-scroll-host='true'],[data-app-action-timeline-scroll]");
-    if(!host || host.isConnected===false || isCqsUi(host) || !isVisible(host)) return null;
+    const nativeHost=gap?.closest?.("[data-mcp-app-scroll-host='true'],[data-app-action-timeline-scroll]");
+    const host=nativeHost || gap?.closest?.("[data-contain-pane-overscroll]");
+    if(!host || host===document.body || host===document.documentElement
+      || host.isConnected===false || isCqsUi(host) || !isVisible(host)) return null;
     for(let node=gap;node;node=node.parentElement) {
       const range=Number(node.scrollHeight)-Number(node.clientHeight);
-      if(range>2 && (node===host || /^(?:auto|scroll|overlay)$/.test(window.getComputedStyle(node).overflowY))) return node;
+      if(range>2 && (node===nativeHost || /^(?:auto|scroll|overlay)$/.test(window.getComputedStyle(node).overflowY))) return node;
       if(node===host) break;
     }
     return null;
@@ -1010,35 +1013,116 @@
   function recoverQueueTailView(now=Date.now()) {
     const scope=state.scopeKey,head=state.queue?.[0],path=location.pathname;
     if(!state.initialized || !head || !isConversationScope(scope) || scope!==getScopeKeyForLocation()
-      || document.visibilityState!=="hidden" || state.userStopped || state.abort || state.storageFault
+      || state.userStopped || state.abort || state.storageFault
       || state.scopeSwitching || state.leaseInterrupted || state.rolloverId || state.rolloverJournal?.id
       || state.rolloverRecovering || state.queueStartEditing || state.scheduledSendActive
-      || state.queueMessageEditor || state.schedulePanelOpen || queueStartPending()) return false;
+      || state.queueMessageEditor || state.schedulePanelOpen || queueStartPending()) {
+      queueTailRecovery=null;return false;
+    }
     const active=state.running && state.activeRunScope===scope && state.leaseScope===scope
       && Boolean(state.leaseToken) && state.leaseExpiresAt>now && !state.pausedReason;
     const paused=!state.running && !state.runPromise && acceptedResponseRetryCandidate(state,scope,path);
-    if(!active && !paused) return false;
+    if(!active && !paused) {queueTailRecovery=null;return false;}
     const gap=getConversationTailGap();
     if(!gap) {queueTailRecovery=null;return false;}
+    const focused=document.visibilityState==="visible" && document.hasFocus();
+    // A visible but unfocused window needs the same recovery as a hidden
+    // tab. In a focused tab preserve ordinary manual scrollback; recover
+    // only an accepted queue turn stuck after send for at least 15 seconds.
+    if(focused && !(active && head.status==="awaiting-response" && head.submission?.acceptedUserKey
+      && state.queueWaitPhase==="after-send" && state.queueWaitReason==="conversation-view-not-current"
+      && state.queueWaitSince>0 && now-state.queueWaitSince>=15000)) return false;
     // No side effects while user input, native approval, or an attachment
     // requires attention. A prepared owned text is left intact.
     if(manualPasteBlocksComposer() || isWorkComposer(getComposerInput())
-      || (normalizeText(getComposerText()) && !ownsPreparedComposer(head))) return false;
-    const host=getQueueTailScrollHost(gap);
-    if(!host) return false;
+      || (normalizeText(getComposerText()) && !ownsPreparedComposer(head))
+      || [...document.querySelectorAll("[role='dialog'],[role='alertdialog'],[aria-modal='true']")].some(n=>isVisible(n)&&!isCqsUi(n))) {
+      queueTailRecovery=null;return false;
+    }
     const prior=queueTailRecovery;
-    const same=prior?.scope===scope && prior?.path===path && prior?.id===head.id && prior?.host===host;
-    if(same && now-prior.at<3000) return false;
+    const same=prior?.scope===scope && prior?.path===path && prior?.id===head.id && prior?.submission===head.submission;
+    const record=same?prior:{scope,path,id:head.id,submission:head.submission,since:now,at:0,attempts:0,nudged:false};
+    queueTailRecovery=record;
+    if(record.at && now-record.at<3000) return false;
+    record.at=now;record.attempts++;
+    const host=getQueueTailScrollHost(gap);
+    const sameHost=record.host===host;
+    record.host=host;
+    if(!host) {record.status="no-scroll-host";return false;}
     const max=Math.max(0,host.scrollHeight-host.clientHeight);
-    if(max<=2) return false;
+    if(max<=2) {record.status="no-scroll-range";return false;}
     const atBottom=Math.abs(host.scrollTop-max)<=2;
-    // A native virtualizer may not react if already at the old bottom.
-    // After a failed bottom request, nudge within the same scroll host,
-    // then return to bottom on the next retry. No synthetic input events.
-    const nudge=atBottom && same && !prior.nudged;
-    queueTailRecovery={scope,path,id:head.id,host,at:now,nudged:nudge,attempts:same?prior.attempts+1:1};
-    host.scrollTop=nudge?Math.max(0,max-64):max;
+    // If the old bottom did not remount the tail, alternate a deeper
+    // viewport-sized nudge with bottom requests, not an endless 64px loop.
+    const nudge=atBottom && sameHost && !record.nudged;
+    const distance=record.attempts>=4?Math.max(64,Math.round(host.clientHeight*0.8)):64;
+    record.nudged=nudge;
+    record.before=host.scrollTop;record.max=max;
+    host.scrollTop=nudge?Math.max(0,max-distance):max;
+    record.after=host.scrollTop;
+    record.status=record.after===record.before?"scroll-no-movement":nudge?"scroll-nudge":"scroll-bottom";
     return true;
+  }
+
+  // A stale DOM cannot prove an idle response. Reload only if the existing
+  // same-origin conversation reader independently proves that the exact
+  // accepted user ID has a finished terminal final response. Text alone
+  // is insufficient (Unlimited can send identical prompts).
+  function tailRecoveryTerminalProof(messages,submission,text) {
+    if(!Array.isArray(messages) || !submission?.acceptedUserKey) return false;
+    const userIndex=messages.findLastIndex(m=>m?.author?.role==="user"
+      && !m.metadata?.is_hidden && !m.metadata?.is_visually_hidden_from_conversation && !m.metadata?.is_user_system_message);
+    const user=messages[userIndex],final=messages.at(-1);
+    if(!user || userIndex>=messages.length-1 || !user.id || user.content?.content_type!=="text"
+      || user.content.parts?.length!==1 || typeof user.content.parts[0]!=="string"
+      || user.metadata?.attachments?.length || normalizeText(user.content.parts[0])!==normalizeText(text)) return false;
+    const hash=contentFingerprint(normalizeText(user.content.parts[0]));
+    const key=submission.acceptedUserKey;
+    if(key!=="user:id:"+user.id+":"+hash && key!=="user:virtual:"+contentFingerprint(user.id)+":"+hash) return false;
+    return Boolean(final?.author?.role==="assistant" && final.end_turn===true && final.status==="finished_successfully"
+      && (!final.channel || final.channel==="final") && (!final.recipient || final.recipient==="all")
+      && !final.metadata?.is_hidden && !final.metadata?.is_visually_hidden_from_conversation);
+  }
+
+  async function maybeReloadStaleQueueTail(submission) {
+    const record=queueTailRecovery,head=state.queue[0],scope=state.scopeKey,path=location.pathname,now=Date.now();
+    const eligible=()=>Boolean(record && queueTailRecovery===record && record.scope===scope && record.path===path
+      && record.submission===submission && record.id===head?.id && Date.now()-record.since>=120000
+      && state.running && !state.abort && !state.userStopped && !state.pausedReason && !state.storageFault
+      && !state.scopeSwitching && !state.leaseInterrupted && !state.leaseTransferInFlight
+      && !state.rolloverId && !state.rolloverJournal?.id && !state.rolloverRecovering
+      && !state.queueStartEditing && !state.scheduledSendActive && !state.queueMessageEditor && !state.schedulePanelOpen
+      && !state.dictationFinalizing && !queueStartPending()
+      && state.queue[0]===head && head.status==="awaiting-response" && head.submission===submission
+      && submission?.acceptedUserKey && !submission.watchdogStopAt && acceptedCompletionRoute(submission,scope,path)
+      && isConversationScope(scope) && getScopeKeyForLocation()===scope && location.pathname===path
+      && state.activeRunScope===scope && state.leaseScope===scope && state.leaseToken && state.leaseExpiresAt>Date.now()
+      && state.queueWaitPhase==="after-send" && state.queueWaitReason==="conversation-view-not-current"
+      && getConversationTailGap() && document.readyState==="complete" && navigator.onLine!==false
+      && responseRetryIdle() && !normalizeText(getComposerText()) && !findConversationLimitNotice() && !findErrorRetryButton()
+      && ![...document.querySelectorAll("[role='dialog'],[role='alertdialog'],[aria-modal='true']")].some(n=>isVisible(n)&&!isCqsUi(n)));
+    if(!eligible() || submission.tailRecoveryReloadAt || record.probing || (record.probeAt && now-record.probeAt<60000)) return false;
+    const api=window.__CQS_CONVERSATION_API__;
+    if(typeof api?.readConversation!=="function" || typeof api?.activeMessages!=="function") return false;
+    record.probeAt=now;record.probing=true;record.probeStatus="checking";
+    try {
+      const result=await api.readConversation();
+      if(!eligible() || submission.tailRecoveryReloadAt || !result?.ok || result.conversationId!==scope.slice("conversation:".length)
+        || !tailRecoveryTerminalProof(api.activeMessages(result.conversationData),submission,head.text)) {
+        record.probeStatus="terminal-unverified";return false;
+      }
+      // Persist once per accepted attempt under the existing queue lease.
+      // Never consume a repeat, send a prompt, or use the missing-response
+      // resend budget. If the tail returns during persistence, do not reload.
+      submission.tailRecoveryReloadAt=Date.now();
+      if(!(await storageSet(state,scope))) {record.probeStatus="save-failed";return false;}
+      if(!eligible()) {record.probeStatus="state-changed";return false;}
+      record.probeStatus="reload";
+      captureQueueDiagnostic("tail-reload","conversation-view-not-current","after-send");
+      location.reload();
+      return true;
+    } catch (_) {record.probeStatus="probe-failed";return false;}
+    finally {record.probing=false;}
   }
 
   function isConversationViewCurrent() {
@@ -6062,6 +6146,12 @@
           counts: getConversationCounts(), currentView: isConversationViewCurrent(),
         virtualizedTailGap:Boolean(getConversationTailGap()),
         tailRecoveryAttempts:queueTailRecovery?.scope===state.scopeKey?queueTailRecovery.attempts:0,
+        tailRecovery:queueTailRecovery?.scope===state.scopeKey?{
+          elapsedMs:Math.max(0,Date.now()-queueTailRecovery.since),status:queueTailRecovery.status||"",
+          before:queueTailRecovery.before??null,after:queueTailRecovery.after??null,max:queueTailRecovery.max??null,
+          probeStatus:queueTailRecovery.probeStatus||"",probing:Boolean(queueTailRecovery.probing),
+        }:null,
+        tailRecoveryReloaded:Boolean(state.queue[0]?.submission?.tailRecoveryReloadAt),
           latestUser: diagnosticAncestry(getLatestUserTurn()), latestAssistant: diagnosticAncestry(getLatestAssistantTurn()) },
         monitor: { active: monitor.active, pendingUser: monitor.pendingUser, assistantSeen: monitor.assistantSeen,
           activitySeen: monitor.activitySeen, stableIdleTicks: monitor.stableIdleTicks },
@@ -7088,6 +7178,10 @@
         // its budget is exhausted and the owned turn is idle.
       }
       reportQueueWait(reason || (!assistantProgressSeen ? "assistant-progress-not-observed" : !getAssistantCompletionControl() ? "completion-control-missing" : ""), "after-send");
+      if(reason==="conversation-view-not-current" && !responseWatchdogDue(submission)) {
+        recoverQueueTailView();
+        void maybeReloadStaleQueueTail(submission);
+      }
       // Real completion takes precedence over a deadline, unless we
       // explicitly stopped this attempt (its partial output is not success).
       if (!submission?.watchdogStopAt && assistantProgressSeen && !reason && getAssistantCompletionControl()) {
