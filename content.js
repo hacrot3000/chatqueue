@@ -485,7 +485,7 @@
       // Recovering a previous response before the next queued prompt was
       // sent must not count as a repetition of that next prompt.
       if(recovery.beforeSend) {
-        item.status="pending";item.submission=null;item.waitStartedAt=0;return true;
+        item.status="pending";item.submission=null;return true;
       }
     }
     const remaining=item.kind==="rollover"?1:normalizeRepeatRemaining(item.repeatRemaining);
@@ -1093,6 +1093,7 @@
     const record=queueTailRecovery,head=state.queue[0],scope=state.scopeKey,path=location.pathname,now=Date.now();
     const eligible=()=>Boolean(record && queueTailRecovery===record && record.scope===scope && record.path===path
       && record.submission===submission && record.id===head?.id && Date.now()-record.since>=120000
+      && !timeoutRolloverReceipt(state,scope,path)
       && state.running && !state.abort && !state.userStopped && !state.pausedReason && !state.storageFault
       && !state.scopeSwitching && !state.leaseInterrupted && !state.leaseTransferInFlight
       && !state.rolloverId && !state.rolloverJournal?.id && !state.rolloverRecovering
@@ -1941,7 +1942,7 @@
   }
 
   function autoRetryOnError() {
-    if (state.autoRetryDisabled || findConversationLimitNotice()) return false;
+    if (state.autoRetryDisabled || timeoutRolloverReceipt(state,state.scopeKey,location.pathname) || findConversationLimitNotice()) return false;
     const evidence=findErrorRetryEvidence();
     if (!evidence || evidence.streamAlert || !nativeRetryOwnsQueue(evidence) || nativeRetryHardBlocked(evidence)) {
       autoRetry.observedKey="";autoRetry.observedAt=0;
@@ -5042,7 +5043,10 @@
       if(!/^draft-tab:\d+$/.test(sent.scopeKey||"") || !sent.acceptedUserKey
         || (project(path)?project(sent.path)!==project(path):sent.path!=="/")) return null;
     }
-    const since=Number(sent?.submittedAt || head.waitStartedAt);
+    // A recovery message for a previous stream error must not start a
+    // new clock for the original, still-unsent logical queue command.
+    const since=Number(head.streamRecovery?.beforeSend && head.waitStartedAt
+      ? head.waitStartedAt : sent?.submittedAt || head.waitStartedAt);
     if(!Number.isFinite(since) || since<=0 || now-since<HARD_QUEUE_TIMEOUT_MS) return null;
     if(head.kind==="rollover" && !value.newConversationMessage?.trim()) return null;
     return {id:head.id,scope,path,since};
@@ -5925,6 +5929,11 @@
     }
     if (state.scopeKey !== getScopeKeyForLocation()) {state.rolloverWatchdog=null;return;}
     tickRolloverWatchdog();
+    // Run this before handoff review or any paused-response retry. No
+    // completed/visible response or retry button in the old chat is needed.
+    if (!state.rolloverJournal?.id && !state.rolloverId && timeoutRolloverReceipt(state,state.scopeKey,location.pathname)) {
+      await retryTimeoutRollover();return;
+    }
     if (isConversationScope(state.scopeKey) && state.pausedReason==="error" && state.lastFailureCode==="handoff-text-mismatch"
       && state.queue[0]?.kind==="rollover" && state.queue[0].status==="awaiting-response" && Date.now()>=(state.originalHandoffRetryAt||0)) {
       state.originalHandoffRetryAt=Date.now()+15000;
@@ -5932,9 +5941,6 @@
     }
     if (isConversationScope(state.scopeKey) && !state.queue.length && !state.rolloverTransfer?.id && !state.rolloverJournal?.id && await recoverRolloverDraftAfterReload()) return;
     if (!state.rolloverJournal?.id) {
-      if(!state.rolloverId && timeoutRolloverReceipt(state,state.scopeKey,location.pathname)) {
-        await retryTimeoutRollover();return;
-      }
       // Also recover an idle/paused queue whose run never classified the
       // terminal warning (e.g. after reload or a hidden-tab interruption).
       const notice=state.queue.length?findConversationLimitNotice():null;
@@ -6374,6 +6380,7 @@
   function beforeSendRecoveryEvidence(now=Date.now()) {
     const scope=state.scopeKey,path=location.pathname,head=state.queue[0];
     if(!state.initialized || !head || !["pending","waiting"].includes(head.status) || head.submission || head.responseRetry || head.streamRecovery
+      || timeoutRolloverReceipt(state,scope,path,now)
       || !state.running || state.abort || state.userStopped || state.pausedReason || state.storageFault
       || state.scopeSwitching || state.leaseInterrupted || state.leaseTransferInFlight || state.rolloverId || state.rolloverJournal?.id
       || state.rolloverRecovering || state.queueStartEditing || state.scheduledSendActive || state.queueMessageEditor
@@ -6625,6 +6632,7 @@
     const scope=state.scopeKey,path=location.pathname,item=state.queue[0];
     if(!state.initialized || state.running || state.runPromise || state.scopeSwitching || state.queueStartEditing
       || state.rolloverRecovering || state.scheduledSendActive || queueStartPending()
+      || timeoutRolloverReceipt(state,scope,path)
       || !acceptedResponseRetryCandidate(state,scope,path) || !acceptedCompletionEvidence(item)) return;
     const key=JSON.stringify([scope,path,item.id]);
     if(state.acceptedResponseRetry?.key===key && Date.now()<state.acceptedResponseRetry.at) return;
@@ -6661,7 +6669,9 @@
       if (!effectiveQueuePause(state) || state.rolloverId || item?.id!==initial.id || item.text!==initial.text || item.status!=="awaiting-response" || !item.submission) return;
       if(!state.pausedReason && state.userStopped) state.pausedReason="stopped";
       const ready=()=>!normalizeText(getComposerText()) && isConversationReadyToSubmit() && Boolean(getAssistantCompletionControl());
+      if(!manual && timeoutRolloverReceipt(state,scope,location.pathname)) return;
       const completedKey=ready()?await reconcileAcceptedCompletion(item,manual):"";
+      if(!manual && timeoutRolloverReceipt(state,scope,location.pathname)) return;
       const verifiedKey=completedKey||acceptedSubmissionKey(item);
       if(!manual && state.lastFailureCode!=="handoff-text-mismatch" && (!completedKey || state.userStopped || state.pausedReason!=="error")) return;
       if(item.bootstrapPhase && (!verifiedKey || verifiedKey!==item.submission.acceptedUserKey)) {
@@ -7082,8 +7092,12 @@
         return false;
       }
       if(state.activeRunScope===target&&state.scopeKey===target&&state.leaseScope===target&&!state.scopeSwitching&&!state.leaseTransferInFlight) return true;
-      if(Number(submission?.submittedAt)>0 && Date.now()-submission.submittedAt>=1800000)
+      if(Number(submission?.submittedAt)>0 && Date.now()-submission.submittedAt>=HARD_QUEUE_TIMEOUT_MS) {
+        // If the migration just committed, route the expired attempt through
+        // the new scope. Otherwise preserve the unverified draft receipt.
+        if(timeoutRolloverReceipt(state,target,location.pathname)) throw new QueueHardTimeoutError();
         throw new Error("Response watchdog: 30-minute deadline reached before scope transfer was verified");
+      }
       if(completedHandoffNeedsScopeReview(state,target,submission)) {
         if(typeof verifyOriginalPrompt==="function") {
           const head=state.queue[0],user=getLatestUserTurn();
@@ -7182,6 +7196,7 @@
 
   function streamRecoveryEligible(item,evidence) {
     if(!evidence?.streamAlert || !/^user:(?:id|virtual):/.test(evidence.userKey||"") || !item || state.queue[0]!==item || item.bootstrapPhase
+      || timeoutRolloverReceipt(state,state.scopeKey,location.pathname)
       || item.kind==="rollover" || item.kind==="handoff" || state.autoRetryDisabled
       || !state.running || state.abort || state.userStopped || state.storageFault || state.pausedReason
       || state.leaseInterrupted || state.scopeSwitching || state.rolloverId || state.rolloverJournal?.id
@@ -7633,6 +7648,7 @@
     const scope=state.scopeKey,path=location.pathname,head=state.queue[0];
     if(!state.initialized || state.running || state.runPromise || state.scopeSwitching || state.queueStartEditing
       || state.rolloverRecovering || state.scheduledSendActive || queueStartPending()
+      || timeoutRolloverReceipt(state,scope,path)
       || !bootstrapRetryCandidate(state,scope,path) || scope!==getScopeKeyForLocation()
       || (!bootstrapUnsentEditor(head) && !preparedSubmissionAccepted(head))
       || manualPasteBlocksComposer() || findConversationLimitNotice()) return false;
@@ -7651,7 +7667,7 @@
       if(!saved || scope!==getScopeKeyForLocation() || path!==location.pathname || state.userStopped || state.storageFault) return false;
       applySavedQueueState(saved);
       const item=state.queue[0];
-      if(item?.id!==head.id || !bootstrapRetryCandidate(state,scope,path)
+      if(timeoutRolloverReceipt(state,scope,path) || item?.id!==head.id || !bootstrapRetryCandidate(state,scope,path)
         || manualPasteBlocksComposer() || findConversationLimitNotice()) return false;
       // Adopt a manually accepted execution rather than replaying it.
       if(preparedSubmissionAccepted(item)) {
@@ -7828,7 +7844,9 @@
       const valid=reasoningOperationGuard();
       if(!await closeReasoningMenu(valid)) throw new Error("High reasoning effort menu could not be closed; queue and draft preserved.");
     }
-    const readyOutcome=await waitUntilReadyBeforeSend(item.responseRetry?30000:undefined,alreadyPrepared?item:null);
+    // A legacy retry may have been staged by 0.9.87. Its original
+    // deadline, not another 30-second before-send error, owns recovery.
+    const readyOutcome=await waitUntilReadyBeforeSend(undefined,alreadyPrepared?item:null);
     if(readyOutcome==="stream-recovery") return {submitted:false,completed:"resend"};
     await ensureQueueItemReasoning(item);
     throwIfAborted();
@@ -8283,7 +8301,7 @@
       || (!preparedSubmissionAccepted(head)&&!matchingAcceptedHandoff(head)&&!canRecoverPreparedTimeout(state)&&!canRecoverAcceptedMigration(state)
         && !(canResumeReasoningPause(state)&&(state.useCurrentModel?currentModelReady():reasoningEffortStatus()==="high")))) return;
     const scope=state.scopeKey;
-    if (scope!==getScopeKeyForLocation()) return;
+    if (scope!==getScopeKeyForLocation() || timeoutRolloverReceipt(state,scope,location.pathname)) return;
     if (state.lastLeaseAttemptScope===scope&&state.lastLeaseAttempt?.ok===false&&Date.now()-state.lastLeaseAttempt.atMs<5000) return;
     state.queueStartEditing=true;
     let acquired=false;
@@ -8297,7 +8315,7 @@
       if (!saved || scope!==getScopeKeyForLocation()) return;
       applySavedQueueState(saved);
       const item=state.queue[0];
-      if (state.pausedReason!=="error" || state.rolloverId || state.userStopped) return;
+      if (state.pausedReason!=="error" || state.rolloverId || state.userStopped || timeoutRolloverReceipt(state,scope,location.pathname)) return;
       const handoff=matchingAcceptedHandoff(item);
       if(handoff && isConversationScope(scope)) {
         if(!bindAcceptedHandoff(item,handoff,scope,location.pathname)) return;
@@ -8429,6 +8447,7 @@
     const scope=state.scopeKey,path=location.pathname,head=state.queue[0];
     if(!state.initialized || state.running || state.runPromise || state.scopeSwitching || state.queueStartEditing
       || state.rolloverRecovering || state.scheduledSendActive || queueStartPending() || state.abort
+      || timeoutRolloverReceipt(state,scope,path)
       || !canResumeReasoningPause(state) || state.queue.some(row=>row.status==="uncertain")
       || manualPasteBlocksComposer() || findConversationLimitNotice()) return false;
     const key=JSON.stringify([scope,path,head.id]);
@@ -8446,7 +8465,7 @@
       if(!saved || scope!==state.scopeKey || scope!==getScopeKeyForLocation() || path!==location.pathname || state.userStopped || state.storageFault) return false;
       applySavedQueueState(saved);
       const item=state.queue[0];
-      if(item?.id!==head.id || item.text!==head.text || !canResumeReasoningPause(state)
+      if(timeoutRolloverReceipt(state,scope,path) || item?.id!==head.id || item.text!==head.text || !canResumeReasoningPause(state)
         || state.queue.some(row=>row.status==="uncertain") || manualPasteBlocksComposer() || findConversationLimitNotice()) return false;
       state.pausedReason="";state.lastFailureCode="";
       const result=await sendLeaseMessage({type:"CQS_QUEUE_LEASE_SAVE",scopeKey:scope,token:state.leaseToken,snapshot:serializeQueueState(state,scope)});
@@ -8472,6 +8491,7 @@
       responseMonitorTick();
       if(!state.running && !state.runPromise && !state.userStopped && !state.storageFault) {
         await checkRolloverRecovery();
+        if(state.userStopped || state.rolloverId || state.rolloverJournal?.id || timeoutRolloverReceipt(state,state.scopeKey,location.pathname)) return;
         await recoverPreparedAfterManualSend();
         await retryPausedAcceptedResponse();
         await retryBootstrapExecution();
