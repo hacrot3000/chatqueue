@@ -76,8 +76,8 @@ async function runChecks(read, URLCtor = URL) {
     const state={queue:[head,tail],scopeKey:scope,pausedReason:"error",lastFailureCode:"response-watchdog-blocked",initialized:true,autoStopEnabled:true};
     const owner={},other={},user={closest:()=>owner},assistant={closest:()=>sameOwner?owner:other};
     let liveKey=key,scopeNow=scope,complete=true,busy=false,sameOwner=true,draft="",proof=false,proofCalls=0,writes=0,saveOk=true,count=1,now=1802117,retries=0;
-    let confirmCalls=0,confirmResult=false;
-    const env={state,location:{pathname:path},Date:{now:()=>now},getScopeKeyForLocation:()=>scopeNow,isConversationScope:s=>s.startsWith("conversation:"),
+    let confirmCalls=0,confirmResult=false,hardExpired=false;
+    const env={state,timeoutRolloverReceipt:()=>hardExpired,location:{pathname:path},Date:{now:()=>now},getScopeKeyForLocation:()=>scopeNow,isConversationScope:s=>s.startsWith("conversation:"),
       isDraftScope:s=>String(s||"").startsWith("draft-tab:"),projectSegment:p=>String(p||"").match(/^\/g\/([^/]+)/)?.[1]||"",projectFromConversationPath:p=>String(p||"").match(/^\/g\/([^/]+)\/c\//)?.[1]||"",sameProject:(a,b)=>a===b,
       window:{confirm:()=>{confirmCalls++;return confirmResult;}},
       normalizeText:v=>String(v||"").trim(),getComposerText:()=>draft,manualPasteBlocksComposer:()=>false,isConversationViewCurrent:()=>true,
@@ -125,6 +125,8 @@ async function runChecks(read, URLCtor = URL) {
     now+=15000;await f.retryPausedAcceptedResponse();check("accepted recovery retries without fixed attempt limit",retries===2);
     state.userStopped=true;now+=15000;await f.retryPausedAcceptedResponse();check("user Stop takes precedence",retries===2);state.userStopped=false;
     state.pausedReason="condition-met";await f.retryPausedAcceptedResponse();check("Auto Stop takes precedence",retries===2);
+    state.pausedReason="error";hardExpired=true;now+=15000;await f.retryPausedAcceptedResponse();
+    check("expired paused accepted response cannot be retired by automatic DOM recovery",retries===2);
     const waiter=extract(content,"  async function waitForResponseFinished(","  async function sendScheduledText(");
     check("hard timeout precedes DOM reconciliation",waiter.indexOf("throwIfQueueHardTimeout();")>=0&&waiter.indexOf("throwIfQueueHardTimeout();")<waiter.indexOf("await reconcileAcceptedCompletion(state.queue[0])"));
     check("manual Retry and bootstrap completion reuse the accepted completion evidence",content.includes('const completedKey=ready()?await reconcileAcceptedCompletion(item,manual):""')&&content.includes("key=completedAcceptedSubmissionKey(current)||acceptedSubmissionKey(current)"));
@@ -160,6 +162,15 @@ async function runChecks(read, URLCtor = URL) {
     check("legacy resend metadata cleared while original command is replayed",f.planRollover(retry,"t",target,journal).target.queue[1].responseRetry===null);
     const before={...saved,queue:[{...head,status:"waiting",submission:null,waitStartedAt:1000},later]};
     check("unsent wait has same hard timeout with no accepted receipt",f.timeoutJournalMatches(before,journal)&&f.planRollover(before,"t",target,journal).source.queue.length===0);
+    const stream={...saved,queue:[{...head,text:"bị lỗi, hãy thử lại",waitStartedAt:1000,submission:{...receipt,submittedAt:now-1000},
+      streamRecovery:{beforeSend:true,originalText:"tiếp tục",originalSubmission:null}},later]};
+    check("stream recovery sent later cannot extend original unsent deadline",f.timeoutJournalMatches(stream,journal)&&validator(stream,journal));
+    check("timeout replays original command rather than recovery text",f.planRollover(stream,"t",target,journal).target.queue[1].text==="tiếp tục");
+    const repeats=new Function("normalizeRepeatRemaining",extract(content,"  function consumeCompletedRepeat(","  function serializeQueueState(")+";return consumeCompletedRepeat;")(env.normalizeRepeatRemaining);
+    const rows=[{...stream.queue[0]}];repeats(rows,head.id);
+    check("successful before-send recovery preserves original waiting clock",rows[0].waitStartedAt===1000&&rows[0].text==="tiếp tục"&&rows[0].repeatRemaining===1);
+    const checkRecovery=extract(content,"  async function checkRolloverRecovery(","  function rolloverDraftReady(");
+    check("expired timeout takes priority over handoff text review",checkRecovery.indexOf("await retryTimeoutRollover();return;")<checkRecovery.indexOf('state.lastFailureCode==="handoff-text-mismatch"'));
     const migrated={...saved,queue:[{...head,submission:{...receipt,scopeKey:"draft-tab:12",path:"/g/g-p-test/project"}},later]};
     check("first prompt migrated draft receipt still expires",f.timeoutJournalMatches(migrated,journal)&&validator(migrated,journal));
     const foreign={...migrated,queue:[{...migrated.queue[0],submission:{...migrated.queue[0].submission,path:"/g/g-p-other/project"}},later]};
@@ -194,7 +205,7 @@ async function runChecks(read, URLCtor = URL) {
     const gap={isConnected:true,parentElement:host,scrollHeight:1500,clientHeight:1500,closest:s=>s.includes("data-mcp-app-scroll-host")?host:rootPresent?root:null};
     let latest={closest:s=>gapPresent?gap:null,key:"old"};
     const assistant={closest:s=>gapPresent?gap:null,key:"old-assistant"};
-    let focused=false,now=1000,reloads=0,writes=0,busy=false,saveOk=true,apiOk=true;
+    let focused=false,now=1000,reloads=0,writes=0,busy=false,saveOk=true,apiOk=true,hardExpired=false;
     const document={visibilityState:"hidden",hasFocus:()=>focused,readyState:"complete",querySelectorAll:()=>[]};
     const fingerprint=new Function(extract(content,"  function contentFingerprint(","  function getTurnIdentity(")+";return contentFingerprint;")();
     head.text="tiếp";receipt.acceptedUserKey="user:id:accepted:"+fingerprint(head.text);
@@ -202,7 +213,7 @@ async function runChecks(read, URLCtor = URL) {
     const finalMessage={id:"answer",author:{role:"assistant"},status:"finished_successfully",end_turn:true,channel:"final",recipient:"all"};
     let messages=[userMessage,finalMessage];
     const api={readConversation:async()=>({ok:apiOk,conversationId:"abcdefgh",conversationData:messages}),activeMessages:v=>v};
-    const env={state,document,Date:{now:()=>now},navigator:{onLine:true},location:{pathname:path,reload:()=>reloads++},window:{getComputedStyle:()=>({overflowY:"visible"}),__CQS_CONVERSATION_API__:api},getLatestUserTurn:()=>latest,getLatestAssistantTurn:()=>assistant,
+    const env={state,timeoutRolloverReceipt:()=>hardExpired,document,Date:{now:()=>now},navigator:{onLine:true},location:{pathname:path,reload:()=>reloads++},window:{getComputedStyle:()=>({overflowY:"visible"}),__CQS_CONVERSATION_API__:api},getLatestUserTurn:()=>latest,getLatestAssistantTurn:()=>assistant,
       isVisible:()=>visible,isCqsUi:()=>ownedUi,getTurnIdentity:n=>n?.key||"",isConversationScope:s=>s.startsWith("conversation:"),getScopeKeyForLocation:()=>activeScope,queueStartPending:()=>startPending,
       manualPasteBlocksComposer:()=>attached,isWorkComposer:()=>work,getComposerInput:()=>({}),normalizeText:v=>String(v||"").trim(),getComposerText:()=>draft,ownsPreparedComposer:()=>owned,acceptedResponseRetryCandidate:()=>recoverable,
       contentFingerprint:fingerprint,acceptedCompletionRoute:()=>true,responseRetryIdle:()=>!busy,findConversationLimitNotice:()=>null,findErrorRetryButton:()=>null,
@@ -245,7 +256,9 @@ async function runChecks(read, URLCtor = URL) {
     f.recoverQueueTailView(now);now=149999;check("reload requires continuous 120 second gap",!await f.maybeReloadStaleQueueTail(receipt)&&writes===0);
     now=150000;busy=true;check("active generation prevents tail reload",!await f.maybeReloadStaleQueueTail(receipt)&&writes===0);busy=false;
     apiOk=false;check("unavailable API preserves queue without reload",!await f.maybeReloadStaleQueueTail(receipt)&&writes===0&&reloads===0);
-    apiOk=true;now=210000;check("terminal API proof permits one persisted same-route reload",await f.maybeReloadStaleQueueTail(receipt)&&writes===1&&reloads===1&&receipt.tailRecoveryReloadAt===now);
+    apiOk=true;now=210000;hardExpired=true;
+    check("expired tail recovery never reloads old chat",!await f.maybeReloadStaleQueueTail(receipt)&&writes===0&&reloads===0);
+    hardExpired=false;check("terminal API proof permits one persisted same-route reload",await f.maybeReloadStaleQueueTail(receipt)&&writes===1&&reloads===1&&receipt.tailRecoveryReloadAt===now);
     now=270000;check("same accepted attempt cannot reload again",!await f.maybeReloadStaleQueueTail(receipt)&&writes===1&&reloads===1);
     check("reload leaves exact receipt and unlimited repetitions intact",head.submission===receipt&&head.repeatRemaining==="unlimited"&&state.queue[0]===head);
     check("tail reload budget is serialized",content.includes("tailRecoveryReloadAt: Number(submission.tailRecoveryReloadAt) || 0"));
@@ -266,7 +279,8 @@ async function runChecks(read, URLCtor = URL) {
     const assistant={closest:()=>owner,matches:()=>true};
     const userMessage={id:"native-user",author:{role:"user"}},final={id:"native-answer",author:{role:"assistant"},end_turn:true,status:"finished_successfully",channel:"final",recipient:"all"};
     let messages=[userMessage,final],key="user:virtual:"+fingerprint("opaque-native-key")+":"+fingerprint("old prompt"),sig="final-signature";
-    const env={state,Date:{now:()=>now},location:{pathname:path,reload:()=>reloads++},navigator:{onLine:true},
+    let hardExpired=false;
+    const env={state,timeoutRolloverReceipt:()=>hardExpired,Date:{now:()=>now},location:{pathname:path,reload:()=>reloads++},navigator:{onLine:true},
       document:{readyState:"complete",querySelectorAll:()=>dialog?[{}]:[]},window:{__CQS_CONVERSATION_API__:{readConversation:async()=>{probes++;if(changedDuringProbe)draft="manual";return {ok:apiOk,conversationId:foreign?"foreign":"abcdefgh",conversationData:messages};},activeMessages:v=>v}},
       queueStartPending:()=>false,isConversationScope:s=>s.startsWith("conversation:"),getScopeKeyForLocation:()=>route,
       isConversationViewCurrent:()=>current,getConversationTailGap:()=>gap,getLatestConversationRole:()=>"assistant",
@@ -278,7 +292,9 @@ async function runChecks(read, URLCtor = URL) {
       storageSet:async()=>{writes++;if(changedDuringSave)draft="manual";return saveOk;},captureQueueDiagnostic:()=>{}};
     const f=new Function(...Object.keys(env),src+";return {beforeSendRecoveryEvidence,beforeSendTerminalProof,maybeRecoverBeforeSendCompletion};")(...Object.values(env));
     check("before-send recovery waits 60 seconds",!await f.maybeRecoverBeforeSendCompletion()&&probes===0);
-    now=61000;
+    now=61000;hardExpired=true;
+    check("expired before-send recovery cannot reload the old chat",!await f.maybeRecoverBeforeSendCompletion()&&probes===0);
+    hardExpired=false;
     check("stale native completion requires current exact user identity",f.beforeSendTerminalProof(messages,user,key)==="native-user");
     check("raw and virtual identity matching works without rendered text",f.beforeSendTerminalProof(messages,{}, "user:id:native-user:4:abcd")==="native-user"&&f.beforeSendTerminalProof(messages,{}, "user:virtual:"+fingerprint("native-user")+":4:abcd")==="native-user");
     check("unrelated latest user cannot authorize reload",!f.beforeSendTerminalProof([{...userMessage,id:"other"},final],user,key));
@@ -325,7 +341,7 @@ async function runChecks(read, URLCtor = URL) {
     const state={initialized:true,queue:[head,tail],scopeKey:scope,pausedReason:"error",lastFailureCode:"reasoning-high-unavailable",leaseToken:"t"};
     let now=1000,scopeNow=scope,acquires=0,releases=0,writes=0,starts=0,attached=false,ready=true,saveOk=true;
     const saved={queue:[head,tail],pausedReason:"error",lastFailureCode:"reasoning-high-unavailable"};
-    const env={state,location:{pathname:path},Date:{now:()=>now},getScopeKeyForLocation:()=>scopeNow,queueStartPending:()=>false,
+    const env={state,timeoutRolloverReceipt:()=>false,location:{pathname:path},Date:{now:()=>now},getScopeKeyForLocation:()=>scopeNow,queueStartPending:()=>false,
       canResumeReasoningPause:v=>scopeNow===v.scopeKey&&ready&&v.pausedReason==="error"&&v.lastFailureCode==="reasoning-high-unavailable"&&!v.userStopped&&!v.storageFault&&["pending","prepared"].includes(v.queue[0].status),
       manualPasteBlocksComposer:()=>attached,findConversationLimitNotice:()=>null,acquireQueueLease:async()=>{acquires++;return {ok:true}},storageGet:async()=>saved,
       applySavedQueueState:v=>Object.assign(state,v),sendLeaseMessage:async()=>{writes++;return {ok:saveOk}},serializeQueueState:v=>v,
@@ -1171,11 +1187,14 @@ async function runChecks(read, URLCtor = URL) {
   retryButton.parentElement=retryError;retryError.parentElement=retryOwner;
   let retryClicks=0,retryNow=10000,retryBusy=false,retryStop=false,retryActiveOwner=null,retryOtherTurn=false;
   const retryState={initialized:true,running:true,scopeKey:"conversation:fixture",activeRunScope:"conversation:fixture",leaseScope:"conversation:fixture",leaseToken:"token",leaseExpiresAt:999999,queue:[{status:"awaiting-response",submission:{acceptedUserKey:"user:id:fixture"}}]};
-  const retryCtx={state:retryState,normalizeText:v=>String(v||"").trim(),getLatestUserTurn:()=>retryUser,isConversationViewCurrent:()=>true,getTurnIdentity:()=>"user:id:fixture",isVisible:()=>true,isCqsUi:()=>false,getLatestAssistantTurn:()=>null,getScopeKeyForLocation:()=>"conversation:fixture",getComposerText:()=>"",getNativeStopButton:()=>retryStop,getStreamingIndicator:()=>false,getActiveDictationControl:()=>false,getTranscriptionIndicator:()=>false,isWorkComposer:()=>false,getComposerInput:()=>({}),getActiveWorkIndicator:owner=>{retryActiveOwner=owner;return retryBusy},findConversationLimitNotice:()=>false,Date:{now:()=>retryNow},captureQueueDiagnostic:()=>{},showToast:()=>{},tr:(_z,en)=>en};
+  let retryHardExpired=false;
+  const retryCtx={state:retryState,timeoutRolloverReceipt:()=>retryHardExpired,location:{pathname:"/c/fixture"},normalizeText:v=>String(v||"").trim(),getLatestUserTurn:()=>retryUser,isConversationViewCurrent:()=>true,getTurnIdentity:()=>"user:id:fixture",isVisible:()=>true,isCqsUi:()=>false,getLatestAssistantTurn:()=>null,getScopeKeyForLocation:()=>"conversation:fixture",getComposerText:()=>"",getNativeStopButton:()=>retryStop,getStreamingIndicator:()=>false,getActiveDictationControl:()=>false,getTranscriptionIndicator:()=>false,isWorkComposer:()=>false,getComposerInput:()=>({}),getActiveWorkIndicator:owner=>{retryActiveOwner=owner;return retryBusy},findConversationLimitNotice:()=>false,Date:{now:()=>retryNow},captureQueueDiagnostic:()=>{},showToast:()=>{},tr:(_z,en)=>en};
   const retryFn=new Function(...Object.keys(retryCtx),retrySource+";return {findErrorRetryEvidence,nativeRetryOwnsQueue,autoRetryOnError,autoRetry};")(...Object.values(retryCtx));
   check("native Retry uses accessible label and nearby network error on current virtual turn",retryFn.findErrorRetryEvidence()?.button===retryButton);
   check("native Retry requires stable observation",!retryFn.autoRetryOnError()&&retryClicks===0);
-  retryNow+=3000;check("native network Retry clicks once without consuming queue head",retryFn.autoRetryOnError()&&retryClicks===1&&retryState.queue[0].status==="awaiting-response"&&retryActiveOwner===retryOwner);
+  retryNow+=3000;retryHardExpired=true;
+  check("independent native Retry never clicks after hard timeout",!retryFn.autoRetryOnError()&&retryClicks===0);
+  retryHardExpired=false;check("native network Retry clicks once without consuming queue head",retryFn.autoRetryOnError()&&retryClicks===1&&retryState.queue[0].status==="awaiting-response"&&retryActiveOwner===retryOwner);
   retryNow+=10000;retryBusy=true;check("independent active work blocks native Retry",!retryFn.autoRetryOnError()&&retryClicks===1);
   retryBusy=false;retryStop=true;check("native stop blocks Retry",!retryFn.autoRetryOnError());retryStop=false;
   retryState.leaseExpiresAt=0;check("expired queue lease blocks native Retry",!retryFn.autoRetryOnError());retryState.leaseExpiresAt=999999;
@@ -1195,7 +1214,7 @@ async function runChecks(read, URLCtor = URL) {
     const alert={get innerText(){return wrongAlert?"Other error Retry":"Error in message stream Retry"},closest:s=>s==="[data-virtualized-turn]"?wrapper:insideProse?{}:null,querySelectorAll:()=>duplicate?[button,{...button}]:[button]};
     const scope="conversation:fixture",key="user:id:abc:4:abcd";
     const state={running:true,initialized:true,scopeKey:scope,activeRunScope:scope,leaseScope:scope,leaseToken:"token",leaseExpiresAt:999999,queue:[{status:"awaiting-response",submission:{acceptedUserKey:key}}]};
-    const env={state,normalizeText:v=>String(v||"").trim(),getLatestUserTurn:()=>user,getLatestAssistantTurn:()=>assistant,isConversationViewCurrent:()=>true,getTurnIdentity:()=>key,isVisible:n=>n!==button||!hiddenButton,isCqsUi:()=>false,getScopeKeyForLocation:()=>scope,getComposerText:()=>"",findConversationLimitNotice:()=>false,getNativeStopButton:()=>false,getStreamingIndicator:()=>false,getActiveDictationControl:()=>false,getTranscriptionIndicator:()=>false,isWorkComposer:()=>false,getComposerInput:()=>({}),getActiveWorkIndicator:()=>false,Date:{now:()=>10000},captureQueueDiagnostic:()=>{},showToast:()=>{},tr:(_z,en)=>en};
+    const env={state,timeoutRolloverReceipt:()=>false,location:{pathname:"/c/fixture"},normalizeText:v=>String(v||"").trim(),getLatestUserTurn:()=>user,getLatestAssistantTurn:()=>assistant,isConversationViewCurrent:()=>true,getTurnIdentity:()=>key,isVisible:n=>n!==button||!hiddenButton,isCqsUi:()=>false,getScopeKeyForLocation:()=>scope,getComposerText:()=>"",findConversationLimitNotice:()=>false,getNativeStopButton:()=>false,getStreamingIndicator:()=>false,getActiveDictationControl:()=>false,getTranscriptionIndicator:()=>false,isWorkComposer:()=>false,getComposerInput:()=>({}),getActiveWorkIndicator:()=>false,Date:{now:()=>10000},captureQueueDiagnostic:()=>{},showToast:()=>{},tr:(_z,en)=>en};
     const f=new Function(...Object.keys(env),retrySource+";return {findErrorRetryEvidence,autoRetryOnError};")(...Object.values(env));
     check("actual selector recognizes sibling stream alert with text-only Retry",f.findErrorRetryEvidence()?.streamAlert===true&&f.findErrorRetryEvidence()?.button===button);
     check("stream alert is excluded from native click path",!f.autoRetryOnError()&&clicks===0);
@@ -1228,7 +1247,7 @@ async function runChecks(read, URLCtor = URL) {
     const alert={},owner={getAttribute:()=>complete?"complete":"in_progress"};
     const evidence={streamAlert:true,userKey:key,errorNode:alert,modern:owner};
     let now=10000,complete=false,busy=false,draft="",online=true,saveOk=true,scopeNow=scope,writes=0;
-    const env={state,location:{pathname:path},navigator:{get onLine(){return online;}},document:{querySelectorAll:()=>[]},Date:{now:()=>now},
+    const env={state,timeoutRolloverReceipt:()=>false,location:{pathname:path},navigator:{get onLine(){return online;}},document:{querySelectorAll:()=>[]},Date:{now:()=>now},
       normalizeText:v=>String(v||"").trim(),getComposerText:()=>draft,getScopeKeyForLocation:()=>scopeNow,isConversationScope:s=>s.startsWith("conversation:"),
       isConversationViewCurrent:()=>true,findConversationLimitNotice:()=>false,getTurnIdentity:()=>key,getLatestUserTurn:()=>({}),
       nativeRetryHardBlocked:()=>busy,responseRetryIdle:()=>!busy,acceptedCompletionRoute:()=>true,isVisible:()=>true,isCqsUi:()=>false,
