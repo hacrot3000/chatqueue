@@ -1307,7 +1307,8 @@
       if(!/^draft-tab:\d+$/.test(sent.scopeKey||"") || !sent.acceptedUserKey
         || (project(path)?project(sent.path)!==project(path):sent.path!=="/")) return null;
     }
-    const since=Number(sent?.submittedAt || head.waitStartedAt);
+    const since=Number(head.streamRecovery?.beforeSend && head.waitStartedAt
+      ? head.waitStartedAt : sent?.submittedAt || head.waitStartedAt);
     if(!Number.isFinite(since) || since<=0 || now-since<HARD_QUEUE_TIMEOUT_MS) return null;
     if(head.kind==="rollover" && !value.newConversationMessage?.trim()) return null;
     return {id:head.id,scope,path,since};
