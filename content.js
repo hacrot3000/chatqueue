@@ -485,13 +485,14 @@
       // Recovering a previous response before the next queued prompt was
       // sent must not count as a repetition of that next prompt.
       if(recovery.beforeSend) {
-        item.status="pending";item.submission=null;return true;
+        item.status="pending";item.submission=null;item.waitStartedAt=0;return true;
       }
     }
     const remaining=item.kind==="rollover"?1:normalizeRepeatRemaining(item.repeatRemaining);
     if (remaining===1) queue.splice(index,1);
     else {
       item.repeatRemaining=remaining==="unlimited"?"unlimited":remaining-1;
+      item.waitStartedAt=0;
       item.status="pending";
       item.submission=null;
       delete item.responseRetry;
@@ -516,7 +517,7 @@
       rolloverTransfer: value.rolloverTransfer?.sourceScope===normalizedScopeKey ? value.rolloverTransfer : null,
       standaloneRolloverConfirmed: value.standaloneRolloverConfirmed===true,
       rolloverDraft: value.rolloverDraft?.id && (normalizedScopeKey.startsWith("draft-tab:") || value.queue[0]?.kind==="rollover" && !value.rolloverDraft.acceptedUserKey) ? value.rolloverDraft : null,
-      queue: value.queue.map(({ id, text, status, submission, kind, promptId, repeatRemaining, bootstrapPhase, bootstrapReceipt, responseRetry, streamRecovery, beforeSendReloadKey }) => ({
+      queue: value.queue.map(({ id, text, status, submission, kind, promptId, repeatRemaining, bootstrapPhase, bootstrapReceipt, responseRetry, streamRecovery, beforeSendReloadKey, waitStartedAt }) => ({
         id,
         text,
         repeatRemaining: kind === "rollover" ? 1 : normalizeRepeatRemaining(repeatRemaining),
@@ -526,6 +527,7 @@
         ...(responseRetry ? {responseRetry} : {}),
         ...(streamRecovery ? {streamRecovery} : {}),
         ...(beforeSendReloadKey && /^\d+:[0-9a-f]+$/.test(beforeSendReloadKey) ? {beforeSendReloadKey} : {}),
+        waitStartedAt:Number(waitStartedAt)||0,
         status: status || "pending",
         submission: submission && typeof submission === "object"
           ? {
@@ -599,6 +601,7 @@
             ...(item.responseRetry ? {responseRetry:item.responseRetry} : {}),
             ...(item.streamRecovery ? {streamRecovery:item.streamRecovery} : {}),
             ...(typeof item.beforeSendReloadKey==="string" && /^\d+:[0-9a-f]+$/.test(item.beforeSendReloadKey) ? {beforeSendReloadKey:item.beforeSendReloadKey} : {}),
+            waitStartedAt:Number(item.waitStartedAt)||0,
             status: item.status === "prepared" && item.submission?.prepared === true ? "prepared" : item.status === "awaiting-response" && item.submission ? "awaiting-response" : ["sending", "uncertain"].includes(item.status) ? "uncertain" : "pending",
             // Preserve pre-click provenance for an ambiguous first handoff.
             // Its uncertain status still forbids automatic replay.
@@ -4839,6 +4842,14 @@
   // Exact native length-limit notice, not a rate limit, generated Markdown,
   // user prompt, arbitrary error, or a generic "new chat" control.
   const LENGTH_NOTICE = "You've reached the maximum length for this conversation, but you can keep talking by starting a new chat.";
+  class QueueHardTimeoutError extends Error {
+    constructor() {super("Queue hard timeout: open a new conversation");this.name="QueueHardTimeoutError";}
+  }
+  function throwIfQueueHardTimeout() {
+    if(!state.scheduledSendActive && state.running && timeoutRolloverReceipt(state,state.scopeKey,location.pathname))
+      throw new QueueHardTimeoutError();
+  }
+
   class ConversationLimitError extends Error {
     constructor() { super("Conversation length limit reached"); this.name = "ConversationLimitError"; }
   }
@@ -4970,7 +4981,7 @@
     const binding=marker?.binding;
     if(!binding) return true; // legacy journals remain recoverable
     return Boolean(binding.scope===marker.scope && typeof binding.raw==="string"
-      && typeof binding.text==="string" && binding.text.trim()
+      && typeof binding.text==="string" && (binding.text.trim() || Boolean(marker.timeoutRecovery))
       && binding.raw===String(value.newConversationMessage||"")
       && binding.autoStopEnabled===(value.autoStopEnabled===true)
       && binding.text===composeRolloverMessage(value));
@@ -5015,7 +5026,31 @@
     return {id:head.id,scope:value.scopeKey,path:sent.path,userKey:sent.acceptedUserKey,ackKey:ack.userKey};
   }
 
+  const HARD_QUEUE_TIMEOUT_MS=1800000;
+  function timeoutRolloverReceipt(value,scope,path,now=Date.now()) {
+    const head=value?.queue?.[0];
+    if(!head?.id || !head.text?.trim() || value.scopeKey!==scope || !scope?.startsWith("conversation:")
+      || value.userStopped || ["stopped","condition-met"].includes(value.pausedReason)
+      || value.rolloverTransfer?.id || (value.queueStartAt && value.queueStartAt>now)
+      || !["pending","waiting","prepared","sending","uncertain","awaiting-response"].includes(head.status)
+      || value.queue.slice(1).some(row=>row.kind==="rollover" || row.submission || !["pending","waiting"].includes(row.status))) return null;
+    const sent=head.submission?.submittedAt?head.submission:head.responseRetry?.previousSubmission?.submittedAt?head.responseRetry.previousSubmission:null;
+    if(sent && (sent.scopeKey!==scope || sent.path!==path)) return null;
+    const since=Number(sent?.submittedAt || head.waitStartedAt);
+    if(!Number.isFinite(since) || since<=0 || now-since<HARD_QUEUE_TIMEOUT_MS) return null;
+    if(head.kind==="rollover" && !value.newConversationMessage?.trim()) return null;
+    return {id:head.id,scope,path,since};
+  }
+
+  function timeoutJournalMatches(value,journal,now=Date.now()) {
+    const proof=journal?.timeoutRecovery;
+    if(!proof || journal.interruptedExecution || journal.scope!==proof.scope || journal.sourcePath!==proof.path) return false;
+    const receipt=timeoutRolloverReceipt(value,proof.scope,proof.path,now);
+    return Boolean(receipt && ["id","scope","path","since"].every(k=>receipt[k]===proof[k]));
+  }
+
   function rolloverSourceHandoffAllowed(value,journal) {
+    if(journal?.timeoutRecovery) return timeoutJournalMatches(value,journal);
     const proof=journal?.interruptedExecution;
     if(!Array.isArray(value?.queue)) return false;
     if(!value.queue.some(item=>item.kind==="rollover")) return !proof;
@@ -5048,6 +5083,7 @@
 
   function planRollover(saved, id, newScope, marker=null) {
     if(marker && (marker.id!==id || saved.scopeKey!==marker.scope || !rolloverBindingMatches(saved,marker))) return null;
+    if(marker?.timeoutRecovery) return planTimeoutRollover(saved,id,newScope,marker);
     const text = marker?.binding?.text ?? composeRolloverMessage(saved);
     if (!text || saved.rolloverId !== id || saved.pausedReason !== "error" || !Array.isArray(saved.queue)
       || !hasUntransferredRolloverWork(saved) || !rolloverSourceHandoffAllowed(saved,marker)) return null;
@@ -5074,6 +5110,32 @@
         rolloverTransfer:{id,sourceScope:saved.scopeKey||marker?.scope||"",targetScope:newScope,movedCount:pending.length,retainedCount:retained.length,at:Date.now()}},
       target: {...saved, scopeKey:newScope, conversationId:"", savedPath:"", rolloverId:"", rolloverTransfer:null, pausedReason:"", failureCode:"", autoStopEnabled:saved.autoStopEnabled===true,
         queue:[{id:"rollover-"+id,text,kind:"rollover",repeatRemaining:1,status:"pending",submission:null},...pending]},
+    };
+  }
+
+  // Timeout replays the unfinished logical repetition, unlike length-limit
+  // transfer. Old receipts stay uncertain; fresh rows have fresh deadlines.
+  function planTimeoutRollover(saved,id,newScope,marker) {
+    if(saved.rolloverId!==id || saved.pausedReason!=="error" || !timeoutJournalMatches(saved,marker)) return null;
+    const head=saved.queue[0],retained=[],pending=[];
+    const old=head.submission?.submittedAt?head.submission:head.responseRetry?.previousSubmission||head.streamRecovery?.originalSubmission;
+    if(old || ["sending","uncertain","awaiting-response"].includes(head.status))
+      retained.push({...head,text:head.streamRecovery?.originalText||head.text,repeatRemaining:1,status:"uncertain",
+        submission:old||null,responseRetry:null,streamRecovery:null,waitStartedAt:0});
+    for(const item of saved.queue) {
+      if(item.kind==="rollover") continue;
+      pending.push({...item,id:item.id+"-timeout-"+id,text:item.streamRecovery?.originalText||item.text,
+        repeatRemaining:normalizeRepeatRemaining(item.repeatRemaining),status:"pending",submission:null,
+        responseRetry:null,streamRecovery:null,waitStartedAt:0,beforeSendReloadKey:""});
+    }
+    const text=marker.binding?.text||composeRolloverMessage(saved);
+    const handoff=text?[{id:"rollover-"+id,text,kind:"rollover",repeatRemaining:1,status:"pending",submission:null,waitStartedAt:0}]:[];
+    if(!handoff.length&&!pending.length) return null;
+    return {
+      source:{...saved,rolloverId:"",rolloverDraft:null,queue:retained,pausedReason:"error",failureCode:"response-timeout-rollover",queueStartAt:0,
+        rolloverTransfer:{id,sourceScope:marker.scope,targetScope:newScope,movedCount:pending.length,retainedCount:retained.length,at:Date.now()}},
+      target:{...saved,scopeKey:newScope,conversationId:"",savedPath:"",rolloverId:"",rolloverDraft:null,rolloverTransfer:null,pausedReason:"",failureCode:"",
+        queue:[...handoff,...pending]},
     };
   }
 
@@ -5341,18 +5403,21 @@
     return false;
   }
 
-  async function prepareConversationRollover(scope) {
+  async function prepareConversationRollover(scope,hardTimeout=false) {
+    const timeout=hardTimeout?timeoutRolloverReceipt(state,scope,location.pathname):null;
+    if(hardTimeout&&!timeout) return blockRollover("source-state-changed");
     const project = projectFromConversationPath(location.pathname) || (state.standaloneRolloverConfirmed&&isStandaloneConversationPath(location.pathname)?"standalone":"");
-    if (!findConversationLimitNotice()) return blockRollover("notice-missing");
+    if (!timeout && !findConversationLimitNotice()) return blockRollover("notice-missing");
     if (!project) return blockRollover("source-project-unverified");
     if (state.tabId < 0) return blockRollover("tab-unavailable");
     if (state.pausedReason==="condition-met") return false;
-    if (!state.newConversationMessage.trim()) return blockRollover("handoff-missing");
+    if (!timeout && !state.newConversationMessage.trim()) return blockRollover("handoff-missing");
     if (!hasUntransferredRolloverWork(state)) return blockRollover(state.rolloverTransfer?.id?"already-transferred":"no-pending-queue");
     if (state.abort || state.userStopped || state.storageFault || getScopeKeyForLocation() !== scope) return blockRollover("source-state-changed");
     if (state.rolloverId || state.rolloverJournal?.id) return blockRollover("transfer-already-pending");
-    const execution=state.queue.some(item=>item.kind==="rollover")?interruptedExecutionReceipt(state):null;
+    const execution=!timeout&&state.queue.some(item=>item.kind==="rollover")?interruptedExecutionReceipt(state):null;
     const executionStillVerified=()=>{
+      if(timeout) return timeoutJournalMatches(state,{scope,sourcePath:location.pathname,timeoutRecovery:timeout});
       if(!state.queue.some(item=>item.kind==="rollover")&&!execution) return true;
       if(!execution) return false;
       const notice=findConversationLimitNotice();
@@ -5364,8 +5429,8 @@
       });
     };
     if (!executionStillVerified()) return blockRollover(execution?"execution-source-unverified":"handoff-already-pending");
-    if (rolloverSourceBusy(findConversationLimitNotice())) return blockRollover("source-busy");
-    if (normalizeText(getComposerText())) return blockRollover("source-draft");
+    if (!timeout && rolloverSourceBusy(findConversationLimitNotice())) return blockRollover("source-busy");
+    if (!timeout && normalizeText(getComposerText())) return blockRollover("source-draft");
     state.rolloverBlock = "";
     state.rolloverNavigationAt=0;
     state.rolloverNavigationAttempts=0;
@@ -5375,9 +5440,9 @@
     const prior=await storageReadKey(rolloverJournalKey());
     if(state.storageFault || state.scopeKey!==scope || getScopeKeyForLocation()!==scope || state.abort || state.userStopped || state.rolloverId || state.rolloverJournal?.id) return false;
     const currentNotice=findConversationLimitNotice();
-    if(!currentNotice || rolloverSourceBusy(currentNotice) || normalizeText(getComposerText()) || !executionStillVerified()) return blockRollover("source-state-changed");
+    if((!timeout && (!currentNotice || rolloverSourceBusy(currentNotice) || normalizeText(getComposerText()))) || !executionStillVerified()) return blockRollover("source-state-changed");
     if(prior?.id) return blockRollover("transfer-already-pending");
-    const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now(), navigationIntent:true, cleanProjectRoute:true, binding:makeRolloverBinding(state,scope), ...(execution?{interruptedExecution:execution}:{}), ...(project==="standalone"?{standaloneConfirmed:true}:{})};
+    const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now(), navigationIntent:true, cleanProjectRoute:true, binding:makeRolloverBinding(state,scope), ...(timeout?{timeoutRecovery:timeout}:{}), ...(execution?{interruptedExecution:execution}:{}), ...(project==="standalone"?{standaloneConfirmed:true}:{})};
     state.rolloverId = id;
     if (!(await storageSet(state,scope))) return false;
     const persisted=await storageGet(scope);
@@ -5442,6 +5507,31 @@
     }
   }
 
+  async function retryTimeoutRollover() {
+    const scope=state.scopeKey,path=location.pathname;
+    if(state.running || state.runPromise || state.queueStartEditing || state.userStopped || state.storageFault
+      || state.rolloverId || state.rolloverJournal?.id || !timeoutRolloverReceipt(state,scope,path)) return;
+    state.queueStartEditing=true;
+    let acquired=false,prepared=false;
+    try {
+      await state.pendingPersist;
+      if(state.userStopped || state.storageFault || getScopeKeyForLocation()!==scope) return;
+      const lease=await acquireQueueLease(scope);
+      if(!lease.ok) return;
+      acquired=true;
+      const saved=await storageGet(scope);
+      if(!saved || getScopeKeyForLocation()!==scope || location.pathname!==path || state.userStopped) return;
+      applySavedQueueState(saved);
+      if(!timeoutRolloverReceipt(state,scope,path)) return;
+      state.pausedReason="error";state.lastFailureCode="response-timeout-rollover";
+      prepared=await prepareConversationRollover(scope,true);
+    } finally {
+      if(acquired) await releaseQueueLease(scope);
+      state.queueStartEditing=false;renderUi();
+      if(prepared&&!state.storageFault) navigateConversationRollover();
+    }
+  }
+
   function rolloverSourceBusy(notice) {
     // A native terminal length alert can coexist with stale work markers.
     // A real Stop, streaming or dictation signal still blocks navigation.
@@ -5453,9 +5543,9 @@
     const journal = state.rolloverJournal;
     if (!journal?.id || journal.id !== state.rolloverId || location.pathname !== journal.sourcePath) return;
     const notice = findConversationLimitNotice();
-    if (normalizeText(getComposerText())) return blockRollover("source-draft");
-    if (rolloverSourceBusy(notice)) return blockRollover("source-busy");
-    if (!notice) return blockRollover("notice-missing");
+    if (!journal.timeoutRecovery && normalizeText(getComposerText())) return blockRollover("source-draft");
+    if (!journal.timeoutRecovery && rolloverSourceBusy(notice)) return blockRollover("source-busy");
+    if (!journal.timeoutRecovery && !notice) return blockRollover("notice-missing");
     if (journal.cleanProjectRoute===true) {
       void navigateCleanRollover(journal);
       return;
@@ -5484,10 +5574,10 @@
       if (!validRolloverJournal(stored) || stored.id!==journal.id || !planRollover(source||{},journal.id,"draft-tab:"+state.tabId,stored))
         return blockRollover("source-plan-invalid");
       const notice=findConversationLimitNotice();
-      if (!notice || state.storageFault || state.userStopped || state.rolloverJournal?.id!==journal.id || state.scopeKey!==journal.scope
-        || getScopeKeyForLocation()!==journal.scope || location.pathname!==journal.sourcePath || normalizeText(getComposerText()) || rolloverSourceBusy(notice))
+      if ((!journal.timeoutRecovery && (!notice || normalizeText(getComposerText()) || rolloverSourceBusy(notice))) || state.storageFault || state.userStopped || state.rolloverJournal?.id!==journal.id || state.scopeKey!==journal.scope
+        || getScopeKeyForLocation()!==journal.scope || location.pathname!==journal.sourcePath)
         return blockRollover("source-state-changed");
-      if (!compatibleRolloverDraft(target,source)) {
+      if (journal.timeoutRecovery || !compatibleRolloverDraft(target,source)) {
         await openCleanRolloverTab(journal);
         return;
       }
@@ -5548,7 +5638,7 @@
       if (locks.some(lock=>lock.expiresAt<=Date.now()+1000)) return blockRollover("transfer-lock-expiring");
       plan.target.standaloneRolloverConfirmed=journal.project==="standalone"&&journal.standaloneConfirmed===true;
       plan.target.savedPath=location.pathname;
-      plan.target.rolloverDraft={...journal,createdAt:Date.now(),acceptedUserKey:""};
+      plan.target.rolloverDraft=plan.target.queue[0]?.kind==="rollover"?{...journal,createdAt:Date.now(),acceptedUserKey:""}:null;
       // One extension-storage write: transfer plus source update plus journal
       // completion. No website storage, network or duplicate active queue.
       await (firefoxApi||chromeApi).storage.local.set({
@@ -5730,8 +5820,8 @@
   // a button. A text-only native maximum-length warning is sufficient.
   function canRetryRolloverNavigation(value,notice,now=Date.now()) {
     const journal=value.rolloverJournal;
-    return Boolean(journal?.id && journal.id===value.rolloverId && notice
-      && (journal.cleanProjectRoute===true || notice.button)
+    return Boolean(journal?.id && journal.id===value.rolloverId && (notice || journal.timeoutRecovery)
+      && (journal.cleanProjectRoute===true || notice?.button)
       && (!value.rolloverNavigationAt || now-value.rolloverNavigationAt>=5000)
       && (value.rolloverNavigationAttempts||0)<3);
   }
@@ -5761,7 +5851,7 @@
     if(journal?.id) {
       if(!validRolloverJournal(journal)) return "";
       if(path===journal.sourcePath && scope===journal.scope && value.rolloverId===journal.id
-        && evidence.notice && hasUntransferredRolloverWork(value)) return "journal-source";
+        && (evidence.notice || journal.timeoutRecovery) && hasUntransferredRolloverWork(value)) return "journal-source";
       if(isVerifiedProjectDraft(path,journal.project) && isDraftScope(scope)) return "journal-draft";
       return "";
     }
@@ -5801,8 +5891,8 @@
     const mode=rolloverWatchdogMode(state,scope,path,{
       notice:Boolean(notice),
       sourceVerified:Boolean(projectFromConversationPath(path)||state.standaloneRolloverConfirmed&&isStandaloneConversationPath(path)),
-      busy:rolloverSourceBusy(notice),
-      draft:Boolean(normalizeText(getComposerText())),
+      busy:!state.rolloverJournal?.timeoutRecovery && rolloverSourceBusy(notice),
+      draft:!state.rolloverJournal?.timeoutRecovery && Boolean(normalizeText(getComposerText())),
       ready:document.readyState==="complete" && Boolean(getComposerInput())
     });
     const result=advanceRolloverWatchdog(state.rolloverWatchdog,mode,scope,path,state.rolloverJournal?.id);
@@ -5833,6 +5923,9 @@
     }
     if (isConversationScope(state.scopeKey) && !state.queue.length && !state.rolloverTransfer?.id && !state.rolloverJournal?.id && await recoverRolloverDraftAfterReload()) return;
     if (!state.rolloverJournal?.id) {
+      if(!state.rolloverId && timeoutRolloverReceipt(state,state.scopeKey,location.pathname)) {
+        await retryTimeoutRollover();return;
+      }
       // Also recover an idle/paused queue whose run never classified the
       // terminal warning (e.g. after reload or a hidden-tab interruption).
       const notice=state.queue.length?findConversationLimitNotice():null;
@@ -5979,7 +6072,7 @@
   }
 
   function safeFailureCode(value) {
-    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete|background-unavailable|runtime-disconnected|lease-storage-unavailable|lease-migration-wait|owned-by-another-tab|invalid-context|lease-lost|target-owned|lease-invalid-reply|lease-timeout|native-response-error|native-retry-exhausted|native-retry-click|reasoning-high-unavailable|scope-migration-wait|prepared-composer-wait|send-control-disabled|send-control-missing|handoff-unverified|handoff-text-mismatch|completion-save-failed|scope-acceptance-unverified|response-watchdog-blocked|response-watchdog-resend)$/.test(String(value || "")) ? String(value) : "";
+    return /^(?:extension-context-invalid|storage-unavailable|completion-timeout|composer-draft|composer-timeout|send-control-timeout|submission-uncertain|state-changed|queue-error|native-stop-visible|streaming|active-work|dictation-active|composer-unavailable|idle-control-missing|conversation-view-not-current|completion-control-missing|assistant-response-missing|conversation-turns-not-detected|response-monitor-active|assistant-progress-not-observed|conversation-length-limit|rollover-blocked|work-input-or-activity|work-turn-incomplete|background-unavailable|runtime-disconnected|lease-storage-unavailable|lease-migration-wait|owned-by-another-tab|invalid-context|lease-lost|target-owned|lease-invalid-reply|lease-timeout|native-response-error|native-retry-exhausted|native-retry-click|reasoning-high-unavailable|scope-migration-wait|prepared-composer-wait|send-control-disabled|send-control-missing|handoff-unverified|handoff-text-mismatch|completion-save-failed|scope-acceptance-unverified|response-watchdog-blocked|response-watchdog-resend|response-timeout-rollover)$/.test(String(value || "")) ? String(value) : "";
   }
 
   function classifyQueueError(error, reason, storageFault = false) {
@@ -6101,6 +6194,9 @@
           responseAttemptAgeMs:Math.max(0,Date.now()-(Number(state.queue[0]?.submission?.submittedAt)||Date.now())),
           watchdogStopPending:Boolean(state.queue[0]?.submission?.watchdogStopAt),
           watchdogResendPending:Boolean(state.queue[0]?.responseRetry),
+        hardTimeoutWaitAgeMs:state.queue[0]?.waitStartedAt?Math.max(0,Date.now()-state.queue[0].waitStartedAt):0,
+        hardTimeoutDue:Boolean(timeoutRolloverReceipt(state,state.scopeKey,location.pathname)),
+        hardTimeoutTransfer:Boolean(state.rolloverJournal?.timeoutRecovery),
           hasLease: Boolean(state.leaseToken),
           leaseFailure: state.leaseFailure ? normalizeLeaseFailure(state.leaseFailure) : "",
           lastLeaseAttempt:state.lastLeaseAttemptScope===state.scopeKey?state.lastLeaseAttempt:null,
@@ -6336,6 +6432,7 @@
     let streamObservation=null;
     while (Date.now() - start < timeoutMs) {
       throwIfAborted();
+      throwIfQueueHardTimeout();
       throwIfConversationLimit();
       if (manualPasteBlocksComposer()) throw new Error(manualAttachmentGuardMessage);
       if (normalizeText(getComposerText()) && !ownsPreparedComposer(preparedItem)) {
@@ -7221,6 +7318,7 @@
       if(runningLeaseExpired(state)) markLeaseInterrupted(state.leaseFailure||"lease-lost");
       if (state.abort || state.rolloverJournal?.id) return false;
       if (state.storageFault) throw new Error("Extension storage unavailable; queue paused");
+      throwIfQueueHardTimeout();
       throwIfConversationLimit();
 
       responseMonitorTick();
@@ -7272,8 +7370,7 @@
               throw new Error("Response watchdog: stream recovery requires manual review of the Start or Work prompt; queue preserved.");
           }
         } else streamObservation=null;
-        if(responseWatchdogDue(submission) && !streamRecoveryEligible(state.queue[0],stream))
-          throw new Error("Response watchdog: stream recovery identity or composer could not be verified");
+        throwIfQueueHardTimeout();
         reportQueueWait("native-response-error","after-send");
         await wait(650);
         continue;
@@ -7301,14 +7398,9 @@
         stableIdleTicks = 0;
       }
 
-      if(responseWatchdogDue(submission) || submission?.watchdogStopAt) {
-        const result=await handleResponseDeadline(submission);
-        if(result==="resend") return "resend";
-        if(result==="completion" && assistantProgressSeen && !reason) {
-          notifyResponseCompleted();return true;
-        }
-        if(result==="completion") throw new Error("Response watchdog: completion identity could not be verified");
-      } else {
+      // Hard deadline supersedes old-chat Stop/Retry.
+      throwIfQueueHardTimeout();
+      if(!responseWatchdogDue(submission) && !submission?.watchdogStopAt) {
         const missing=reason==="assistant-response-missing"?missingResponseRecoveryEvidence(submission):null;
         const recovery=missingResponseRecoveryDecision(missingObservation,missing,submission,Date.now());
         if(recovery==="reset") missingObservation=null;
@@ -7692,6 +7784,11 @@
   }
 
   async function sendOneAttempt(item) {
+    if(!item.waitStartedAt && !item.submission?.submittedAt && !item.responseRetry?.previousSubmission?.submittedAt) {
+      item.waitStartedAt=Date.now();
+      if(!(await storageSet(state))) throw new Error("Extension storage unavailable; queue deadline not saved");
+    }
+    throwIfQueueHardTimeout();
     throwIfConversationLimit();
     // A late genuine completion before preparation wins over a missing-
     // response retry. Never discard a draft or adopt an unrelated response.
@@ -8065,7 +8162,14 @@
         reportQueueStopped();
       }
     } catch (error) {
-      if (error instanceof ConversationLimitError) {
+      if(error instanceof QueueHardTimeoutError) {
+        failed=true;
+        state.pausedReason="error";state.lastFailureCode="response-timeout-rollover";
+        state.lastError="Queue hard timeout: opening a new conversation";
+        captureQueueDiagnostic("hard-timeout-rollover",state.lastFailureCode);
+        rolloverPrepared=await prepareConversationRollover(state.activeRunScope||runScope,true);
+        if(!rolloverPrepared) showToast("Timeout continuation blocked ["+(state.rolloverBlock||"state-changed")+"]. Queue preserved.",{duration:8000});
+      } else if (error instanceof ConversationLimitError) {
         failed = true;
         state.pausedReason = "error";
         state.lastFailureCode = "conversation-length-limit";
