@@ -1376,6 +1376,55 @@
     });
   }
 
+  // Source remains the durable owner until the destination commits the
+  // two-scope transfer. A tab-create acknowledgement is not a commit.
+  const ROLLOVER_DESTINATION_GRACE_MS=90000;
+  function recoverPendingRollover(message,sender) {
+    return withQueueLeaseMutation(async()=>{
+      const tabId=senderTabId(sender),origin=trustedChatOrigin(sender?.url||sender?.tab?.url||"");
+      if(tabId<0 || !origin || origin!==trustedChatOrigin(sender?.tab?.url||"")
+        || (sender.frameId!=null&&sender.frameId!==0) || !api.tabs?.get || typeof message.id!=="string") return {ok:false,reason:"invalid-context"};
+      let path;
+      try {path=new URL(sender.tab.url).pathname;if(new URL(sender.url||sender.tab.url).pathname!==path)return {ok:false,reason:"invalid-context"};} catch (_) {return {ok:false,reason:"invalid-context"};}
+      const route=/^\/g\/(g-p-[A-Za-z0-9_-]+)(?:\/[^/]+)?\/c\/([A-Za-z0-9_-]{8,})\/?$/.exec(path);
+      const standalone=/^\/c\/([A-Za-z0-9_-]{8,})\/?$/.exec(path);
+      if(!route&&!standalone) return {ok:false,reason:"source-project-unverified"};
+      const scope="conversation:"+(route?route[2]:standalone[1]),key="cqs_queue_sender_state_v5:"+encodeURIComponent(scope);
+      const source=await storageGet(key);
+      if(source?.rolloverTransfer?.id===message.id && !source.rolloverId) return {ok:true,status:"committed"};
+      if(!source || source.scopeKey!==scope || source.rolloverId!==message.id || source.pausedReason!=="error"
+        || !source.queue?.length || (standalone&&source.standaloneRolloverConfirmed!==true)) return {ok:false,reason:"source-plan-invalid"};
+      const prefix="cqs_rollover_tab_v1:",localKey=prefix+tabId;
+      // Journal moves and queue lease acquisition use the same background
+      // mutation chain. Never steal a journal while either scope is leased.
+      const all=await queueLeaseStorage.get(null);
+      const matches=Object.entries(all||{}).filter(([k,v])=>k.startsWith(prefix)&&v?.id===message.id&&v.scope===scope);
+      if(matches.length!==1) return {ok:false,reason:matches.length?"transfer-journal-conflict":"transfer-journal-missing"};
+      const [ownerKey,journal]=matches[0],owner=Number(ownerKey.slice(prefix.length));
+      if(!Number.isInteger(owner)||owner<0||journal.sourcePath!==path||journal.navigationIntent!==true
+        || journal.project!==(route?route[1]:"standalone")||!Number.isFinite(journal.createdAt)
+        || (standalone&&journal.standaloneConfirmed!==true)||!rolloverSourceHandoffAllowed(source,journal)
+        || (journal.binding&&(journal.binding.raw!==source.newConversationMessage||journal.binding.scope!==scope||journal.binding.autoStopEnabled!==(source.autoStopEnabled===true)))) return {ok:false,reason:"source-plan-invalid"};
+      if(ownerKey===localKey) return {ok:true,status:"reclaimed",journal};
+      if(all[localKey]?.id) return {ok:false,reason:"transfer-already-pending"};
+      if(Date.now()-journal.createdAt<ROLLOVER_DESTINATION_GRACE_MS) return {ok:true,status:"pending",tabId:owner};
+      const {leases}=await readQueueLeaseState();
+      if(leases[scope]||leases["draft-tab:"+owner]||leases["draft-tab:"+tabId]) return {ok:true,status:"pending",tabId:owner};
+      // Re-read the source/journal after asynchronous lock inspection.
+      // A destination that already committed is never replayed.
+      const current=await storageGet(key),currentJournal=await storageGet(ownerKey);
+      if(current?.rolloverTransfer?.id===message.id&&!current.rolloverId) return {ok:true,status:"committed"};
+      if(current?.rolloverId!==message.id||currentJournal?.id!==message.id||currentJournal.scope!==scope
+        || current.pausedReason!=="error"||!rolloverSourceHandoffAllowed(current,currentJournal)) return {ok:false,reason:"source-plan-invalid"};
+      // The old destination can have a user draft or be navigated away.
+      // Do not close, reload, or overwrite it. Revoke only its uncommitted
+      // journal; its next lease-protected validation will reject the old ID.
+      const reclaimed={...currentJournal,createdAt:Date.now(),fallbackAt:0,cleanProjectRoute:true,cleanTabAttempted:false};
+      await queueLeaseStorage.set({[localKey]:reclaimed,[ownerKey]:null});
+      return {ok:true,status:"reclaimed",journal:reclaimed};
+    });
+  }
+
   function queueLeaseReply(task) {
     return Promise.resolve(task).catch(() => ({ok:false,reason:"lease-storage-unavailable",retryAfterMs:3000}));
   }
@@ -1390,6 +1439,9 @@
     }
     if (message.type === "CQS_ROLLOVER_CLEAN_TAB") {
       return queueLeaseReply(openRolloverCleanTab(message,sender));
+    }
+    if (message.type === "CQS_ROLLOVER_RECOVER_PENDING") {
+      return queueLeaseReply(recoverPendingRollover(message,sender));
     }
     if (message.type === "CQS_QUEUE_LEASE_ACQUIRE") {
       return queueLeaseReply(acquireQueueLease(message, sender));
