@@ -32,13 +32,44 @@
   // Wake hint independent of throttled content timers; never send prompts
   // or renew a lease on behalf of a tab.
   const QUEUE_WAKE_ALARM="cqs-queue-health-wake";
-  async function wakeQueueTabs() {
+  const QUEUE_PROBE_KEY="cqs_queue_background_trace_v1:";
+  let queueProbeWrites=Promise.resolve();
+  // One persisted pending probe per tab, with bounded history. A later
+  // alarm can detect missing replies even after the MV3 worker restarts.
+  function appendQueueProbe(tabId,event) {
+    const storage=api.storage?.local;
+    if(!storage?.get || !storage?.set) return Promise.resolve();
+    const key=QUEUE_PROBE_KEY+tabId;
+    const run=queueProbeWrites.catch(()=>{}).then(async()=>{
+      const data=(await storage.get(key))?.[key]||{};
+      const events=Array.isArray(data.events)?data.events.slice(-179):[];
+      let pending=Number(data.pending)||0;
+      if(event.kind==="sent" || event.kind==="discarded" || event.kind==="loading") {
+        if(pending) events.push({kind:"no-reply-by-next-alarm",atMs:event.atMs,probeAtMs:pending,elapsedMs:Math.max(0,event.atMs-pending)});
+        pending=event.kind==="sent"?event.atMs:0;
+      } else if(event.probeAtMs===pending) pending=0;
+      events.push(event);
+      await storage.set({[key]:{schema:"cqs.queue.background-trace.v1",pending,events:events.slice(-180)}});
+    });
+    queueProbeWrites=run.catch(()=>{});
+    return queueProbeWrites;
+  }
+  async function wakeQueueTabs(scheduledAt=0) {
     if(!api.tabs?.query || !api.tabs?.sendMessage) return;
     let tabs;
     try {tabs=await api.tabs.query({url:["https://chatgpt.com/*","https://chat.openai.com/*"]});} catch (_) {return;}
     for(const tab of tabs||[]) {
-      if(!Number.isInteger(tab.id) || tab.id<0 || tab.discarded || tab.status==="loading") continue;
-      Promise.resolve().then(()=>api.tabs.sendMessage(tab.id,{type:"CQS_QUEUE_HEALTH_WAKE",sentAt:Date.now()})).catch(()=>{});
+      if(!Number.isInteger(tab.id) || tab.id<0) continue;
+      const at=Date.now(),kind=tab.discarded?"discarded":tab.status==="loading"?"loading":"sent";
+      await appendQueueProbe(tab.id,{kind,atMs:at,active:tab.active===true,alarmDelayMs:scheduledAt>0?Math.max(0,at-scheduledAt):null});
+      if(kind!=="sent") continue;
+      const id=tab.id;
+      Promise.resolve().then(()=>api.tabs.sendMessage(id,{type:"CQS_QUEUE_HEALTH_WAKE",sentAt:at})).then(reply=>{
+        const now=Date.now();
+        return appendQueueProbe(id,{kind:reply?.ok===true?"ack":"invalid-reply",atMs:now,probeAtMs:at,elapsedMs:Math.max(0,now-at),
+          queueActive:reply?.queueActive===true,focused:typeof reply?.focused==="boolean"?reply.focused:null,
+          hidden:typeof reply?.hidden==="boolean"?reply.hidden:null});
+      },()=>appendQueueProbe(id,{kind:"delivery-failed",atMs:Date.now(),probeAtMs:at,elapsedMs:Math.max(0,Date.now()-at)}));
     }
   }
   async function ensureQueueWakeAlarm() {
@@ -1402,6 +1433,9 @@
   try {
     api.tabs?.onRemoved?.addListener((tabId) => {
       releaseQueueLeasesForTab(tabId).catch(() => undefined);
+      // Diagnostics are per-tab, not an unbounded browser history.
+      const keys=[QUEUE_PROBE_KEY+tabId,"cqs_queue_focus_trace_v1:"+tabId,"cqs_queue_unfocused_entry_v1:"+tabId,"cqs_queue_unfocused_failure_v1:"+tabId];
+      queueProbeWrites=queueProbeWrites.catch(()=>{}).then(()=>api.storage?.local?.remove?.(keys)).catch(()=>{});
     });
   } catch (_) {}
 
@@ -1414,7 +1448,7 @@
   try {
     api.alarms?.onAlarm?.addListener((alarm) => {
       const name = String(alarm?.name || "");
-      if(name===QUEUE_WAKE_ALARM) {void wakeQueueTabs();return;}
+      if(name===QUEUE_WAKE_ALARM) {void wakeQueueTabs(Number(alarm.scheduledTime)||0);return;}
       if (!name.startsWith(SCHEDULE_ALARM_PREFIX)) return;
       const id = name.slice(SCHEDULE_ALARM_PREFIX.length);
       if (id) void scheduleStartup.then(()=>fireScheduledItem(id));

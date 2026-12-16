@@ -6068,6 +6068,7 @@
         groups
       };
       state.lastQueueDiagnostic = report;
+      preserveUnfocusedDiagnostic(report);
       // Dedicated extension storage only, no webpage localStorage fallback.
       try {
         const storage = (firefoxApi || chromeApi)?.storage?.local;
@@ -6079,6 +6080,7 @@
       // A DOM probe or invalidated context must not erase the reason for failure.
       const report = { schema: "cqs.queue.diagnostics.v1", capturedAt: new Date().toISOString(), trigger, reason: safeFailureCode(reason) || "queue-error", phase: phase || "unknown", partial: true, reasoningSelectionFailure:reasoningPreference.lastFailure, lastLeaseAttempt:state.lastLeaseAttemptScope===state.scopeKey?state.lastLeaseAttempt:null };
       state.lastQueueDiagnostic = report;
+      preserveUnfocusedDiagnostic(report);
       try { Promise.resolve((firefoxApi || chromeApi).storage.local.set({ [QUEUE_DIAGNOSTIC_KEY]: report, ...(state.tabId>=0?{[QUEUE_DIAGNOSTIC_KEY+":"+state.tabId]:report}:{}) })).catch(() => {}); } catch (_) {}
       console.warn("[CQS] diagnostic partial: " + report.reason);
       return report;
@@ -6089,8 +6091,19 @@
     try {
       if (!previous && (firefoxApi||chromeApi)?.storage?.local && state.tabId>=0) previous = (await (firefoxApi||chromeApi).storage.local.get(QUEUE_DIAGNOSTIC_KEY+":"+state.tabId))[QUEUE_DIAGNOSTIC_KEY+":"+state.tabId];
     } catch (_) {}
+    // Read saved evidence before manual capture can replace the ordinary
+    // previous snapshot. Independent background and focus logs stay intact.
+    await focusTraceWrites.catch(()=>{});
+    let focusTrace=null,backgroundTrace=null,unfocusedEntry=null,unfocusedFailure=null;
+    try {
+      if(state.tabId>=0) {
+        const keys=[FOCUS_TRACE_KEY,"cqs_queue_background_trace_v1:","cqs_queue_unfocused_entry_v1:","cqs_queue_unfocused_failure_v1:"].map(prefix=>prefix+state.tabId);
+        const saved=await (firefoxApi||chromeApi).storage.local.get(keys);
+        [focusTrace,backgroundTrace,unfocusedEntry,unfocusedFailure]=keys.map(key=>saved?.[key]||null);
+      }
+    } catch (_) {}
     const current = captureQueueDiagnostic("manual", state.queueWaitReason || getConversationWaitReason(), state.queueWaitPhase);
-    const blob = new Blob([JSON.stringify({ previous: previous || null, current }, null, 2)], { type: "application/json" });
+    const blob = new Blob([JSON.stringify({ previous: previous || null, current, focusTrace,backgroundTrace,unfocusedEntry,unfocusedFailure }, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -8062,6 +8075,70 @@
     }
   }
 
+  // Separate persistent focus journal. No prompt, conversation URL, DOM
+  // text, receipt ID, lease token, or credentials are recorded here.
+  const FOCUS_TRACE_KEY="cqs_queue_focus_trace_v1:";
+  let focusTraceWrites=Promise.resolve();
+  let focusTraceLastTick=0,focusTraceLastWrite=0,focusTraceLastSignature="",focusTraceUnfocused=false;
+  function appendFocusTrace(event) {
+    const storage=(firefoxApi||chromeApi)?.storage?.local,tabId=state.tabId;
+    if(!storage?.get || !storage?.set || !Number.isInteger(tabId) || tabId<0) return;
+    const key=FOCUS_TRACE_KEY+tabId;
+    focusTraceWrites=focusTraceWrites.catch(()=>{}).then(async()=>{
+      const old=(await storage.get(key))?.[key]||{};
+      const events=(Array.isArray(old.events)?old.events:[]).concat(event).sort((a,b)=>a.atMs-b.atMs).slice(-240);
+      const lastUnfocused=event.unfocused?event:old.lastUnfocused||null;
+      const lastGap=event.tickGapMs>=20000?event:old.lastGap||null;
+      await storage.set({[key]:{schema:"cqs.queue.focus-trace.v1",events,lastUnfocused,lastGap}});
+    }).catch(()=>{});
+  }
+  function preserveUnfocusedDiagnostic(report) {
+    if(report.trigger==="manual" || state.tabId<0 || !state.queue.length && !state.rolloverJournal?.id) return;
+    const entry=report.trigger==="focus-lost";
+    if(!entry && document.visibilityState!=="hidden" && document.hasFocus()) return;
+    const storage=(firefoxApi||chromeApi)?.storage?.local;
+    if(!storage?.set) return;
+    const key=(entry?"cqs_queue_unfocused_entry_v1:":"cqs_queue_unfocused_failure_v1:")+state.tabId;
+    focusTraceWrites=focusTraceWrites.catch(()=>{}).then(()=>storage.set({[key]:report})).catch(()=>{});
+  }
+  function focusTraceSnapshot(event,now,gap,unfocused) {
+    const head=state.queue[0],monitor=state.responseMonitor;
+    const sample={atMs:now,event,unfocused,visibility:document.visibilityState,focused:document.hasFocus(),tickGapMs:gap,
+      queueCount:state.queue.length,running:state.running,pausedReason:effectiveQueuePause(state),failureCode:safeFailureCode(state.lastFailureCode),
+      waitReason:safeFailureCode(state.queueWaitReason),waitPhase:state.queueWaitPhase,waitMs:state.queueWaitSince?Math.max(0,now-state.queueWaitSince):0,
+      runStage:state.runStage,headStatus:head?.status||"",headKind:head?.kind||"",bootstrapPhase:head?.bootstrapPhase||"",
+      acceptedReceipt:Boolean(head?.submission?.acceptedUserKey),responseAgeMs:head?.submission?.submittedAt?Math.max(0,now-head.submission.submittedAt):null,
+      leaseValid:Boolean(state.leaseToken && state.leaseExpiresAt>now),leaseRemainingMs:Math.max(0,state.leaseExpiresAt-now),
+      leaseFailure:safeFailureCode(state.leaseFailure),leaseInterrupted:state.leaseInterrupted,userStopped:state.userStopped,
+      autoRunArmed:state.autoRunArmed,runPromise:Boolean(state.runPromise),healthBusy:queueHealthBusy,
+      monitorActive:monitor.active,monitorPending:monitor.pendingUser,alarmAgeMs:queueHealth.lastAlarmAt?Math.max(0,now-queueHealth.lastAlarmAt):null};
+    try {Object.assign(sample,{currentView:isConversationViewCurrent(),tailGap:Boolean(getConversationTailGap()),
+      nativeStop:Boolean(getNativeStopButton()),streaming:Boolean(getStreamingIndicator()),activeWork:Boolean(getActiveWorkIndicator()),
+      completion:Boolean(getAssistantCompletionControl()),draftPresent:Boolean(normalizeText(getComposerText())),
+      sendReady:Boolean(getSendButton(true)),reasoning:reasoningEffortStatus(),reasoningStage:reasoningPreference.stage});}
+    catch (_) {sample.domProbeFailed=true;}
+    return sample;
+  }
+  function recordQueueFocusTrace(event="tick",now=Date.now()) {
+    const unfocused=event==="blur" || event==="pagehide" || event==="freeze" || document.visibilityState==="hidden" || !document.hasFocus();
+    const gap=focusTraceLastTick?Math.max(0,now-focusTraceLastTick):0;
+    // Only independent periodic ticks update the clock: a focus event
+    // must report the gap since the last actual timer callback.
+    if(event==="tick") focusTraceLastTick=now;
+    const active=state.initialized && (state.queue.length>0 || Boolean(state.rolloverJournal?.id) || state.running);
+    const entering=active && unfocused && !focusTraceUnfocused;
+    const leaving=focusTraceUnfocused && !unfocused;
+    if(!active && !leaving && !focusTraceUnfocused) return;
+    if(!unfocused && !leaving && event==="tick" && gap<20000) return;
+    const sample=focusTraceSnapshot(entering?"focus-lost":leaving?"focus-regained":event,now,gap,unfocused);
+    const signature=JSON.stringify([sample.running,sample.pausedReason,sample.failureCode,sample.waitReason,sample.headStatus,sample.runStage,sample.leaseValid,sample.currentView,sample.tailGap,sample.nativeStop,sample.reasoning]);
+    const changed=signature!==focusTraceLastSignature;
+    if(event==="tick" && !entering && !leaving && gap<20000 && now-focusTraceLastWrite<30000 && (!changed || now-focusTraceLastWrite<5000)) return;
+    focusTraceLastSignature=signature;focusTraceLastWrite=now;focusTraceUnfocused=unfocused;
+    appendFocusTrace(sample);
+    if(entering) captureQueueDiagnostic("focus-lost",state.queueWaitReason,state.queueWaitPhase);
+  }
+
   let reasoningPauseRetry=null;
   async function retryUnsentReasoningPause() {
     const scope=state.scopeKey,path=location.pathname,head=state.queue[0];
@@ -8125,8 +8202,9 @@
     runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if(message?.type==="CQS_QUEUE_HEALTH_WAKE") {
         void runQueueHealthWake(Number(message.sentAt)||0).catch(error=>console.warn("[CQS] health wake:",classifyQueueError(error,state.queueWaitPhase,state.storageFault)));
-        if(firefoxApi && !isChromiumBuild) return Promise.resolve({ok:true});
-        sendResponse({ok:true});return false;
+        const reply={ok:true,queueActive:Boolean(state.queue.length||state.rolloverJournal?.id||state.running),focused:document.hasFocus(),hidden:document.visibilityState==="hidden"};
+        if(firefoxApi && !isChromiumBuild) return Promise.resolve(reply);
+        sendResponse(reply);return false;
       }
       if (!message || message.type !== "CQS_SCHEDULE_FIRE") return undefined;
       const task = sendScheduledText(message).finally(() => {
@@ -8240,6 +8318,12 @@
       renderUi();
     };
     setInterval(()=>{void runQueueHealthWake().catch(error=>console.warn("[CQS] health tick:",classifyQueueError(error,state.queueWaitPhase,state.storageFault)));},5000);
+    // Independent logging even if a recovery promise stalls. Focus
+    // events append to the log; they never erase the last unfocused sample.
+    setInterval(()=>recordQueueFocusTrace(),5000);
+    for(const event of ["blur","focus","pagehide","pageshow"]) window.addEventListener(event,()=>recordQueueFocusTrace(event));
+    for(const event of ["visibilitychange","freeze","resume"]) document.addEventListener(event,()=>recordQueueFocusTrace(event));
+    recordQueueFocusTrace("init");
     document.addEventListener("visibilitychange", queueHealthVisibilityChanged);
     document.addEventListener("visibilitychange", checkOnWake);
     window.addEventListener("focus", checkOnWake);

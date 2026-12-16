@@ -201,6 +201,44 @@ async function runChecks(read, URLCtor = URL) {
     check("subsequent valid retry preserves Unlimited",await retryFn()&&state.queue[1].repeatRemaining==="unlimited"&&acquires===releases);
     check("background diagnostics retain hidden snapshot",content.includes("backgroundHealth:{...queueHealth")&&content.includes("lastHiddenSampleAgeMs"));
   }
+  {
+    const src=extract(content,"  const FOCUS_TRACE_KEY=","  let reasoningPauseRetry=null;");
+    const storageData={};
+    const storage={get:async k=>({[k]:storageData[k]}),set:async values=>Object.assign(storageData,values)};
+    const state={tabId:7,initialized:true,queue:[{status:"awaiting-response",submission:{acceptedUserKey:"PRIVATE",submittedAt:10}}],running:true,leaseToken:"SECRET",leaseExpiresAt:1000000,responseMonitor:{active:true,pendingUser:true},queueWaitReason:"native-stop-visible",queueWaitSince:1000};
+    let focused=true,visible="visible",captures=0;
+    const document={get visibilityState(){return visible;},hasFocus:()=>focused};
+    const ctx={state,document,firefoxApi:{storage:{local:storage}},chromeApi:null,effectiveQueuePause:v=>v.pausedReason||"",safeFailureCode:v=>v||"",queueHealthBusy:false,queueHealth:{lastAlarmAt:0},
+      isConversationViewCurrent:()=>true,getConversationTailGap:()=>null,getNativeStopButton:()=>({}),getStreamingIndicator:()=>null,getActiveWorkIndicator:()=>null,getAssistantCompletionControl:()=>null,normalizeText:v=>v,getComposerText:()=>"",getSendButton:()=>null,reasoningEffortStatus:()=>"high",reasoningPreference:{stage:"idle"},captureQueueDiagnostic:()=>{captures++;}};
+    const f=new Function(...Object.keys(ctx),src+";return {recordQueueFocusTrace,preserveUnfocusedDiagnostic,flush:()=>focusTraceWrites};")(...Object.values(ctx));
+    f.recordQueueFocusTrace("tick",1000);focused=false;f.recordQueueFocusTrace("blur",1100);await f.flush();
+    const key="cqs_queue_focus_trace_v1:7";
+    check("blur while visible logs focus loss immediately",storageData[key].events[0].event==="focus-lost"&&captures===1);
+    visible="hidden";f.recordQueueFocusTrace("visibilitychange",1200);f.recordQueueFocusTrace("tick",6000);f.recordQueueFocusTrace("tick",11000);await f.flush();
+    check("unchanged hidden ticks rate limited",storageData[key].events.length===2);
+    state.queueWaitReason="conversation-view-not-current";f.recordQueueFocusTrace("tick",16000);await f.flush();
+    check("hidden state change saved before focus",storageData[key].lastUnfocused.waitReason==="conversation-view-not-current");
+    focused=true;visible="visible";f.recordQueueFocusTrace("focus",76000);await f.flush();
+    check("focus records timer gap without replacing last unfocused",storageData[key].lastGap.tickGapMs===60000&&storageData[key].lastUnfocused.atMs===16000&&storageData[key].events.at(-1).event==="focus-regained");
+    check("compact trace does not leak prompt receipt or lease token",!JSON.stringify(storageData[key]).includes("PRIVATE")&&!JSON.stringify(storageData[key]).includes("SECRET"));
+    f.preserveUnfocusedDiagnostic({trigger:"focus-lost",reason:"entry"});focused=false;f.preserveUnfocusedDiagnostic({trigger:"queue-error",reason:"failure"});focused=true;f.preserveUnfocusedDiagnostic({trigger:"manual",reason:"new"});await f.flush();
+    check("manual export cannot replace preserved hidden failure or entry",storageData["cqs_queue_unfocused_entry_v1:7"].reason==="entry"&&storageData["cqs_queue_unfocused_failure_v1:7"].reason==="failure");
+    for(let i=0;i<250;i++)f.recordQueueFocusTrace("blur",80000+i);await f.flush();
+    check("focus journal bounded to 240 entries",storageData[key].events.length===240);
+    const bgsrc=extract(bg,"  const QUEUE_WAKE_ALARM=","  const SCHEDULE_STORAGE_KEY");
+    const bf=new Function("api",bgsrc+";return {appendQueueProbe,flush:()=>queueProbeWrites};")({storage:{local:storage}});
+    await bf.appendQueueProbe(7,{kind:"sent",atMs:1000});
+    await bf.appendQueueProbe(7,{kind:"sent",atMs:61000});
+    const bk="cqs_queue_background_trace_v1:7";
+    check("background records missing reply independently of page",storageData[bk].events.some(e=>e.kind==="no-reply-by-next-alarm"&&e.elapsedMs===60000));
+    await bf.appendQueueProbe(7,{kind:"ack",atMs:62000,probeAtMs:1000});
+    check("late previous ack cannot clear newer pending probe",storageData[bk].pending===61000);
+    await bf.appendQueueProbe(7,{kind:"ack",atMs:62001,probeAtMs:61000});
+    check("current ack clears matching pending probe",storageData[bk].pending===0);
+    await bf.appendQueueProbe(7,{kind:"sent",atMs:70000});await bf.appendQueueProbe(7,{kind:"discarded",atMs:130000});
+    check("discarded tab recorded without delivery",storageData[bk].pending===0&&storageData[bk].events.at(-1).kind==="discarded");
+    check("diagnostic export retains all separate trace fields",content.includes("previous: previous || null, current, focusTrace,backgroundTrace,unfocusedEntry,unfocusedFailure"));
+  }
   const chromeChunks=new Function(extract(bg,"  function* archiveChunkMessages(","  function registerArchiveDownloadPort(")+";return archiveChunkMessages;")();
   const binary=Uint8Array.from({length:150123},(_,i)=>i%256).buffer;
   const jsonChunks=JSON.parse(JSON.stringify([...chromeChunks(binary,0,true)]));
