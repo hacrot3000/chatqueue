@@ -5552,14 +5552,16 @@
   function navigateConversationRollover() {
     const journal = state.rolloverJournal;
     if (!journal?.id || journal.id !== state.rolloverId || location.pathname !== journal.sourcePath) return;
-    const notice = findConversationLimitNotice();
-    if (!journal.timeoutRecovery && normalizeText(getComposerText())) return blockRollover("source-draft");
-    if (!journal.timeoutRecovery && rolloverSourceBusy(notice)) return blockRollover("source-busy");
-    if (!journal.timeoutRecovery && !notice) return blockRollover("notice-missing");
+    // A persisted clean-route journal already authorized this transfer.
+    // The old warning can disappear after reload or manual interaction.
     if (journal.cleanProjectRoute===true) {
       void navigateCleanRollover(journal);
       return;
     }
+    const notice = findConversationLimitNotice();
+    if (!journal.timeoutRecovery && normalizeText(getComposerText())) return blockRollover("source-draft");
+    if (!journal.timeoutRecovery && rolloverSourceBusy(notice)) return blockRollover("source-busy");
+    if (!journal.timeoutRecovery && !notice) return blockRollover("notice-missing");
     if (notice.button) {
       if (state.rolloverNavigationAttempts>=3) return blockRollover("navigation-not-confirmed");
       state.rolloverNavigationAttempts=(state.rolloverNavigationAttempts||0)+1;
@@ -5584,10 +5586,10 @@
       if (!validRolloverJournal(stored) || stored.id!==journal.id || !planRollover(source||{},journal.id,"draft-tab:"+state.tabId,stored))
         return blockRollover("source-plan-invalid");
       const notice=findConversationLimitNotice();
-      if ((!journal.timeoutRecovery && (!notice || normalizeText(getComposerText()) || rolloverSourceBusy(notice))) || state.storageFault || state.userStopped || state.rolloverJournal?.id!==journal.id || state.scopeKey!==journal.scope
+      if (state.storageFault || state.userStopped || state.rolloverJournal?.id!==journal.id || state.scopeKey!==journal.scope
         || getScopeKeyForLocation()!==journal.scope || location.pathname!==journal.sourcePath)
         return blockRollover("source-state-changed");
-      if (journal.timeoutRecovery || !compatibleRolloverDraft(target,source)) {
+      if (journal.timeoutRecovery || !compatibleRolloverDraft(target,source) || !notice || normalizeText(getComposerText()) || rolloverSourceBusy(notice)) {
         if(await openCleanRolloverTab(journal)) return;
         // A browser/container may reject tabs.create. The same verified
         // route remains safe when there is no local draft to overwrite.
@@ -5616,8 +5618,10 @@
     state.rolloverJournal=null;
     state.rolloverBlock="";
     state.autoRunArmed=false;
-    state.userStopped=true;
-    showToast("Continuation opened in a clean tab; existing queue preserved.",{duration:8000});
+    // A successful tab creation is not a committed transfer. The source
+    // rolloverId blocks sending; do not masquerade as a manual Stop.
+    if(state.scopeKey!==journal.scope && state.queue.length) state.userStopped=true;
+    showToast("Continuation tab opened; waiting for queue transfer confirmation.",{duration:8000});
     return true;
   }
 
@@ -5833,7 +5837,7 @@
   // a button. A text-only native maximum-length warning is sufficient.
   function canRetryRolloverNavigation(value,notice,now=Date.now()) {
     const journal=value.rolloverJournal;
-    return Boolean(journal?.id && journal.id===value.rolloverId && (notice || journal.timeoutRecovery)
+    return Boolean(journal?.id && journal.id===value.rolloverId && (notice || journal.timeoutRecovery || journal.cleanProjectRoute===true)
       && (journal.cleanProjectRoute===true || notice?.button)
       && (!value.rolloverNavigationAt || now-value.rolloverNavigationAt>=5000)
       && (value.rolloverNavigationAttempts||0)<3);
@@ -5864,7 +5868,7 @@
     if(journal?.id) {
       if(!validRolloverJournal(journal)) return "";
       if(path===journal.sourcePath && scope===journal.scope && value.rolloverId===journal.id
-        && (evidence.notice || journal.timeoutRecovery) && hasUntransferredRolloverWork(value)) return "journal-source";
+        && (evidence.notice || journal.timeoutRecovery || journal.cleanProjectRoute===true) && hasUntransferredRolloverWork(value)) return "journal-source";
       if(isVerifiedProjectDraft(path,journal.project) && isDraftScope(scope)) return "journal-draft";
       return "";
     }
@@ -5904,9 +5908,9 @@
     const mode=rolloverWatchdogMode(state,scope,path,{
       notice:Boolean(notice),
       sourceVerified:Boolean(projectFromConversationPath(path)||state.standaloneRolloverConfirmed&&isStandaloneConversationPath(path)),
-      busy:!state.rolloverJournal?.timeoutRecovery && rolloverSourceBusy(notice),
-      draft:!state.rolloverJournal?.timeoutRecovery && Boolean(normalizeText(getComposerText())),
-      ready:Boolean(state.rolloverJournal?.timeoutRecovery) || (document.readyState==="complete" && Boolean(getComposerInput()))
+      busy:!state.rolloverJournal?.timeoutRecovery && !state.rolloverJournal?.cleanProjectRoute && rolloverSourceBusy(notice),
+      draft:!state.rolloverJournal?.timeoutRecovery && !state.rolloverJournal?.cleanProjectRoute && Boolean(normalizeText(getComposerText())),
+      ready:Boolean(state.rolloverJournal?.timeoutRecovery || state.rolloverJournal?.cleanProjectRoute) || (document.readyState==="complete" && Boolean(getComposerInput()))
     });
     const result=advanceRolloverWatchdog(state.rolloverWatchdog,mode,scope,path,state.rolloverJournal?.id);
     state.rolloverWatchdog=result.record;
@@ -5920,6 +5924,32 @@
     renderUi();
   }
 
+  let sourceRolloverProbeAt=0;
+  let sourceRolloverStatus="";
+  async function recoverPendingSourceRollover(now=Date.now()) {
+    const id=state.rolloverId,scope=state.scopeKey,path=location.pathname;
+    if(!id || state.rolloverJournal?.id || !isConversationScope(scope) || state.scopeKey!==getScopeKeyForLocation()
+      || state.userStopped || state.storageFault || state.pausedReason!=="error" || now<sourceRolloverProbeAt) return false;
+    sourceRolloverProbeAt=now+15000;
+    state.rolloverRecovering=true;
+    try {
+      const result=await sendExtensionMessage({type:"CQS_ROLLOVER_RECOVER_PENDING",id});
+      if(state.scopeKey!==scope || getScopeKeyForLocation()!==scope || location.pathname!==path || state.rolloverId!==id || state.userStopped || state.storageFault) return false;
+      sourceRolloverStatus=result?.ok?String(result.status||""):String(result?.reason||"background-unavailable");
+      if(result?.ok && result.status==="committed") {
+        const saved=await storageGet(scope);
+        if(saved?.rolloverTransfer?.id===id && !saved.rolloverId && state.scopeKey===scope && getScopeKeyForLocation()===scope && state.rolloverId===id) {
+          applySavedQueueState(saved);state.rolloverBlock="";markManagerDirty();
+        }
+      } else if(result?.ok && result.status==="reclaimed" && validRolloverJournal(result.journal)
+        && result.journal.id===id && result.journal.scope===scope && result.journal.sourcePath===path) {
+        state.rolloverJournal=result.journal;state.rolloverBlock="";
+        state.rolloverNavigationAt=0;state.rolloverNavigationAttempts=0;
+      }
+      return true;
+    } finally {state.rolloverRecovering=false;renderUi();}
+  }
+
   async function checkRolloverRecovery() {
     if (!state.initialized || state.scopeSwitching || state.running || state.runPromise || state.queueStartEditing || state.scheduledSendActive || state.rolloverRecovering || state.storageFault || state.userStopped) {
       // In-flight operations can outlast a tick; preserve their deadline,
@@ -5929,6 +5959,9 @@
     }
     if (state.scopeKey !== getScopeKeyForLocation()) {state.rolloverWatchdog=null;return;}
     tickRolloverWatchdog();
+    if(state.rolloverId && !state.rolloverJournal?.id && isConversationScope(state.scopeKey)) {
+      await recoverPendingSourceRollover();return;
+    }
     // Run this before handoff review or any paused-response retry. No
     // completed/visible response or retry button in the old chat is needed.
     if (!state.rolloverJournal?.id && !state.rolloverId && timeoutRolloverReceipt(state,state.scopeKey,location.pathname)) {
@@ -6212,6 +6245,7 @@
         hardTimeoutWaitAgeMs:state.queue[0]?.waitStartedAt?Math.max(0,Date.now()-state.queue[0].waitStartedAt):0,
         hardTimeoutDue:Boolean(timeoutRolloverReceipt(state,state.scopeKey,location.pathname)),
         hardTimeoutTransfer:Boolean(state.rolloverJournal?.timeoutRecovery),
+        sourceRolloverStatus,
           hasLease: Boolean(state.leaseToken),
           leaseFailure: state.leaseFailure ? normalizeLeaseFailure(state.leaseFailure) : "",
           lastLeaseAttempt:state.lastLeaseAttemptScope===state.scopeKey?state.lastLeaseAttempt:null,
