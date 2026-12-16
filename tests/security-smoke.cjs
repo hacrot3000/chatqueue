@@ -133,6 +133,68 @@ async function runChecks(read, URLCtor = URL) {
   }
 
   {
+    // connectionlimit.json: source stopped after tab creation, not commit.
+    const scope="conversation:abcdefgh",path="/g/g-p-test/c/abcdefgh",origin="https://chatgpt.com",id="tx";
+    const sourceKey="cqs_queue_sender_state_v5:"+encodeURIComponent(scope),localKey="cqs_rollover_tab_v1:1",destKey="cqs_rollover_tab_v1:2";
+    const head={id:"row",status:"pending",text:"tiếp",repeatRemaining:"unlimited",waitStartedAt:1000};
+    const source={scopeKey:scope,rolloverId:id,pausedReason:"error",failureCode:"response-timeout-rollover",newConversationMessage:"Start",autoStopEnabled:true,queue:[head]};
+    const journal={id,scope,sourcePath:path,project:"g-p-test",createdAt:1801000,navigationIntent:true,cleanProjectRoute:true,cleanTabAttempted:true,
+      binding:{scope,raw:"Start",autoStopEnabled:true,text:"Start"},timeoutRecovery:{id:head.id,scope,path,since:1000}};
+    let now=1801000,leases={},writes=0,stored={[sourceKey]:source,[destKey]:journal};
+    const sender={url:origin+path,tab:{id:1,url:origin+path},frameId:0};
+    const env={Date:{now:()=>now},URL:class {constructor(u){this.pathname=String(u).slice(origin.length);}},
+      withQueueLeaseMutation:fn=>fn(),senderTabId:s=>s.tab.id,trustedChatOrigin:u=>String(u).startsWith(origin+"/")?origin:"",
+      api:{tabs:{get:async()=>({id:2})}},storageGet:async k=>stored[k],
+      queueLeaseStorage:{get:async()=>({...stored}),set:async changes=>{writes++;Object.assign(stored,changes);}},
+      readQueueLeaseState:async()=>({leases})};
+    const helpers=extract(bg,"  function interruptedExecutionReceipt(","  function openRolloverCleanTab(");
+    const bgSrc=extract(bg,"  const ROLLOVER_DESTINATION_GRACE_MS=","  function queueLeaseReply(");
+    const recover=new Function(...Object.keys(env),helpers+bgSrc+";return recoverPendingRollover;")(...Object.values(env));
+    const call=(s=sender,tx=id)=>recover({id:tx},s);
+    check("new destination remains pending",(await call()).status==="pending"&&writes===0);
+    now+=89999;check("full destination grace period",(await call()).status==="pending"&&writes===0);
+    now++;leases[scope]={tabId:2};check("source lease protects atomic transfer",(await call()).status==="pending"&&writes===0);leases={};
+    leases["draft-tab:2"]={tabId:2};check("destination lease protects transfer",(await call()).status==="pending"&&writes===0);leases={};
+    const other=origin+"/g/g-p-other/c/abcdefgh";
+    check("wrong route rejected",!(await call({...sender,url:other,tab:{...sender.tab,url:other}})).ok&&writes===0);
+    check("wrong transaction rejected",!(await call(sender,"foreign")).ok&&writes===0);
+    stored[localKey]={...journal};check("duplicate journal conflict fails closed",!(await call()).ok&&writes===0);delete stored[localKey];
+    const reclaimed=await call();
+    check("stalled destination journal moves atomically back",(reclaimed.status==="reclaimed")&&stored[destKey]===null&&stored[localKey].id===id&&!stored[localKey].cleanTabAttempted&&writes===1);
+    check("recovery never mutates queue or repeats",stored[sourceKey]===source&&source.queue[0]===head&&head.repeatRemaining==="unlimited");
+    check("local journal recovery idempotent",(await call()).status==="reclaimed"&&writes===1);
+    stored={[sourceKey]:{...source,rolloverId:"",rolloverTransfer:{id}}};
+    check("committed destination never replays",(await call()).status==="committed"&&writes===1);
+    stored={[sourceKey]:source};leases[scope]={tabId:1};
+    check("missing journal cannot be recreated under live lease",(await call()).status==="pending"&&writes===1);leases={};
+    check("crash gap recovers expired journal",(await call()).status==="reclaimed"&&stored[localKey].timeoutRecovery.since===1000&&writes===2);
+    stored={[sourceKey]:{...source,pausedReason:"stopped"}};
+    check("manual Stop suppresses recovery",!(await call()).ok&&writes===2);
+    stored={[sourceKey]:{...source,pausedReason:"condition-met"}};
+    check("Auto Stop suppresses recovery",!(await call()).ok&&writes===2);
+    stored={[sourceKey]:{...source,failureCode:"queue-error"}};
+    check("unrelated failure cannot create journal",!(await call()).ok&&writes===2);
+    stored={[sourceKey]:{...source,failureCode:"conversation-length-limit",queue:[{...head,waitStartedAt:0}]}};
+    check("durable length-limit failure restores journal",(await call()).status==="reclaimed"&&!stored[localKey].timeoutRecovery&&writes===3);
+    const state={scopeKey:scope,rolloverId:id,pausedReason:"error",queue:[head],rolloverJournal:journal};
+    let response={ok:true,tabId:2},calls=0,dirty=0;
+    const ce={state,Date:{now:()=>now},location:{pathname:path},isConversationScope:s=>s.startsWith("conversation:"),getScopeKeyForLocation:()=>scope,
+      sendExtensionMessage:async()=>{calls++;return response;},showToast:()=>{},blockRollover:()=>false,renderUi:()=>{},markManagerDirty:()=>dirty++,
+      validRolloverJournal:j=>j?.id===id,storageGet:async()=>({...source,rolloverId:"",rolloverTransfer:{id},queue:[]}),applySavedQueueState:v=>Object.assign(state,v)};
+    const cleanSrc=extract(content,"  async function openCleanRolloverTab(","  async function recoverConversationRollover(");
+    const sourceSrc=extract(content,"  let sourceRolloverProbeAt=0;","  async function checkRolloverRecovery(");
+    const cf=new Function(...Object.keys(ce),cleanSrc+sourceSrc+";return {openCleanRolloverTab,recoverPendingSourceRollover};")(...Object.values(ce));
+    check("tab ACK never fakes manual Stop",await cf.openCleanRolloverTab({...journal,cleanTabAttempted:false})&&state.rolloverId===id&&!state.userStopped&&!state.rolloverJournal&&calls===1);
+    response={ok:true,status:"pending"};
+    check("source polls without sending",await cf.recoverPendingSourceRollover()&&state.rolloverId===id&&calls===2);
+    check("source probe rate limited",!await cf.recoverPendingSourceRollover()&&calls===2);
+    now+=15000;response={ok:true,status:"reclaimed",journal:{...journal,cleanTabAttempted:false}};
+    check("reclaimed journal restores navigation",await cf.recoverPendingSourceRollover()&&state.rolloverJournal.id===id&&state.rolloverNavigationAttempts===0);
+    state.rolloverJournal=null;now+=15000;response={ok:true,status:"committed"};
+    check("source syncs commit without another chat",await cf.recoverPendingSourceRollover()&&!state.rolloverId&&state.rolloverTransfer.id===id&&state.queue.length===0&&dirty===1);
+    check("revoked destination checked before recovery",content.includes("liveJournal?.id!==observedJournal.id"));
+  }
+  {
     // time2.json: old timeout staged a resend that then paused before-send.
     // timeout.json: Stop still visible; no terminal DOM state required.
     const src=extract(content,"  const HARD_QUEUE_TIMEOUT_MS=","  function interruptedExecutionSourceVerified(")
@@ -184,7 +246,7 @@ async function runChecks(read, URLCtor = URL) {
     const response=extract(content,"  async function waitForResponseFinished(","  async function sendScheduledText(");
     check("both before-send and after-send enforce hard deadline",wait.includes("throwIfQueueHardTimeout();")&&response.includes("throwIfQueueHardTimeout();"));
     check("expired response never calls same-chat resend or Stop handler",!response.includes("await handleResponseDeadline(")&&!response.includes("await stageResponseResend("));
-    check("timeout journal bypasses source DOM and opens clean background tab",content.includes("if (journal.timeoutRecovery || !compatibleRolloverDraft(target,source))")&&bg.includes("active:!journal.timeoutRecovery"));
+    check("timeout journal bypasses source DOM and opens clean background tab",content.includes("if (journal.timeoutRecovery || !compatibleRolloverDraft(target,source) || !notice")&&bg.includes("active:!journal.timeoutRecovery"));
     check("paused expired watchdog retries use same rollover transaction",content.includes("await retryTimeoutRollover();return;")&&content.includes("prepareConversationRollover(scope,true)"));
     const serialized=new Function("state","location","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function serializeQueueState(","  function storageSet(")+";return serializeQueueState;")({}, {pathname:path},v=>v||"",env.normalizeRepeatRemaining)(before,scope);
     const restored={};
@@ -924,7 +986,7 @@ async function runChecks(read, URLCtor = URL) {
     const value={scopeKey:scope,rolloverId:"test",rolloverJournal:journal,rolloverNavigationAt:0,rolloverNavigationAttempts:0,pausedReason:"error",newConversationMessage:"Start",queue:[{id:"q",text:"tiếp",status:"waiting",repeatRemaining:"unlimited"}]};
     check("text-only native limit allows verified clean journal navigation",helpers.canRetryRolloverNavigation(value,warning,10000));
     check("legacy route still requires native button",!helpers.canRetryRolloverNavigation({...value,rolloverJournal:{...journal,cleanProjectRoute:false}},warning,10000));
-    check("missing native notice or mismatched journal blocks retry",!helpers.canRetryRolloverNavigation(value,null,10000)&&!helpers.canRetryRolloverNavigation({...value,rolloverId:"different"},warning,10000));
+    check("durable clean-route journal survives vanished native notice; mismatched ID blocks retry",helpers.canRetryRolloverNavigation(value,null,10000)&&!helpers.canRetryRolloverNavigation({...value,rolloverId:"different"},warning,10000));
     check("navigation retry retains cooldown and attempt budget",!helpers.canRetryRolloverNavigation({...value,rolloverNavigationAt:8000},warning,10000)&&!helpers.canRetryRolloverNavigation({...value,rolloverNavigationAttempts:3},warning,10000));
     const idle={...value,rolloverId:"",rolloverJournal:null,pausedReason:""};
     check("idle or error-paused queue responds to context limit without waiting on response monitor",helpers.canAutoStartLengthRollover(idle,warning,10000)&&helpers.canAutoStartLengthRollover({...idle,pausedReason:"error"},warning,10000));
