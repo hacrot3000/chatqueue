@@ -5034,8 +5034,14 @@
       || value.rolloverTransfer?.id || (value.queueStartAt && value.queueStartAt>now)
       || !["pending","waiting","prepared","sending","uncertain","awaiting-response"].includes(head.status)
       || value.queue.slice(1).some(row=>row.kind==="rollover" || row.submission || !["pending","waiting"].includes(row.status))) return null;
-    const sent=head.submission?.submittedAt?head.submission:head.responseRetry?.previousSubmission?.submittedAt?head.responseRetry.previousSubmission:null;
-    if(sent && (sent.scopeKey!==scope || sent.path!==path)) return null;
+    const sent=head.streamRecovery?.originalSubmission?.submittedAt?head.streamRecovery.originalSubmission:head.responseRetry?.previousSubmission?.submittedAt?head.responseRetry.previousSubmission:head.submission?.submittedAt?head.submission:null;
+    if(sent && (sent.scopeKey!==scope || sent.path!==path)) {
+      // The first accepted send may retain its original draft receipt
+      // after atomic draft-to-conversation lease migration.
+      const project=p=>String(p||"").match(/^\/g\/(g-p-[A-Za-z0-9_-]+)(?:\/|$)/)?.[1]||"";
+      if(!/^draft-tab:\d+$/.test(sent.scopeKey||"") || !sent.acceptedUserKey
+        || (project(path)?project(sent.path)!==project(path):sent.path!=="/")) return null;
+    }
     const since=Number(sent?.submittedAt || head.waitStartedAt);
     if(!Number.isFinite(since) || since<=0 || now-since<HARD_QUEUE_TIMEOUT_MS) return null;
     if(head.kind==="rollover" && !value.newConversationMessage?.trim()) return null;
@@ -7268,35 +7274,9 @@
   }
 
   async function handleResponseDeadline(submission) {
-    if(!responseWatchdogOwner(submission))
-      throw new Error("Response watchdog: 30-minute deadline reached; exact prompt or lease could not be verified");
-    if(isWorkComposer(getComposerInput()))
-      throw new Error("Response watchdog: 30-minute deadline reached in Work mode; manual cancellation required");
-    if(!submission.watchdogStopAt && getAssistantCompletionControl() && !hasBusyEvidence()) return "completion";
-    if(responseRetryIdle()) {
-      if(await stageResponseResend(submission,"timeout")) return "resend";
-      return "wait";
-    }
-    if(submission.watchdogStopAt) {
-      if(Date.now()-submission.watchdogStopAt>=20000)
-        throw new Error("Response watchdog: native Stop did not settle; prompt preserved");
-      return "wait";
-    }
-    const stop=getNativeStopButton();
-    if(!stop || stop.isConnected===false)
-      throw new Error("Response watchdog: 30-minute deadline reached but no safe Stop control is available");
-    await ensureQueueLeaseBeforeSend(state.scopeKey);
-    if(!responseWatchdogOwner(submission) || getNativeStopButton()!==stop) return "wait";
-    submission.watchdogStopAt=Date.now();
-    if(!(await storageSet(state,state.scopeKey))) throw new Error("Extension storage unavailable; response watchdog Stop blocked");
-    if(!responseWatchdogOwner(submission) || getNativeStopButton()!==stop) {
-      submission.watchdogStopAt=0;
-      if(!(await storageSet(state,state.scopeKey))) throw new Error("Extension storage unavailable; response watchdog Stop blocked");
-      return "wait";
-    }
-    stop.click();
-    captureQueueDiagnostic("response-watchdog-stop","response-watchdog-blocked","after-send");
-    return "wait";
+    // Compatibility entry point for the watchdog: never Stop/resend in
+    // the expired conversation. The run-level catch stages a new chat.
+    throw new QueueHardTimeoutError();
   }
 
   async function waitForResponseFinished(submission, timeoutMs = Infinity) {
@@ -7304,7 +7284,7 @@
     let stableIdleTicks = 0;
     let assistantProgressSeen = false;
     let lastSignature = getLastAssistantSignature();
-    let missingObservation=null,streamObservation=null;
+    let streamObservation=null;
     // Old receipts without a timestamp get one durable deadline on resume.
     if(submission && !(Number(submission.submittedAt)>0) && state.queue?.[0]?.submission===submission) {
       submission.submittedAt=start;
@@ -7355,6 +7335,7 @@
       // precedence over the 30-minute timeout, even if DOM text drifted.
       const completedKey=!reason && !submission?.watchdogStopAt && state.queue?.[0]?.submission===submission
         ?await reconcileAcceptedCompletion(state.queue[0]):"";
+      throwIfQueueHardTimeout();
       if(completedKey) {
         notifyResponseCompleted();
         return true;
@@ -7388,6 +7369,7 @@
       }
       // Real completion takes precedence over a deadline, unless we
       // explicitly stopped this attempt (its partial output is not success).
+      throwIfQueueHardTimeout();
       if (!submission?.watchdogStopAt && assistantProgressSeen && !reason && getAssistantCompletionControl()) {
         stableIdleTicks += 1;
         if (stableIdleTicks >= 3) {
@@ -7400,17 +7382,9 @@
 
       // Hard deadline supersedes old-chat Stop/Retry.
       throwIfQueueHardTimeout();
-      if(!responseWatchdogDue(submission) && !submission?.watchdogStopAt) {
-        const missing=reason==="assistant-response-missing"?missingResponseRecoveryEvidence(submission):null;
-        const recovery=missingResponseRecoveryDecision(missingObservation,missing,submission,Date.now());
-        if(recovery==="reset") missingObservation=null;
-        else if(recovery==="observe") missingObservation={...missing,since:Date.now(),ticks:1};
-        else {
-          missingObservation.ticks++;
-          if(recovery==="resend" && await stageResponseResend(submission,"missing-response")) return "resend";
-        }
-        if(autoRetry.exhausted && reason==="native-retry-exhausted" && await stageResponseResend(submission,"native-retry-exhausted")) return "resend";
-      }
+      // Native Retry may recover before the deadline; do not stage another
+      // Send in the same chat for missing/failed responses. That would reset
+      // submittedAt and could postpone the hard deadline forever.
       renderUi();
       await waitForQueuePoll();
     }
@@ -7506,6 +7480,7 @@
   async function waitForPreparedSendControl(item) {
     let stable=0,previous=null;
     return waitFor(()=>{
+      throwIfQueueHardTimeout();
       throwIfConversationLimit();
       if (preparedSubmissionAccepted(item)) return true;
       if (!preparedViewMatches(item,true)) throw new Error("Prepared composer view state changed before submission");
@@ -7865,6 +7840,7 @@
       if (!preparedViewMatches(item, true) || normalizeText(getComposerText()) || !(item.responseRetry?responseRetryReady(item):isConversationReadyToSubmit())) throw new Error("ChatGPT's work state changed before submission");
       setComposerText(item.text);
     }
+    throwIfQueueHardTimeout();
     if (!alreadyPrepared) {
       if (normalizeText(getComposerText())) throw new Error("Unqueued text is already in the ChatGPT composer");
       snapshot.prepared=true;
@@ -7888,6 +7864,7 @@
     if (await adoptPreparedSubmission(item)) return {submitted:true,completed:await waitForResponseFinished(item.submission)};
     await ensureQueueItemReasoning(item);
     await ensureQueueLeaseBeforeSend(snapshot.scopeKey);
+    throwIfQueueHardTimeout();
     assertReadyForSubmission(snapshot, item.text, item);
     snapshot.submittedAt=Date.now();
     item.status="sending";
