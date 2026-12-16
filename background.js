@@ -1291,7 +1291,31 @@
     return {id:head.id,scope:value.scopeKey,path:sent.path,userKey:sent.acceptedUserKey,ackKey:ack.userKey};
   }
 
+  const HARD_QUEUE_TIMEOUT_MS=1800000;
+  function timeoutRolloverReceipt(value,scope,path,now=Date.now()) {
+    const head=value?.queue?.[0];
+    if(!head?.id || !head.text?.trim() || value.scopeKey!==scope || !scope?.startsWith("conversation:")
+      || value.userStopped || ["stopped","condition-met"].includes(value.pausedReason)
+      || value.rolloverTransfer?.id || (value.queueStartAt && value.queueStartAt>now)
+      || !["pending","waiting","prepared","sending","uncertain","awaiting-response"].includes(head.status)
+      || value.queue.slice(1).some(row=>row.kind==="rollover" || row.submission || !["pending","waiting"].includes(row.status))) return null;
+    const sent=head.submission?.submittedAt?head.submission:head.responseRetry?.previousSubmission?.submittedAt?head.responseRetry.previousSubmission:null;
+    if(sent && (sent.scopeKey!==scope || sent.path!==path)) return null;
+    const since=Number(sent?.submittedAt || head.waitStartedAt);
+    if(!Number.isFinite(since) || since<=0 || now-since<HARD_QUEUE_TIMEOUT_MS) return null;
+    if(head.kind==="rollover" && !value.newConversationMessage?.trim()) return null;
+    return {id:head.id,scope,path,since};
+  }
+
+  function timeoutJournalMatches(value,journal,now=Date.now()) {
+    const proof=journal?.timeoutRecovery;
+    if(!proof || journal.interruptedExecution || journal.scope!==proof.scope || journal.sourcePath!==proof.path) return false;
+    const receipt=timeoutRolloverReceipt(value,proof.scope,proof.path,now);
+    return Boolean(receipt && ["id","scope","path","since"].every(k=>receipt[k]===proof[k]));
+  }
+
   function rolloverSourceHandoffAllowed(value,journal) {
+    if(journal?.timeoutRecovery) return timeoutJournalMatches(value,journal);
     const proof=journal?.interruptedExecution;
     if(!Array.isArray(value?.queue)) return false;
     if(!value.queue.some(item=>item.kind==="rollover")) return !proof;
@@ -1315,7 +1339,7 @@
         || (journal.cleanTabAttempted && message.manual!==true)) return {ok:false,reason:"invalid-transfer-journal"};
       const key=scope=>"cqs_queue_sender_state_v5:"+encodeURIComponent(scope);
       const source=await storageGet(key(journal.scope));
-      if (!source || source.scopeKey!==journal.scope || (journal.binding && (journal.binding.scope!==journal.scope || journal.binding.raw!==source.newConversationMessage || journal.binding.autoStopEnabled!==(source.autoStopEnabled===true))) || source.rolloverId!==journal.id || source.pausedReason!=="error" || (standalone&&source.standaloneRolloverConfirmed!==true) || !String(source.newConversationMessage||"").trim()
+      if (!source || source.scopeKey!==journal.scope || (journal.binding && (journal.binding.scope!==journal.scope || journal.binding.raw!==source.newConversationMessage || journal.binding.autoStopEnabled!==(source.autoStopEnabled===true))) || source.rolloverId!==journal.id || source.pausedReason!=="error" || (standalone&&source.standaloneRolloverConfirmed!==true) || (!journal.timeoutRecovery && !String(source.newConversationMessage||"").trim())
         || !Array.isArray(source.queue) || !source.queue.length || !rolloverSourceHandoffAllowed(source,journal)
         || (source.rolloverTransfer?.id && !source.queue.some(item=>!["sending","uncertain","awaiting-response"].includes(item.status)
           || item.repeatRemaining==="unlimited" || Number.isSafeInteger(item.repeatRemaining)&&item.repeatRemaining>1))) return {ok:false,reason:"source-plan-invalid"};
@@ -1325,7 +1349,7 @@
       const prior=await storageGet(key(oldDraft));
       let tab=null,staged=false;
       try {
-        tab=await api.tabs.create({url:"about:blank",active:true,openerTabId:tabId,windowId:sender.tab.windowId});
+        tab=await api.tabs.create({url:"about:blank",active:!journal.timeoutRecovery,openerTabId:tabId,windowId:sender.tab.windowId});
         if (!Number.isInteger(tab?.id) || tab.id===tabId) throw new Error("tab");
         const nextKey="cqs_rollover_tab_v1:"+tab.id;
         const target=await storageGet(key("draft-tab:"+tab.id));
