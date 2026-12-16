@@ -139,11 +139,20 @@ async function runChecks(read, URLCtor = URL) {
     const gap={isConnected:true,parentElement:host,scrollHeight:1500,clientHeight:1500,closest:s=>s.includes("data-mcp-app-scroll-host")?host:rootPresent?root:null};
     let latest={closest:s=>gapPresent?gap:null,key:"old"};
     const assistant={closest:s=>gapPresent?gap:null,key:"old-assistant"};
-    const document={visibilityState:"hidden"};
-    const env={state,document,location:{pathname:path},window:{getComputedStyle:()=>({overflowY:"visible"})},getLatestUserTurn:()=>latest,getLatestAssistantTurn:()=>assistant,
+    let focused=false,now=1000,reloads=0,writes=0,busy=false,saveOk=true,apiOk=true;
+    const document={visibilityState:"hidden",hasFocus:()=>focused,readyState:"complete",querySelectorAll:()=>[]};
+    const fingerprint=new Function(extract(content,"  function contentFingerprint(","  function getTurnIdentity(")+";return contentFingerprint;")();
+    head.text="tiếp";receipt.acceptedUserKey="user:id:accepted:"+fingerprint(head.text);
+    const userMessage={id:"accepted",author:{role:"user"},content:{content_type:"text",parts:[head.text]}};
+    const finalMessage={id:"answer",author:{role:"assistant"},status:"finished_successfully",end_turn:true,channel:"final",recipient:"all"};
+    let messages=[userMessage,finalMessage];
+    const api={readConversation:async()=>({ok:apiOk,conversationId:"abcdefgh",conversationData:messages}),activeMessages:v=>v};
+    const env={state,document,Date:{now:()=>now},navigator:{onLine:true},location:{pathname:path,reload:()=>reloads++},window:{getComputedStyle:()=>({overflowY:"visible"}),__CQS_CONVERSATION_API__:api},getLatestUserTurn:()=>latest,getLatestAssistantTurn:()=>assistant,
       isVisible:()=>visible,isCqsUi:()=>ownedUi,getTurnIdentity:n=>n?.key||"",isConversationScope:s=>s.startsWith("conversation:"),getScopeKeyForLocation:()=>activeScope,queueStartPending:()=>startPending,
-      manualPasteBlocksComposer:()=>attached,isWorkComposer:()=>work,getComposerInput:()=>({}),normalizeText:v=>String(v||"").trim(),getComposerText:()=>draft,ownsPreparedComposer:()=>owned,acceptedResponseRetryCandidate:()=>recoverable};
-    const f=new Function(...Object.keys(env),source+";return {getConversationTailGap,getQueueTailScrollHost,recoverQueueTailView,isConversationViewCurrent};")(...Object.values(env));
+      manualPasteBlocksComposer:()=>attached,isWorkComposer:()=>work,getComposerInput:()=>({}),normalizeText:v=>String(v||"").trim(),getComposerText:()=>draft,ownsPreparedComposer:()=>owned,acceptedResponseRetryCandidate:()=>recoverable,
+      contentFingerprint:fingerprint,acceptedCompletionRoute:()=>true,responseRetryIdle:()=>!busy,findConversationLimitNotice:()=>null,findErrorRetryButton:()=>null,
+      storageSet:async()=>{writes++;return saveOk;},captureQueueDiagnostic:()=>{}};
+    const f=new Function(...Object.keys(env),source+";return {getConversationTailGap,getQueueTailScrollHost,recoverQueueTailView,isConversationViewCurrent,tailRecoveryTerminalProof,maybeReloadStaleQueueTail};")(...Object.values(env));
     check("virtualized older mounted history is not a current view",f.getConversationTailGap()===gap&&!f.isConversationViewCurrent());
     latest.key="new";check("even matching mounted user cannot certify a known tail gap",!f.isConversationViewCurrent());latest.key="old";
     check("background recovery scrolls native host without focus",f.recoverQueueTailView(1000)&&top===1500&&scrolls===1);
@@ -151,7 +160,14 @@ async function runChecks(read, URLCtor = URL) {
     check("stale old bottom nudges virtualizer within host",f.recoverQueueTailView(4000)&&top===1436);
     check("nudge returns to bottom",f.recoverQueueTailView(7000)&&top===1500);
     gapPresent=false;latest.key="new";check("tail remounted allows exact monitor identity",!f.recoverQueueTailView(10000)&&f.isConversationViewCurrent());
-    gapPresent=true;latest.key="old";document.visibilityState="visible";check("foreground scrollback not disturbed",!f.recoverQueueTailView(13000));document.visibilityState="hidden";
+    gapPresent=true;latest.key="old";document.visibilityState="visible";focused=true;
+    check("foreground scrollback not disturbed before accepted wait",!f.recoverQueueTailView(13000));
+    focused=false;check("visible unfocused recovery scrolls without focus",f.recoverQueueTailView(13000));
+    focused=true;state.queueWaitPhase="after-send";state.queueWaitReason="conversation-view-not-current";state.queueWaitSince=1000;
+    check("focused gap waits at least 15 seconds",!f.recoverQueueTailView(15999));
+    check("focused stuck accepted response recovers after 15 seconds",f.recoverQueueTailView(16000));
+    check("persistent gap receives a deeper nudge",f.recoverQueueTailView(19000)&&f.recoverQueueTailView(22000)&&top===1100);
+    focused=false;document.visibilityState="hidden";
     activeScope="conversation:foreign";check("foreign route not scrolled",!f.recoverQueueTailView(13000));activeScope=scope;
     state.userStopped=true;check("manual Stop prevents recovery",!f.recoverQueueTailView(13000));state.userStopped=false;
     state.leaseExpiresAt=100;check("expired active lease prevents recovery",!f.recoverQueueTailView(13000));state.leaseExpiresAt=1000000;
@@ -162,9 +178,22 @@ async function runChecks(read, URLCtor = URL) {
     ownedUi=true;check("extension DOM marker ignored",!f.recoverQueueTailView(13000));ownedUi=false;
     visible=false;check("hidden element is not a live transcript",!f.recoverQueueTailView(13000));visible=true;
     state.running=false;state.pausedReason="error";recoverable=true;
-    check("paused accepted watchdog recovery scrolls without active run",f.recoverQueueTailView(13000));
+    check("paused accepted watchdog recovery scrolls without active run",f.recoverQueueTailView(25000));
     check("recovery preserves accepted receipt and unlimited repetitions",head.submission===receipt&&head.repeatRemaining==="unlimited"&&state.queue[0]===head);
-    recoverable=false;state.pausedReason="condition-met";check("Auto Stop prevents paused recovery",!f.recoverQueueTailView(16000));
+    recoverable=false;state.pausedReason="condition-met";check("Auto Stop prevents paused recovery",!f.recoverQueueTailView(28000));
+    check("exact terminal API response proves accepted identity",f.tailRecoveryTerminalProof(messages,receipt,head.text));
+    check("virtual raw message ID fingerprint also proves exact identity",f.tailRecoveryTerminalProof(messages,{acceptedUserKey:"user:virtual:"+fingerprint(userMessage.id)+":"+fingerprint(head.text)},head.text));
+    check("identical repeated text with another user ID cannot prove acceptance",!f.tailRecoveryTerminalProof([{...userMessage,id:"other"},finalMessage],receipt,head.text));
+    check("nonterminal and hidden answers cannot authorize reload",!f.tailRecoveryTerminalProof([userMessage,{...finalMessage,end_turn:false}],receipt,head.text)&&!f.tailRecoveryTerminalProof([userMessage,{...finalMessage,metadata:{is_hidden:true}}],receipt,head.text));
+    check("intermediate final before another API message is insufficient",!f.tailRecoveryTerminalProof([...messages,{author:{role:"tool"}}],receipt,head.text));
+    state.running=true;state.pausedReason="";state.queueWaitSince=30000;now=30000;
+    f.recoverQueueTailView(now);now=149999;check("reload requires continuous 120 second gap",!await f.maybeReloadStaleQueueTail(receipt)&&writes===0);
+    now=150000;busy=true;check("active generation prevents tail reload",!await f.maybeReloadStaleQueueTail(receipt)&&writes===0);busy=false;
+    apiOk=false;check("unavailable API preserves queue without reload",!await f.maybeReloadStaleQueueTail(receipt)&&writes===0&&reloads===0);
+    apiOk=true;now=210000;check("terminal API proof permits one persisted same-route reload",await f.maybeReloadStaleQueueTail(receipt)&&writes===1&&reloads===1&&receipt.tailRecoveryReloadAt===now);
+    now=270000;check("same accepted attempt cannot reload again",!await f.maybeReloadStaleQueueTail(receipt)&&writes===1&&reloads===1);
+    check("reload leaves exact receipt and unlimited repetitions intact",head.submission===receipt&&head.repeatRemaining==="unlimited"&&state.queue[0]===head);
+    check("tail reload budget is serialized",content.includes("tailRecoveryReloadAt: Number(submission.tailRecoveryReloadAt) || 0"));
     check("background recovery has its own interval",content.includes("setInterval(recoverQueueTailView, 1500)"));
     check("monitor preserves current identity while gap remains",extract(content,"  function responseMonitorTick(","  const ERROR_RETRY_LABEL").includes("if(getConversationTailGap()) return;"));
   }
