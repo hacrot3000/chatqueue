@@ -5992,6 +5992,14 @@
       if(canRetryRolloverNavigation(state,notice)) navigateConversationRollover();
       return;
     }
+    // A stalled destination may have been revoked by the source watchdog.
+    // Do not resurrect its stale in-memory journal or navigate on its behalf.
+    const observedJournal=state.rolloverJournal;
+    const liveJournal=await storageReadKey(rolloverJournalKey());
+    if(state.rolloverJournal!==observedJournal || state.storageFault || state.running || state.scopeSwitching || state.rolloverRecovering || state.userStopped) return;
+    if(liveJournal?.id!==observedJournal.id) {
+      state.rolloverJournal=null;state.rolloverBlock="";markManagerDirty();renderUi();return;
+    }
     if (normalizeText(getComposerText()) && await recoverCarriedRolloverDraft()) return;
     if (await recoverConversationRollover(state.scopeKey)) {requestAutoRun();return;}
     if (isDraftScope(state.scopeKey) && (location.pathname==="/" || isVerifiedProjectDraft(location.pathname,state.rolloverJournal.project))
@@ -6063,7 +6071,7 @@
       const stored=await storageReadKey(rolloverJournalKey());
       const source=await storageGet(journal.scope);
       if (!validRolloverJournal(stored) || stored.id!==journal.id || !source || source.rolloverId!==journal.id
-        || source.pausedReason!=="error" || !Array.isArray(source.queue) || !String(source.newConversationMessage||"").trim()) {
+        || source.pausedReason!=="error" || !Array.isArray(source.queue) || (!stored.timeoutRecovery && !String(source.newConversationMessage||"").trim())) {
         blockRollover("source-plan-invalid");return;
       }
       if (getScopeKeyForLocation()!==scope || location.pathname!==path || state.running || state.storageFault
