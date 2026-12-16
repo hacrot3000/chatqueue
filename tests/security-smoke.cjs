@@ -224,6 +224,11 @@ async function runChecks(read, URLCtor = URL) {
     check("legacy resend metadata cleared while original command is replayed",f.planRollover(retry,"t",target,journal).target.queue[1].responseRetry===null);
     const before={...saved,queue:[{...head,status:"waiting",submission:null,waitStartedAt:1000},later]};
     check("unsent wait has same hard timeout with no accepted receipt",f.timeoutJournalMatches(before,journal)&&f.planRollover(before,"t",target,journal).source.queue.length===0);
+    const prepared={...saved,queue:[{...head,status:"prepared",submission:{...receipt,acceptedUserKey:"",prepared:true},waitStartedAt:1000},later]};
+    const preparedPlan=f.planRollover(prepared,"t",target,journal);
+    check("pre-click timestamp does not create false uncertain source receipt",preparedPlan.source.queue.length===0&&preparedPlan.source.rolloverTransfer.retainedCount===0&&preparedPlan.target.queue[1].text==="tiếp tục");
+    const preparedRetry={...prepared,queue:[{...prepared.queue[0],responseRetry:{previousSubmission:receipt}},later]};
+    check("prepared retry retains actual previous accepted receipt",f.planRollover(preparedRetry,"t",target,journal).source.queue[0].submission===receipt);
     const stream={...saved,queue:[{...head,text:"bị lỗi, hãy thử lại",waitStartedAt:1000,submission:{...receipt,submittedAt:now-1000},
       streamRecovery:{beforeSend:true,originalText:"tiếp tục",originalSubmission:null}},later]};
     check("stream recovery sent later cannot extend original unsent deadline",f.timeoutJournalMatches(stream,journal)&&validator(stream,journal));
@@ -341,8 +346,8 @@ async function runChecks(read, URLCtor = URL) {
     const assistant={closest:()=>owner,matches:()=>true};
     const userMessage={id:"native-user",author:{role:"user"}},final={id:"native-answer",author:{role:"assistant"},end_turn:true,status:"finished_successfully",channel:"final",recipient:"all"};
     let messages=[userMessage,final],key="user:virtual:"+fingerprint("opaque-native-key")+":"+fingerprint("old prompt"),sig="final-signature";
-    let hardExpired=false;
-    const env={state,timeoutRolloverReceipt:()=>hardExpired,Date:{now:()=>now},location:{pathname:path,reload:()=>reloads++},navigator:{onLine:true},
+    let hardExpired=false,preparedRoute=true;
+    const env={state,preparedViewMatches:()=>preparedRoute,ownsPreparedComposer:item=>preparedRoute&&draft===item.text,timeoutRolloverReceipt:()=>hardExpired,Date:{now:()=>now},location:{pathname:path,reload:()=>reloads++},navigator:{onLine:true},
       document:{readyState:"complete",querySelectorAll:()=>dialog?[{}]:[]},window:{__CQS_CONVERSATION_API__:{readConversation:async()=>{probes++;if(changedDuringProbe)draft="manual";return {ok:apiOk,conversationId:foreign?"foreign":"abcdefgh",conversationData:messages};},activeMessages:v=>v}},
       queueStartPending:()=>false,isConversationScope:s=>s.startsWith("conversation:"),getScopeKeyForLocation:()=>route,
       isConversationViewCurrent:()=>current,getConversationTailGap:()=>gap,getLatestConversationRole:()=>"assistant",
@@ -386,6 +391,20 @@ async function runChecks(read, URLCtor = URL) {
     new Function("state","uid","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function applySavedQueueState(","  async function refreshQueueLimit(")+";return applySavedQueueState;")(restored,()=>"id",v=>v||"",v=>v)(JSON.parse(JSON.stringify(serialized)));
     check("before-send reload budget survives reload without consuming repetition",restored.queue[0].beforeSendReloadKey===head.beforeSendReloadKey&&restored.queue[0].status==="pending"&&restored.queue[0].repeatRemaining==="unlimited");
     check("recovery is wired to regular pre-send wait, not a readiness bypass",content.includes("void maybeRecoverBeforeSendCompletion();")&&content.includes("if (!reason) {"));
+    // e1.json: final response regressed only after the extension filled
+    // the editor; exact pre-click draft remains durable and unsent.
+    head.status="prepared";head.submission={prepared:true,submittedAt:now-1000};draft=head.text;delete head.beforeSendReloadKey;
+    now+=60000;const initialProbes=probes,initialReloads=reloads;
+    check("prepared draft participates in terminal API recovery",Boolean(f.beforeSendRecoveryEvidence(now)));
+    preparedRoute=false;check("foreign or changed prepared snapshot blocks recovery",!await f.maybeRecoverBeforeSendCompletion()&&probes===initialProbes);preparedRoute=true;
+    draft="manual";check("edited prepared text cannot reload",!await f.maybeRecoverBeforeSendCompletion()&&probes===initialProbes);draft=head.text;
+    hardExpired=true;check("prepared recovery never overrides hard timeout",!await f.maybeRecoverBeforeSendCompletion()&&probes===initialProbes);hardExpired=false;
+    head.submission.acceptedUserKey="already-accepted";check("accepted prepared receipt cannot use pre-click recovery",!await f.maybeRecoverBeforeSendCompletion()&&probes===initialProbes);delete head.submission.acceptedUserKey;
+    changedDuringProbe=true;check("manual edit during prepared API probe blocks reload",!await f.maybeRecoverBeforeSendCompletion()&&reloads===initialReloads);changedDuringProbe=false;draft=head.text;
+    now+=60000;check("exact prepared draft triggers one durable reload",await f.maybeRecoverBeforeSendCompletion()&&reloads===initialReloads+1&&head.status==="prepared"&&head.submission.prepared===true);
+    now+=60000;check("prepared reload budget prevents repeat",!await f.maybeRecoverBeforeSendCompletion()&&reloads===initialReloads+1);
+    const preparedWait=extract(content,"  async function waitForPreparedSendControl(","  async function adoptPreparedSubmission(");
+    check("prepared send-control wait calls recovery before returning false",preparedWait.includes('reason==="completion-control-missing") void maybeRecoverBeforeSendCompletion();'));
   }
   {
     const source=extract(bg,"  const QUEUE_WAKE_ALARM=","  const SCHEDULE_STORAGE_KEY");
