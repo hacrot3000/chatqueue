@@ -198,6 +198,63 @@ async function runChecks(read, URLCtor = URL) {
     check("monitor preserves current identity while gap remains",extract(content,"  function responseMonitorTick(","  const ERROR_RETRY_LABEL").includes("if(getConversationTailGap()) return;"));
   }
   {
+    // stucj.json (0.9.86): previous response finished, native state
+    // regressed to in_progress, unsent head waiting with valid lease.
+    const src=extract(content,"  let beforeSendRecovery=null;","  async function waitUntilReadyBeforeSend(");
+    const fingerprint=new Function(extract(content,"  function contentFingerprint(","  function getTurnIdentity(")+";return contentFingerprint;")();
+    const scope="conversation:abcdefgh",path="/c/abcdefgh";
+    const head={id:"next",status:"waiting",repeatRemaining:"unlimited",text:"tiếp",submission:null};
+    const state={initialized:true,queue:[head],scopeKey:scope,activeRunScope:scope,leaseScope:scope,leaseToken:"lease",leaseExpiresAt:9999999,running:true,queueWaitPhase:"before-send",queueWaitReason:"completion-control-missing",queueWaitSince:1000};
+    let now=60999,busy=false,draft="",route=scope,reason="completion-control-missing",nativeState="in_progress",current=true,gap=false,dialog=false,work=false,apiOk=true,foreign=false,writes=0,reloads=0,probes=0,leaseChecks=0,saveOk=true,changedDuringProbe=false,changedDuringSave=false;
+    const owner={getAttribute:()=>nativeState};
+    const user={closest:()=>owner,getAttribute:a=>a==="data-chatgpt-search-message-ids"?'["native-user"]':null};
+    const assistant={closest:()=>owner,matches:()=>true};
+    const userMessage={id:"native-user",author:{role:"user"}},final={id:"native-answer",author:{role:"assistant"},end_turn:true,status:"finished_successfully",channel:"final",recipient:"all"};
+    let messages=[userMessage,final],key="user:virtual:"+fingerprint("opaque-native-key")+":"+fingerprint("old prompt"),sig="final-signature";
+    const env={state,Date:{now:()=>now},location:{pathname:path,reload:()=>reloads++},navigator:{onLine:true},
+      document:{readyState:"complete",querySelectorAll:()=>dialog?[{}]:[]},window:{__CQS_CONVERSATION_API__:{readConversation:async()=>{probes++;if(changedDuringProbe)draft="manual";return {ok:apiOk,conversationId:foreign?"foreign":"abcdefgh",conversationData:messages};},activeMessages:v=>v}},
+      queueStartPending:()=>false,isConversationScope:s=>s.startsWith("conversation:"),getScopeKeyForLocation:()=>route,
+      isConversationViewCurrent:()=>current,getConversationTailGap:()=>gap,getLatestConversationRole:()=>"assistant",
+      responseRetryIdle:()=>!busy&&!work,normalizeText:v=>String(v||"").trim(),getComposerText:()=>draft,
+      findConversationLimitNotice:()=>null,findErrorRetryButton:()=>null,getConversationWaitReason:()=>reason,
+      isVisible:()=>true,isCqsUi:()=>false,getLatestUserTurn:()=>user,getLatestAssistantTurn:()=>assistant,
+      getModernTurnEvidence:()=>({current:true,complete:nativeState==="complete"}),getTurnIdentity:()=>key,getLastAssistantSignature:()=>sig,contentFingerprint:fingerprint,
+      ensureQueueLeaseBeforeSend:async()=>{leaseChecks++;},
+      storageSet:async()=>{writes++;if(changedDuringSave)draft="manual";return saveOk;},captureQueueDiagnostic:()=>{}};
+    const f=new Function(...Object.keys(env),src+";return {beforeSendRecoveryEvidence,beforeSendTerminalProof,maybeRecoverBeforeSendCompletion};")(...Object.values(env));
+    check("before-send recovery waits 60 seconds",!await f.maybeRecoverBeforeSendCompletion()&&probes===0);
+    now=61000;
+    check("stale native completion requires current exact user identity",f.beforeSendTerminalProof(messages,user,key)==="native-user");
+    check("raw and virtual identity matching works without rendered text",f.beforeSendTerminalProof(messages,{}, "user:id:native-user:4:abcd")==="native-user"&&f.beforeSendTerminalProof(messages,{}, "user:virtual:"+fingerprint("native-user")+":4:abcd")==="native-user");
+    check("unrelated latest user cannot authorize reload",!f.beforeSendTerminalProof([{...userMessage,id:"other"},final],user,key));
+    check("nonterminal API response cannot authorize reload",!f.beforeSendTerminalProof([userMessage,{...final,end_turn:false}],user,key)&&!f.beforeSendTerminalProof([userMessage,{...final,status:"in_progress"}],user,key)&&!f.beforeSendTerminalProof([...messages,{author:{role:"tool"}}],user,key));
+    busy=true;check("active generation blocks before-send reload",!await f.maybeRecoverBeforeSendCompletion()&&probes===0);busy=false;
+    work=true;check("Work activity blocks before-send reload",!await f.maybeRecoverBeforeSendCompletion()&&probes===0);work=false;
+    draft="manual";check("unsent manual draft blocks before-send reload",!await f.maybeRecoverBeforeSendCompletion()&&probes===0);draft="";
+    dialog=true;check("dialog blocks before-send reload",!await f.maybeRecoverBeforeSendCompletion()&&probes===0);dialog=false;
+    state.leaseExpiresAt=now;check("expired lease blocks before-send reload",!await f.maybeRecoverBeforeSendCompletion()&&probes===0);state.leaseExpiresAt=9999999;
+    state.userStopped=true;check("Stop blocks before-send reload",!await f.maybeRecoverBeforeSendCompletion()&&probes===0);state.userStopped=false;
+    state.pausedReason="condition-met";check("Auto Stop blocks before-send reload",!await f.maybeRecoverBeforeSendCompletion()&&probes===0);state.pausedReason="";
+    route="conversation:foreign";check("route mismatch blocks before-send reload",!await f.maybeRecoverBeforeSendCompletion()&&probes===0);route=scope;
+    gap=true;check("tail gaps remain handled by separate recovery",!await f.maybeRecoverBeforeSendCompletion()&&probes===0);gap=false;
+    nativeState="complete";check("native recovery itself needs no reload",!await f.maybeRecoverBeforeSendCompletion()&&probes===0);nativeState="in_progress";
+    head.submission={acceptedUserKey:"previous"};check("accepted receipt cannot enter before-send recovery",!await f.maybeRecoverBeforeSendCompletion()&&probes===0);head.submission=null;
+    apiOk=false;check("API failure does not release send gate",!await f.maybeRecoverBeforeSendCompletion()&&probes===1&&writes===0);
+    apiOk=true;now+=1000;check("API verification is rate limited",!await f.maybeRecoverBeforeSendCompletion()&&probes===1);
+    now+=60000;foreign=true;check("foreign API branch rejected",!await f.maybeRecoverBeforeSendCompletion()&&writes===0);foreign=false;
+    now+=60000;changedDuringProbe=true;check("draft appearing during API probe prevents reload",!await f.maybeRecoverBeforeSendCompletion()&&writes===0);changedDuringProbe=false;draft="";
+    now+=60000;changedDuringSave=true;check("draft appearing during durable save prevents reload",!await f.maybeRecoverBeforeSendCompletion()&&writes===1&&reloads===0);changedDuringSave=false;draft="";delete head.beforeSendReloadKey;
+    now+=60000;saveOk=false;check("failed durable save prevents reload",!await f.maybeRecoverBeforeSendCompletion()&&writes===2&&reloads===0);saveOk=true;delete head.beforeSendReloadKey;
+    now+=60000;check("verified terminal stale DOM reloads only after leased save",await f.maybeRecoverBeforeSendCompletion()&&writes===3&&reloads===1&&leaseChecks===3&&Boolean(head.beforeSendReloadKey));
+    now+=60000;check("same native user gets only one reload per queued head",!await f.maybeRecoverBeforeSendCompletion()&&writes===3&&reloads===1);
+    check("unsent head and Unlimited preserved",head.status==="waiting"&&head.submission===null&&head.repeatRemaining==="unlimited"&&state.queue[0]===head);
+    const serialized=new Function("state","location","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function serializeQueueState(","  function storageSet(")+";return serializeQueueState;")({}, {pathname:path},v=>v||"",v=>v)(state,scope);
+    const restored={};
+    new Function("state","uid","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function applySavedQueueState(","  async function refreshQueueLimit(")+";return applySavedQueueState;")(restored,()=>"id",v=>v||"",v=>v)(JSON.parse(JSON.stringify(serialized)));
+    check("before-send reload budget survives reload without consuming repetition",restored.queue[0].beforeSendReloadKey===head.beforeSendReloadKey&&restored.queue[0].status==="pending"&&restored.queue[0].repeatRemaining==="unlimited");
+    check("recovery is wired to regular pre-send wait, not a readiness bypass",content.includes("void maybeRecoverBeforeSendCompletion();")&&content.includes("if(!reason)")===false?false:content.includes("void maybeRecoverBeforeSendCompletion();")&&content.includes("if (!reason) {"));
+  }
+  {
     const source=extract(bg,"  const QUEUE_WAKE_ALARM=","  const SCHEDULE_STORAGE_KEY");
     let queried=null,created=[],existing=null,delivered=[];
     const api={tabs:{query:async q=>{queried=q;return [{id:1,status:"complete"},{id:2,discarded:true},{id:3,status:"loading"},{id:-1},{id:4}];},sendMessage:async(id,msg)=>{delivered.push([id,msg.type]);}},alarms:{get:async()=>existing,create:async(name,opts)=>created.push([name,opts])}};
