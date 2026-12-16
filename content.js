@@ -516,7 +516,7 @@
       rolloverTransfer: value.rolloverTransfer?.sourceScope===normalizedScopeKey ? value.rolloverTransfer : null,
       standaloneRolloverConfirmed: value.standaloneRolloverConfirmed===true,
       rolloverDraft: value.rolloverDraft?.id && (normalizedScopeKey.startsWith("draft-tab:") || value.queue[0]?.kind==="rollover" && !value.rolloverDraft.acceptedUserKey) ? value.rolloverDraft : null,
-      queue: value.queue.map(({ id, text, status, submission, kind, promptId, repeatRemaining, bootstrapPhase, bootstrapReceipt, responseRetry, streamRecovery }) => ({
+      queue: value.queue.map(({ id, text, status, submission, kind, promptId, repeatRemaining, bootstrapPhase, bootstrapReceipt, responseRetry, streamRecovery, beforeSendReloadKey }) => ({
         id,
         text,
         repeatRemaining: kind === "rollover" ? 1 : normalizeRepeatRemaining(repeatRemaining),
@@ -525,6 +525,7 @@
         ...(kind==="rollover" && ["ack","execute"].includes(bootstrapPhase) ? {bootstrapPhase,bootstrapReceipt:bootstrapReceipt||null} : {}),
         ...(responseRetry ? {responseRetry} : {}),
         ...(streamRecovery ? {streamRecovery} : {}),
+        ...(beforeSendReloadKey && /^\d+:[0-9a-f]+$/.test(beforeSendReloadKey) ? {beforeSendReloadKey} : {}),
         status: status || "pending",
         submission: submission && typeof submission === "object"
           ? {
@@ -597,6 +598,7 @@
             ...(item.kind==="rollover" && ["ack","execute"].includes(item.bootstrapPhase) ? {bootstrapPhase:item.bootstrapPhase,bootstrapReceipt:item.bootstrapReceipt||null} : {}),
             ...(item.responseRetry ? {responseRetry:item.responseRetry} : {}),
             ...(item.streamRecovery ? {streamRecovery:item.streamRecovery} : {}),
+            ...(typeof item.beforeSendReloadKey==="string" && /^\d+:[0-9a-f]+$/.test(item.beforeSendReloadKey) ? {beforeSendReloadKey:item.beforeSendReloadKey} : {}),
             status: item.status === "prepared" && item.submission?.prepared === true ? "prepared" : item.status === "awaiting-response" && item.submission ? "awaiting-response" : ["sending", "uncertain"].includes(item.status) ? "uncertain" : "pending",
             // Preserve pre-click provenance for an ambiguous first handoff.
             // Its uncertain status still forbids automatic replay.
@@ -6152,6 +6154,11 @@
           probeStatus:queueTailRecovery.probeStatus||"",probing:Boolean(queueTailRecovery.probing),
         }:null,
         tailRecoveryReloaded:Boolean(state.queue[0]?.submission?.tailRecoveryReloadAt),
+        beforeSendRecovery:beforeSendRecovery?.scope===state.scopeKey?{
+          status:beforeSendRecovery.status,probing:Boolean(beforeSendRecovery.probing),
+          elapsedMs:Math.max(0,Date.now()-beforeSendRecovery.since),
+          reloadBudgetPresent:Boolean(state.queue[0]?.beforeSendReloadKey),
+        }:null,
           latestUser: diagnosticAncestry(getLatestUserTurn()), latestAssistant: diagnosticAncestry(getLatestAssistantTurn()) },
         monitor: { active: monitor.active, pendingUser: monitor.pendingUser, assistantSeen: monitor.assistantSeen,
           activitySeen: monitor.activitySeen, stableIdleTicks: monitor.stableIdleTicks },
@@ -6224,6 +6231,103 @@
     console.info("[CQS] queue readiness: " + phase + " / " + (reason || "ready"));
   }
 
+  // stucj.json: a final response was observed as complete, then the same
+  // mounted native turn regressed to in_progress before the next send.
+  // Do not turn a visible final fragment or an idle composer into proof
+  // of completion. Verify the current API branch and repair the DOM by
+  // reloading; the normal readiness/Auto Stop gates remain authoritative.
+  let beforeSendRecovery=null;
+  function beforeSendNativeUserMatches(user,key,id) {
+    if(!user || typeof id!=="string" || !id) return false;
+    if(key.startsWith("user:id:"+id+":") || key.startsWith("user:virtual:"+contentFingerprint(id)+":")) return true;
+    // Modern native user wrappers expose accepted prompt and search IDs.
+    // Only exact tokens on the actual user wrapper count; never search
+    // the assistant body, text, or arbitrary ancestors for an ID.
+    for(const attr of ["data-message-id","data-accepted-prompt-id","data-chatgpt-search-message-ids"]) {
+      const raw=user.getAttribute?.(attr);
+      if(raw===id) return true;
+      if(attr==="data-chatgpt-search-message-ids" && typeof raw==="string") {
+        try {const ids=JSON.parse(raw);if(Array.isArray(ids)&&ids.some(v=>v===id))return true;} catch (_) {}
+        if(raw.split(/[\s,;]+/).includes(id)) return true;
+      }
+    }
+    return false;
+  }
+
+  function beforeSendTerminalProof(messages,user,key) {
+    if(!Array.isArray(messages)) return "";
+    const index=messages.findLastIndex(m=>m?.author?.role==="user"
+      && !m.metadata?.is_hidden && !m.metadata?.is_visually_hidden_from_conversation && !m.metadata?.is_user_system_message);
+    const accepted=messages[index],final=messages.at(-1);
+    if(index<0 || index>=messages.length-1 || !beforeSendNativeUserMatches(user,key,accepted?.id)) return "";
+    if(final?.author?.role!=="assistant" || final.end_turn!==true || final.status!=="finished_successfully"
+      || (final.channel && final.channel!=="final") || (final.recipient && final.recipient!=="all")
+      || final.metadata?.is_hidden || final.metadata?.is_visually_hidden_from_conversation) return "";
+    return accepted.id;
+  }
+
+  function beforeSendRecoveryEvidence(now=Date.now()) {
+    const scope=state.scopeKey,path=location.pathname,head=state.queue[0];
+    if(!state.initialized || !head || !["pending","waiting"].includes(head.status) || head.submission || head.responseRetry || head.streamRecovery
+      || !state.running || state.abort || state.userStopped || state.pausedReason || state.storageFault
+      || state.scopeSwitching || state.leaseInterrupted || state.leaseTransferInFlight || state.rolloverId || state.rolloverJournal?.id
+      || state.rolloverRecovering || state.queueStartEditing || state.scheduledSendActive || state.queueMessageEditor
+      || state.schedulePanelOpen || state.dictationFinalizing || queueStartPending()
+      || !isConversationScope(scope) || getScopeKeyForLocation()!==scope || state.activeRunScope!==scope
+      || state.leaseScope!==scope || !state.leaseToken || state.leaseExpiresAt<=now
+      || state.queueWaitPhase!=="before-send" || state.queueWaitReason!=="completion-control-missing"
+      || !(state.queueWaitSince>0) || now-state.queueWaitSince<60000
+      || document.readyState!=="complete" || navigator.onLine===false
+      || !isConversationViewCurrent() || getConversationTailGap() || getLatestConversationRole()!=="assistant"
+      || !responseRetryIdle() || normalizeText(getComposerText()) || findConversationLimitNotice() || findErrorRetryButton()
+      || getConversationWaitReason()!=="completion-control-missing"
+      || [...document.querySelectorAll("[role='dialog'],[role='alertdialog'],[aria-modal='true']")].some(n=>isVisible(n)&&!isCqsUi(n))) return null;
+    const user=getLatestUserTurn(),assistant=getLatestAssistantTurn();
+    const owner=assistant?.closest?.("[data-talvt-turn-state]"),modern=getModernTurnEvidence(assistant);
+    const key=getTurnIdentity(user,"user"),signature=getLastAssistantSignature();
+    if(!owner || owner!==user?.closest?.("[data-talvt-turn-state]") || !modern?.current || modern.complete
+      || owner.getAttribute("data-talvt-turn-state")!=="in_progress"
+      || !assistant?.matches?.("[data-final-response][data-chatgpt-assistant-response]")
+      || !isVisible(assistant) || isCqsUi(assistant) || !/^user:(?:id|virtual):/.test(key) || !signature) return null;
+    return {scope,path,head,user,key,signature};
+  }
+
+  async function maybeRecoverBeforeSendCompletion(now=Date.now()) {
+    const ev=beforeSendRecoveryEvidence(now);
+    if(!ev) {beforeSendRecovery=null;return false;}
+    const old=beforeSendRecovery;
+    const same=old?.scope===ev.scope && old.path===ev.path && old.head===ev.head && old.key===ev.key && old.signature===ev.signature;
+    const record=same?old:{...ev,since:now,at:0,status:"observed"};
+    beforeSendRecovery=record;
+    const stillCurrent=()=>{
+      const current=beforeSendRecoveryEvidence();
+      return Boolean(beforeSendRecovery===record && current && current.scope===ev.scope && current.path===ev.path
+        && current.head===ev.head && current.key===ev.key && current.signature===ev.signature);
+    };
+    if(record.probing || (record.at && now-record.at<60000) || record.status==="reload-budget-used") return false;
+    const api=window.__CQS_CONVERSATION_API__;
+    if(typeof api?.readConversation!=="function" || typeof api?.activeMessages!=="function") {record.status="api-unavailable";return false;}
+    record.at=now;record.probing=true;record.status="checking";
+    try {
+      const result=await api.readConversation();
+      if(!stillCurrent() || !result?.ok || result.conversationId!==ev.scope.slice("conversation:".length)) {record.status="api-unverified";return false;}
+      const id=beforeSendTerminalProof(api.activeMessages(result.conversationData),getLatestUserTurn(),ev.key);
+      if(!id) {record.status="terminal-unverified";return false;}
+      const budgetKey=contentFingerprint(ev.scope+"|"+id);
+      if(ev.head.beforeSendReloadKey===budgetKey) {record.status="reload-budget-used";return false;}
+      await ensureQueueLeaseBeforeSend(ev.scope);
+      if(!stillCurrent()) {record.status="state-changed";return false;}
+      ev.head.beforeSendReloadKey=budgetKey;
+      if(!(await storageSet(state,ev.scope))) {record.status="save-failed";return false;}
+      if(!stillCurrent()) {record.status="state-changed";return false;}
+      record.status="reload";
+      captureQueueDiagnostic("before-send-completion-reload","completion-control-missing","before-send");
+      location.reload();
+      return true;
+    } catch (_) {record.status="probe-failed";return false;}
+    finally {record.probing=false;}
+  }
+
   async function waitUntilReadyBeforeSend(timeoutMs = Infinity, preparedItem = null) {
     const start = Date.now();
     let stableTicks = 0;
@@ -6263,6 +6367,9 @@
         }
       } else streamObservation=null;
       reportQueueWait(reason, "before-send");
+      if(!retryItem && !preparedItem && reason==="completion-control-missing") {
+        void maybeRecoverBeforeSendCompletion();
+      } else beforeSendRecovery=null;
       if (!reason) {
         stableTicks += 1;
         if (stableTicks >= 3) return;
