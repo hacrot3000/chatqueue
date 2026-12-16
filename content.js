@@ -5128,7 +5128,10 @@
   function planTimeoutRollover(saved,id,newScope,marker) {
     if(saved.rolloverId!==id || saved.pausedReason!=="error" || !timeoutJournalMatches(saved,marker)) return null;
     const head=saved.queue[0],retained=[],pending=[];
-    const old=head.submission?.submittedAt?head.submission:head.responseRetry?.previousSubmission||head.streamRecovery?.originalSubmission;
+    // A prepared snapshot has a timestamp even before Send is clicked.
+    // Only a previous actual/ambiguous send belongs in the source archive.
+    const preClick=head.status==="prepared" && head.submission?.prepared===true && !head.submission.acceptedUserKey;
+    const old=!preClick&&head.submission?.submittedAt?head.submission:head.responseRetry?.previousSubmission||head.streamRecovery?.originalSubmission;
     if(old || ["sending","uncertain","awaiting-response"].includes(head.status))
       retained.push({...head,text:head.streamRecovery?.originalText||head.text,repeatRemaining:1,status:"uncertain",
         submission:old||null,responseRetry:null,streamRecovery:null,waitStartedAt:0});
@@ -5589,6 +5592,19 @@
       if (state.storageFault || state.userStopped || state.rolloverJournal?.id!==journal.id || state.scopeKey!==journal.scope
         || getScopeKeyForLocation()!==journal.scope || location.pathname!==journal.sourcePath)
         return blockRollover("source-state-changed");
+      // The validated journal and saved source contain the entire unsent
+      // command. Remove only the exact extension-owned pre-click draft,
+      // never an edited/manual draft or one with attachments.
+      const head=state.queue[0],savedHead=source.queue?.[0];
+      if(journal.timeoutRecovery && head?.id===savedHead?.id && head?.id===journal.timeoutRecovery.id
+        && savedHead?.status==="prepared" && savedHead.submission?.prepared===true && !savedHead.submission.acceptedUserKey
+        && head?.submission?.prepared===true && !head.submission.acceptedUserKey
+        && savedHead.text===head.text && savedHead.submission.userKeyBefore===head.submission.userKeyBefore
+        && savedHead.submission.assistantSignatureBefore===head.submission.assistantSignatureBefore
+        && ownsPreparedComposer(head) && !manualPasteBlocksComposer()) {
+        clearComposerIfMatches(head.text);
+        captureQueueDiagnostic("timeout-owned-draft-cleared","response-timeout-rollover","before-send");
+      }
       if (journal.timeoutRecovery || !compatibleRolloverDraft(target,source) || !notice || normalizeText(getComposerText()) || rolloverSourceBusy(notice)) {
         if(await openCleanRolloverTab(journal)) return;
         // A browser/container may reject tabs.create. The same verified
@@ -6421,7 +6437,9 @@
 
   function beforeSendRecoveryEvidence(now=Date.now()) {
     const scope=state.scopeKey,path=location.pathname,head=state.queue[0];
-    if(!state.initialized || !head || !["pending","waiting"].includes(head.status) || head.submission || head.responseRetry || head.streamRecovery
+    const prepared=head?.status==="prepared" && head.submission?.prepared===true && !head.submission.acceptedUserKey;
+    if(!state.initialized || !head || (!prepared && (!["pending","waiting"].includes(head.status) || head.submission)) || head.responseRetry || head.streamRecovery
+      || (prepared && (!preparedViewMatches(head,true) || !ownsPreparedComposer(head)))
       || timeoutRolloverReceipt(state,scope,path,now)
       || !state.running || state.abort || state.userStopped || state.pausedReason || state.storageFault
       || state.scopeSwitching || state.leaseInterrupted || state.leaseTransferInFlight || state.rolloverId || state.rolloverJournal?.id
@@ -6433,7 +6451,7 @@
       || !(state.queueWaitSince>0) || now-state.queueWaitSince<60000
       || document.readyState!=="complete" || navigator.onLine===false
       || !isConversationViewCurrent() || getConversationTailGap() || getLatestConversationRole()!=="assistant"
-      || !responseRetryIdle() || normalizeText(getComposerText()) || findConversationLimitNotice() || findErrorRetryButton()
+      || !responseRetryIdle() || (!prepared && normalizeText(getComposerText())) || findConversationLimitNotice() || findErrorRetryButton()
       || getConversationWaitReason()!=="completion-control-missing"
       || [...document.querySelectorAll("[role='dialog'],[role='alertdialog'],[aria-modal='true']")].some(n=>isVisible(n)&&!isCqsUi(n))) return null;
     const user=getLatestUserTurn(),assistant=getLatestAssistantTurn();
@@ -6443,20 +6461,22 @@
       || owner.getAttribute("data-talvt-turn-state")!=="in_progress"
       || !assistant?.matches?.("[data-final-response][data-chatgpt-assistant-response]")
       || !isVisible(assistant) || isCqsUi(assistant) || !/^user:(?:id|virtual):/.test(key) || !signature) return null;
-    return {scope,path,head,user,key,signature};
+    return {scope,path,head,user,key,signature,prepared,submission:head.submission};
   }
 
   async function maybeRecoverBeforeSendCompletion(now=Date.now()) {
     const ev=beforeSendRecoveryEvidence(now);
     if(!ev) {beforeSendRecovery=null;return false;}
     const old=beforeSendRecovery;
-    const same=old?.scope===ev.scope && old.path===ev.path && old.head===ev.head && old.key===ev.key && old.signature===ev.signature;
+    const same=old?.scope===ev.scope && old.path===ev.path && old.head===ev.head && old.key===ev.key && old.signature===ev.signature
+      && old.prepared===ev.prepared && old.submission===ev.submission;
     const record=same?old:{...ev,since:now,at:0,status:"observed"};
     beforeSendRecovery=record;
     const stillCurrent=()=>{
       const current=beforeSendRecoveryEvidence();
       return Boolean(beforeSendRecovery===record && current && current.scope===ev.scope && current.path===ev.path
-        && current.head===ev.head && current.key===ev.key && current.signature===ev.signature);
+        && current.head===ev.head && current.key===ev.key && current.signature===ev.signature
+        && current.prepared===ev.prepared && current.submission===ev.submission);
     };
     if(record.probing || (record.at && now-record.at<60000) || record.status==="reload-budget-used") return false;
     const api=window.__CQS_CONVERSATION_API__;
@@ -6522,7 +6542,7 @@
         }
       } else streamObservation=null;
       reportQueueWait(reason, "before-send");
-      if(!retryItem && !preparedItem && reason==="completion-control-missing") {
+      if(!retryItem && reason==="completion-control-missing") {
         void maybeRecoverBeforeSendCompletion();
       } else beforeSendRecovery=null;
       if (!reason) {
@@ -7556,6 +7576,10 @@
         }
       }
       reportQueueWait(reason,"before-send");
+      // The previous turn can regress after the draft is inserted. Use the
+      // same terminal API verification as the ordinary before-send wait.
+      if(!item.responseRetry && reason==="completion-control-missing") void maybeRecoverBeforeSendCompletion();
+      else beforeSendRecovery=null;
       if(!send||reason) {stable=0;previous=null;return false;}
       if(send!==previous) {stable=0;previous=send;}
       return ++stable>=3?send:false;
