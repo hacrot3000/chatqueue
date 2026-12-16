@@ -5101,15 +5101,15 @@
         if(attempted) retained.push({...item,repeatRemaining:1,status:"uncertain",streamRecovery:null,responseRetry:null});
         else if(!recovery.beforeSend && recovery.originalSubmission) retained.push({...item,text:recovery.originalText,repeatRemaining:1,status:"uncertain",submission:recovery.originalSubmission,streamRecovery:null,responseRetry:null});
         const left=recovery.beforeSend?remaining:remaining==="unlimited"?"unlimited":remaining-1;
-        if(left==="unlimited"||left>0) pending.push({...item,id:item.id+"-rollover-"+id,text:recovery.originalText,repeatRemaining:left,status:"pending",submission:null,streamRecovery:null,responseRetry:null});
+        if(left==="unlimited"||left>0) pending.push({...item,id:item.id+"-rollover-"+id,text:recovery.originalText,repeatRemaining:left,status:"pending",submission:null,streamRecovery:null,responseRetry:null,waitStartedAt:0});
         continue;
       }
       if (["sending","uncertain","awaiting-response"].includes(item.status)) {
         // Preserve only the possibly submitted attempt in the source; all
         // never-attempted repetitions travel with the continuation.
         retained.push({...item,repeatRemaining:1,status:"uncertain",submission:item.submission||null});
-        if (remaining==="unlimited" || remaining>1) pending.push({...item,id:item.id+"-rollover-"+id,repeatRemaining:remaining==="unlimited"?"unlimited":remaining-1,status:"pending",submission:null,responseRetry:null});
-      } else pending.push({...item,repeatRemaining:remaining,status:"pending",submission:null,responseRetry:null});
+        if (remaining==="unlimited" || remaining>1) pending.push({...item,id:item.id+"-rollover-"+id,repeatRemaining:remaining==="unlimited"?"unlimited":remaining-1,status:"pending",submission:null,responseRetry:null,waitStartedAt:0});
+      } else pending.push({...item,repeatRemaining:remaining,status:"pending",submission:null,responseRetry:null,waitStartedAt:0});
     }
     return {
       source: {...saved, rolloverId:"", queue:retained, pausedReason:"error", failureCode:"conversation-length-limit", queueStartAt:0,
@@ -5584,16 +5584,19 @@
         || getScopeKeyForLocation()!==journal.scope || location.pathname!==journal.sourcePath)
         return blockRollover("source-state-changed");
       if (journal.timeoutRecovery || !compatibleRolloverDraft(target,source)) {
-        await openCleanRolloverTab(journal);
-        return;
+        if(await openCleanRolloverTab(journal)) return;
+        // A browser/container may reject tabs.create. The same verified
+        // route remains safe when there is no local draft to overwrite.
+        if(!journal.timeoutRecovery || !compatibleRolloverDraft(target,source)
+          || normalizeText(getComposerText()) || manualPasteBlocksComposer()) return;
       }
       const next={...stored,fallbackAt:Date.now()};
       if (!(await storageWriteKey(rolloverJournalKey(),next))) return;
       state.rolloverJournal=next;
       const liveNotice=findConversationLimitNotice();
-      if(!liveNotice || state.storageFault || state.userStopped || state.scopeKey!==journal.scope
+      if((!journal.timeoutRecovery && (!liveNotice || rolloverSourceBusy(liveNotice))) || state.storageFault || state.userStopped || state.scopeKey!==journal.scope
         || getScopeKeyForLocation()!==journal.scope || location.pathname!==journal.sourcePath
-        || normalizeText(getComposerText()) || rolloverSourceBusy(liveNotice)) return blockRollover("source-state-changed");
+        || normalizeText(getComposerText()) || (journal.timeoutRecovery && manualPasteBlocksComposer())) return blockRollover("source-state-changed");
       state.rolloverNavigationAt=Date.now();
       state.rolloverNavigationAttempts++;
       state.rolloverBlock="";
@@ -5899,7 +5902,7 @@
       sourceVerified:Boolean(projectFromConversationPath(path)||state.standaloneRolloverConfirmed&&isStandaloneConversationPath(path)),
       busy:!state.rolloverJournal?.timeoutRecovery && rolloverSourceBusy(notice),
       draft:!state.rolloverJournal?.timeoutRecovery && Boolean(normalizeText(getComposerText())),
-      ready:document.readyState==="complete" && Boolean(getComposerInput())
+      ready:Boolean(state.rolloverJournal?.timeoutRecovery) || (document.readyState==="complete" && Boolean(getComposerInput()))
     });
     const result=advanceRolloverWatchdog(state.rolloverWatchdog,mode,scope,path,state.rolloverJournal?.id);
     state.rolloverWatchdog=result.record;
