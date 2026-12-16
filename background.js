@@ -1299,8 +1299,14 @@
       || value.rolloverTransfer?.id || (value.queueStartAt && value.queueStartAt>now)
       || !["pending","waiting","prepared","sending","uncertain","awaiting-response"].includes(head.status)
       || value.queue.slice(1).some(row=>row.kind==="rollover" || row.submission || !["pending","waiting"].includes(row.status))) return null;
-    const sent=head.submission?.submittedAt?head.submission:head.responseRetry?.previousSubmission?.submittedAt?head.responseRetry.previousSubmission:null;
-    if(sent && (sent.scopeKey!==scope || sent.path!==path)) return null;
+    const sent=head.streamRecovery?.originalSubmission?.submittedAt?head.streamRecovery.originalSubmission:head.responseRetry?.previousSubmission?.submittedAt?head.responseRetry.previousSubmission:head.submission?.submittedAt?head.submission:null;
+    if(sent && (sent.scopeKey!==scope || sent.path!==path)) {
+      // The first accepted send may retain its original draft receipt
+      // after atomic draft-to-conversation lease migration.
+      const project=p=>String(p||"").match(/^\/g\/(g-p-[A-Za-z0-9_-]+)(?:\/|$)/)?.[1]||"";
+      if(!/^draft-tab:\d+$/.test(sent.scopeKey||"") || !sent.acceptedUserKey
+        || (project(path)?project(sent.path)!==project(path):sent.path!=="/")) return null;
+    }
     const since=Number(sent?.submittedAt || head.waitStartedAt);
     if(!Number.isFinite(since) || since<=0 || now-since<HARD_QUEUE_TIMEOUT_MS) return null;
     if(head.kind==="rollover" && !value.newConversationMessage?.trim()) return null;
