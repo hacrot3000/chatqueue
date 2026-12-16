@@ -38,13 +38,17 @@ async function runChecks(read, URLCtor = URL) {
       getComposerText:()=>composer,composerTextMatches:v=>v===composer,ensureQueueLeaseBeforeSend:async()=>{},
       storageSet:async()=>{writes.push({status:row.status,stop:submission.watchdogStopAt,retry:row.responseRetry?JSON.parse(JSON.stringify(row.responseRetry)):null});return true;},
       captureQueueDiagnostic:()=>{},showToast:()=>{},missingResponseRecoveryEvidence:()=>({scope,path,key})};
+    env.QueueHardTimeoutError=class QueueHardTimeoutError extends Error {};
     const f=new Function(...Object.keys(env),src+";return {stageResponseResend,handleResponseDeadline,responseRetryReady,responseWatchdogDue};")(...Object.values(env));
     liveKey="other";check("foreign receipt blocks watchdog resend",!await f.stageResponseResend(submission,"missing-response")&&writes.length===0);liveKey=key;
-    complete=true;check("completed response is not replayed",await f.handleResponseDeadline(submission)==="completion"&&writes.length===0);complete=false;
-    active=true;stopAvailable=false;let blocked=false;try{await f.handleResponseDeadline(submission);}catch(e){blocked=true;}
-    check("active response without safe Stop is preserved",blocked&&clicks===0&&row.status==="awaiting-response");stopAvailable=true;
-    check("deadline saves Stop intent before native click",await f.handleResponseDeadline(submission)==="wait"&&writes[0].stop===now&&clicks===1);
-    complete=true;check("stopped partial output stages same prompt rather than success",await f.handleResponseDeadline(submission)==="resend"&&row.status==="pending"&&row.responseRetry.stopped&&row.responseRetry.previousSubmission.acceptedUserKey===key&&row.repeatRemaining===1&&state.queue[1]===tail&&tail.repeatRemaining==="unlimited");
+    for(const scenario of [{complete:true,active:false,stopAvailable:true},{complete:false,active:true,stopAvailable:false},{complete:false,active:true,stopAvailable:true}]) {
+      ({complete,active,stopAvailable}=scenario);
+      let expired=false;try{await f.handleResponseDeadline(submission);}catch(e){expired=e instanceof env.QueueHardTimeoutError;}
+      check("deadline always exits old conversation without native Stop or resend",expired&&writes.length===0&&clicks===0&&row.status==="awaiting-response");
+    }
+    // Keep legacy staged retry receipts readable for migration from 0.9.87.
+    active=false;complete=false;submission.watchdogStopAt=now;
+    check("legacy stopped receipt can still be read by compatibility staging",await f.stageResponseResend(submission,"timeout")&&row.status==="pending"&&row.responseRetry.stopped&&row.responseRetry.previousSubmission.acceptedUserKey===key&&row.repeatRemaining===1&&state.queue[1]===tail&&tail.repeatRemaining==="unlimited");
     check("resend is eligible only with exact prior user and idle native controls",f.responseRetryReady(row));
     liveKey="other";check("changed user blocks staged resend",!f.responseRetryReady(row));liveKey=key;
     composer="unrelated";check("manual composer draft blocks staged resend",!f.responseRetryReady(row));composer="";
@@ -121,10 +125,61 @@ async function runChecks(read, URLCtor = URL) {
     now+=15000;await f.retryPausedAcceptedResponse();check("accepted recovery retries without fixed attempt limit",retries===2);
     state.userStopped=true;now+=15000;await f.retryPausedAcceptedResponse();check("user Stop takes precedence",retries===2);state.userStopped=false;
     state.pausedReason="condition-met";await f.retryPausedAcceptedResponse();check("Auto Stop takes precedence",retries===2);
-    check("response waiter reconciles terminal receipt before watchdog timeout",content.indexOf("await reconcileAcceptedCompletion(state.queue[0])")<content.indexOf("const result=await handleResponseDeadline(submission)"));
+    const waiter=extract(content,"  async function waitForResponseFinished(","  async function sendScheduledText(");
+    check("hard timeout precedes DOM reconciliation",waiter.indexOf("throwIfQueueHardTimeout();")>=0&&waiter.indexOf("throwIfQueueHardTimeout();")<waiter.indexOf("await reconcileAcceptedCompletion(state.queue[0])"));
     check("manual Retry and bootstrap completion reuse the accepted completion evidence",content.includes('const completedKey=ready()?await reconcileAcceptedCompletion(item,manual):""')&&content.includes("key=completedAcceptedSubmissionKey(current)||acceptedSubmissionKey(current)"));
   }
 
+  {
+    // time2.json: old timeout staged a resend that then paused before-send.
+    // timeout.json: Stop still visible; no terminal DOM state required.
+    const src=extract(content,"  const HARD_QUEUE_TIMEOUT_MS=","  function interruptedExecutionSourceVerified(")
+      +extract(content,"  function hasUntransferredRolloverWork(","  // Identical handoff-only draft settings");
+    const bsrc=extract(bg,"  const HARD_QUEUE_TIMEOUT_MS=","  function openRolloverCleanTab(");
+    const scope="conversation:abcdefgh",path="/g/g-p-test/c/abcdefgh",target="draft-tab:12",now=1801000;
+    const env={Date:{now:()=>now},normalizeRepeatRemaining:v=>v==="unlimited"?v:Number(v)||1,composeRolloverMessage:v=>v.newConversationMessage||"",rolloverBindingMatches:()=>true};
+    const f=new Function(...Object.keys(env),src+";return {timeoutRolloverReceipt,timeoutJournalMatches,rolloverSourceHandoffAllowed,planRollover,hasUntransferredRolloverWork};")(...Object.values(env));
+    const validator=new Function("Date",bsrc+";return timeoutJournalMatches;")(env.Date);
+    const receipt={scopeKey:scope,path,acceptedUserKey:"user:id:accepted:4:abcd",submittedAt:1000};
+    const head={id:"head",text:"tiếp tục",status:"awaiting-response",submission:receipt,repeatRemaining:1};
+    const later={id:"later",text:"next",status:"pending",repeatRemaining:3};
+    const saved={scopeKey:scope,rolloverId:"t",pausedReason:"error",newConversationMessage:"Start",autoStopEnabled:true,queue:[head,later]};
+    const proof=f.timeoutRolloverReceipt(saved,scope,path,now);
+    const journal={id:"t",scope,sourcePath:path,timeoutRecovery:proof,binding:{text:"Start"}};
+    check("30-minute timeout uses persisted timestamp at exact boundary",!f.timeoutRolloverReceipt(saved,scope,path,now-1)&&proof.since===1000);
+    check("timeout proof does not depend on completed response or native Stop",f.timeoutJournalMatches(saved,journal)&&validator(saved,journal));
+    check("foreign scope/path/head or premature journal rejected",!validator(saved,{...journal,sourcePath:"/c/foreignxx"})&&!validator(saved,{...journal,timeoutRecovery:{...proof,id:"other"}})&&!validator({...saved,queue:[{...head,submission:{...receipt,submittedAt:1001}},later]},journal));
+    const p=f.planRollover(saved,"t",target,journal);
+    check("single unfinished repetition is replayed in new chat after Start",p.target.queue.map(x=>x.text).join("|")==="Start|tiếp tục|next"&&p.target.queue[1].repeatRemaining===1&&p.target.queue[2].repeatRemaining===3);
+    check("old accepted receipt archived uncertain, not counted complete",p.source.queue.length===1&&p.source.queue[0].submission===receipt&&p.source.queue[0].status==="uncertain"&&!f.hasUntransferredRolloverWork(p.source));
+    check("timeout resets destination deadline and submission",p.target.queue.every(row=>row.waitStartedAt===0&&row.submission===null&&row.status==="pending")&&p.target.pausedReason==="");
+    const unlimited={...saved,queue:[{...head,repeatRemaining:"unlimited"},later]};
+    check("Unlimited survives timeout replay",f.planRollover(unlimited,"t",target,journal).target.queue[1].repeatRemaining==="unlimited");
+    const retry={...saved,queue:[{...head,status:"pending",submission:null,responseRetry:{previousSubmission:receipt,reason:"timeout"}},later]};
+    check("legacy staged resend retains original expired timestamp",f.timeoutRolloverReceipt(retry,scope,path,now).since===1000&&validator(retry,journal));
+    check("legacy resend metadata cleared while original command is replayed",f.planRollover(retry,"t",target,journal).target.queue[1].responseRetry===null);
+    const before={...saved,queue:[{...head,status:"waiting",submission:null,waitStartedAt:1000},later]};
+    check("unsent wait has same hard timeout with no accepted receipt",f.timeoutJournalMatches(before,journal)&&f.planRollover(before,"t",target,journal).source.queue.length===0);
+    const migrated={...saved,queue:[{...head,submission:{...receipt,scopeKey:"draft-tab:12",path:"/g/g-p-test/project"}},later]};
+    check("first prompt migrated draft receipt still expires",f.timeoutJournalMatches(migrated,journal)&&validator(migrated,journal));
+    const foreign={...migrated,queue:[{...migrated.queue[0],submission:{...migrated.queue[0].submission,path:"/g/g-p-other/project"}},later]};
+    check("cross-project draft receipt rejected",!f.timeoutJournalMatches(foreign,journal));
+    const empty={...saved,newConversationMessage:""};
+    check("no configured Start still retries ordinary prompt",f.planRollover(empty,"t",target,{...journal,binding:{text:""}}).target.queue[0].text==="tiếp tục");
+    const bootstrap={...saved,queue:[{...head,kind:"rollover",bootstrapPhase:"execute",text:"hãy thực hiện"},later]};
+    check("timed-out bootstrap restarts configured Start before remaining work",f.planRollover(bootstrap,"t",target,journal).target.queue.map(x=>x.text).join("|")==="Start|next");
+    check("manual Stop, Auto Stop, future schedule and transferred source block timeout",[{...saved,userStopped:true},{...saved,pausedReason:"condition-met"},{...saved,pausedReason:"stopped"},{...saved,queueStartAt:now+1},{...saved,rolloverTransfer:{id:"old"}}].every(v=>!f.timeoutRolloverReceipt(v,scope,path,now)));
+    const wait=extract(content,"  async function waitUntilReadyBeforeSend(","  // A prepared draft is owned");
+    const response=extract(content,"  async function waitForResponseFinished(","  async function sendScheduledText(");
+    check("both before-send and after-send enforce hard deadline",wait.includes("throwIfQueueHardTimeout();")&&response.includes("throwIfQueueHardTimeout();"));
+    check("expired response never calls same-chat resend or Stop handler",!response.includes("await handleResponseDeadline(")&&!response.includes("await stageResponseResend("));
+    check("timeout journal bypasses source DOM and opens clean background tab",content.includes("if (journal.timeoutRecovery || !compatibleRolloverDraft(target,source))")&&bg.includes("active:!journal.timeoutRecovery"));
+    check("paused expired watchdog retries use same rollover transaction",content.includes("await retryTimeoutRollover();return;")&&content.includes("prepareConversationRollover(scope,true)"));
+    const serialized=new Function("state","location","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function serializeQueueState(","  function storageSet(")+";return serializeQueueState;")({}, {pathname:path},v=>v||"",env.normalizeRepeatRemaining)(before,scope);
+    const restored={};
+    new Function("state","uid","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function applySavedQueueState(","  async function refreshQueueLimit(")+";return applySavedQueueState;")(restored,()=>"id",v=>v||"",env.normalizeRepeatRemaining)(JSON.parse(JSON.stringify(serialized)));
+    check("before-send timeout survives reload",restored.queue[0].waitStartedAt===1000&&restored.queue[0].status==="pending");
+  }
   {
     // 01q.json: native history mounted, newer turns below, valid lease.
     const source=extract(content,"  function getConversationTailGap(","  function isTerminalWorkElement(");
