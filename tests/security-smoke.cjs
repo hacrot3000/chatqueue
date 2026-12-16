@@ -133,6 +133,37 @@ async function runChecks(read, URLCtor = URL) {
   }
 
   {
+    // e1.json: timeout must leave only one active copy of the owned
+    // pre-click draft. Any manual edit or attachment must be preserved.
+    const scope="conversation:abcdefgh",path="/g/g-p-test/c/abcdefgh";
+    const journal={id:"tx",scope,sourcePath:path,timeoutRecovery:{id:"row"}};
+    const makeHead=()=>({id:"row",status:"prepared",text:"tiếp tục",submission:{prepared:true,userKeyBefore:"u",assistantSignatureBefore:"a"}});
+    const fixture=async ({manual=false,attachments=false,changedSnapshot=false,accepted=false,invalidPlan=false,stopped=false}={})=>{
+      const head=makeHead(),savedHead=makeHead();let cleared=0,opened=0,diagnostics=0;
+      if(changedSnapshot)savedHead.submission.userKeyBefore="other";
+      if(accepted)head.submission.acceptedUserKey="accepted";
+      const state={queue:[head],scopeKey:scope,tabId:1,rolloverJournal:journal,userStopped:stopped};
+      let draft=manual?"manual edit":head.text;
+      const env={state,Date:{now:()=>1000},location:{pathname:path},rolloverJournalKey:()=>"journal",
+        storageReadKey:async()=>journal,storageGet:async()=>({queue:[savedHead]}),validRolloverJournal:()=>true,planRollover:()=>!invalidPlan,
+        findConversationLimitNotice:()=>null,getScopeKeyForLocation:()=>scope,blockRollover:()=>false,
+        ownsPreparedComposer:item=>draft===item.text,manualPasteBlocksComposer:()=>attachments,
+        clearComposerIfMatches:()=>{draft="";cleared++;},captureQueueDiagnostic:()=>diagnostics++,
+        openCleanRolloverTab:async()=>{opened++;return true;},renderUi:()=>{}};
+      const src=extract(content,"  async function navigateCleanRollover(","  async function openCleanRolloverTab(");
+      await new Function(...Object.keys(env),src+";return navigateCleanRollover;")(...Object.values(env))(journal);
+      return {cleared,opened,diagnostics,draft};
+    };
+    const clean=await fixture();
+    check("verified timeout clears only owned pre-click draft before clean tab",clean.cleared===1&&clean.opened===1&&clean.diagnostics===1&&clean.draft==="");
+    for(const opt of [{manual:true},{attachments:true},{changedSnapshot:true},{accepted:true}]) {
+      const result=await fixture(opt);
+      check("unsafe source draft preserved: "+Object.keys(opt)[0],result.cleared===0&&result.opened===1&&result.draft!=="");
+    }
+    check("invalid durable plan does not clear or navigate",(await fixture({invalidPlan:true})).opened===0&&(await fixture({invalidPlan:true})).cleared===0);
+    check("manual Stop prevents draft cleanup and rollover",(await fixture({stopped:true})).opened===0&&(await fixture({stopped:true})).cleared===0);
+  }
+  {
     // connectionlimit.json: source stopped after tab creation, not commit.
     const scope="conversation:abcdefgh",path="/g/g-p-test/c/abcdefgh",origin="https://chatgpt.com",id="tx";
     const sourceKey="cqs_queue_sender_state_v5:"+encodeURIComponent(scope),localKey="cqs_rollover_tab_v1:1",destKey="cqs_rollover_tab_v1:2";
