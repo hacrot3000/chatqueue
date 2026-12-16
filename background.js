@@ -1399,7 +1399,25 @@
       // mutation chain. Never steal a journal while either scope is leased.
       const all=await queueLeaseStorage.get(null);
       const matches=Object.entries(all||{}).filter(([k,v])=>k.startsWith(prefix)&&v?.id===message.id&&v.scope===scope);
-      if(matches.length!==1) return {ok:false,reason:matches.length?"transfer-journal-conflict":"transfer-journal-missing"};
+      if(matches.length>1) return {ok:false,reason:"transfer-journal-conflict"};
+      if(!matches.length) {
+        // A crash can occur after persisting rolloverId but before writing
+        // the journal. Rebuild only from the authoritative source failure
+        // and exact route, with no live scope lock or competing journal.
+        if(all[localKey]?.id || source.rolloverTransfer?.id) return {ok:false,reason:"transfer-journal-missing"};
+        const {leases}=await readQueueLeaseState();
+        if(leases[scope]||leases["draft-tab:"+tabId]) return {ok:true,status:"pending"};
+        const timeout=source.failureCode==="response-timeout-rollover"?timeoutRolloverReceipt(source,scope,path):null;
+        const length=source.failureCode==="conversation-length-limit"&&String(source.newConversationMessage||"").trim();
+        if(!timeout&&!length) return {ok:false,reason:"transfer-journal-missing"};
+        const execution=!timeout&&source.queue.some(row=>row.kind==="rollover")?interruptedExecutionReceipt(source):null;
+        const journal={id:message.id,scope,sourcePath:path,project:route?route[1]:"standalone",createdAt:Date.now(),
+          navigationIntent:true,cleanProjectRoute:true,...(standalone?{standaloneConfirmed:true}:{}),
+          ...(timeout?{timeoutRecovery:timeout}:{}),...(execution?{interruptedExecution:execution}:{})};
+        if(!rolloverSourceHandoffAllowed(source,journal)) return {ok:false,reason:"source-plan-invalid"};
+        await queueLeaseStorage.set({[localKey]:journal});
+        return {ok:true,status:"reclaimed",journal};
+      }
       const [ownerKey,journal]=matches[0],owner=Number(ownerKey.slice(prefix.length));
       if(!Number.isInteger(owner)||owner<0||journal.sourcePath!==path||journal.navigationIntent!==true
         || journal.project!==(route?route[1]:"standalone")||!Number.isFinite(journal.createdAt)
