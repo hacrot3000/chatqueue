@@ -252,7 +252,7 @@ async function runChecks(read, URLCtor = URL) {
     const restored={};
     new Function("state","uid","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function applySavedQueueState(","  async function refreshQueueLimit(")+";return applySavedQueueState;")(restored,()=>"id",v=>v||"",v=>v)(JSON.parse(JSON.stringify(serialized)));
     check("before-send reload budget survives reload without consuming repetition",restored.queue[0].beforeSendReloadKey===head.beforeSendReloadKey&&restored.queue[0].status==="pending"&&restored.queue[0].repeatRemaining==="unlimited");
-    check("recovery is wired to regular pre-send wait, not a readiness bypass",content.includes("void maybeRecoverBeforeSendCompletion();")&&content.includes("if(!reason)")===false?false:content.includes("void maybeRecoverBeforeSendCompletion();")&&content.includes("if (!reason) {"));
+    check("recovery is wired to regular pre-send wait, not a readiness bypass",content.includes("void maybeRecoverBeforeSendCompletion();")&&content.includes("if (!reason) {"));
   }
   {
     const source=extract(bg,"  const QUEUE_WAKE_ALARM=","  const SCHEDULE_STORAGE_KEY");
