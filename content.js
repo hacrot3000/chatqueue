@@ -5655,7 +5655,7 @@
 
   async function recoverConversationRollover(targetScope) {
     const journal = state.rolloverJournal;
-    if (!journal?.id || state.rolloverRecovering || state.storageFault || !(firefoxApi||chromeApi)?.storage?.local) return false;
+    if (!journal?.id || state.rolloverRecovering || state.storageFault || state.userStopped || state.abort || !(firefoxApi||chromeApi)?.storage?.local) return false;
     if (!validRolloverJournal(journal)) return blockRollover("invalid-transfer-journal");
     // Hidden/discarded tabs may resume hours later. The durable source
     // transaction and exact project, checked under locks, establish validity.
@@ -5664,7 +5664,8 @@
     if (!isVerifiedProjectDraft(location.pathname,journal.project)
       || !validRolloverJournal(journal)) return blockRollover("target-project-unverified");
     if (!getComposerInput()) return blockRollover("target-composer-missing");
-    if (normalizeText(getComposerText()) || hasBusyEvidence() || getConversationTurns().length) return blockRollover("target-not-empty");
+    if (normalizeText(getComposerText()) || hasBusyEvidence() || getConversationTurns().length
+      || rolloverComposerHasAttachments() || getActiveDictationControl() || getTranscriptionIndicator()) return blockRollover("target-not-empty");
     state.rolloverRecovering = true;
     const locks = [];
     try {
@@ -5677,7 +5678,8 @@
       const stored=await storageReadKey(rolloverJournalKey());
       if (stored?.id!==journal.id || !saved || !compatibleRolloverDraft(target,saved)
         || targetScope!==getScopeKeyForLocation() || !isVerifiedProjectDraft(location.pathname,journal.project)
-        || normalizeText(getComposerText()) || getConversationTurns().length || hasBusyEvidence()) return blockRollover("target-state-changed");
+        || state.userStopped || state.abort || state.storageFault || normalizeText(getComposerText()) || getConversationTurns().length || hasBusyEvidence()
+        || rolloverComposerHasAttachments() || getActiveDictationControl() || getTranscriptionIndicator()) return blockRollover("target-state-changed");
       const plan = planRollover(saved,journal.id,targetScope,stored);
       if (!plan || (journal.project==="standalone"&&saved.standaloneRolloverConfirmed!==true)) return blockRollover("source-plan-invalid");
       if (locks.some(lock=>lock.expiresAt<=Date.now()+1000)) return blockRollover("transfer-lock-expiring");
