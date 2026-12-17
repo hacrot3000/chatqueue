@@ -5606,6 +5606,7 @@
     state.rolloverRecovering=true;
     state.rolloverNavigationAt=Date.now();
     try {
+      await state.pendingPersist;
       const stored=await storageReadKey(rolloverJournalKey());
       const source=await storageGet(journal.scope), target=await storageGet("draft-tab:"+state.tabId);
       if (!validRolloverJournal(stored) || stored.id!==journal.id || !planRollover(source||{},journal.id,"draft-tab:"+state.tabId,stored))
@@ -5614,7 +5615,7 @@
       const sourceCurrent=()=>!state.storageFault && !state.userStopped && !state.abort && !state.running
         && !state.scopeSwitching && !state.scheduledSendActive && state.rolloverJournal?.id===journal.id
         && state.scopeKey===journal.scope && getScopeKeyForLocation()===journal.scope && location.pathname===journal.sourcePath;
-      if (!sourceCurrent()) return blockRollover("source-state-changed");
+      if (!sourceCurrent() || state.rolloverId!==journal.id) return blockRollover("source-state-changed");
       if(!compatibleRolloverDraft(target,source)) return blockRollover("target-draft-occupied");
       // Rate limit persisted across reloads if the browser returns to source.
       if(stored.sameTabNavigationAt>0 && Date.now()-stored.sameTabNavigationAt<15000) return false;
@@ -5627,7 +5628,8 @@
         && head?.submission?.prepared===true && !head.submission.acceptedUserKey
         && savedHead.text===head.text && savedHead.submission.userKeyBefore===head.submission.userKeyBefore
         && savedHead.submission.assistantSignatureBefore===head.submission.assistantSignatureBefore
-        && ownsPreparedComposer(head) && !manualPasteBlocksComposer()) {
+        && ownsPreparedComposer(head) && !manualPasteBlocksComposer()
+        && !rolloverComposerHasAttachments() && !getActiveDictationControl() && !getTranscriptionIndicator()) {
         clearComposerIfMatches(head.text);
         captureQueueDiagnostic("timeout-owned-draft-cleared","response-timeout-rollover","before-send");
       }
@@ -5642,7 +5644,7 @@
       if(!destination) return blockRollover("target-project-unverified");
       if (!(await storageWriteKey(rolloverJournalKey(),next))) return;
       state.rolloverJournal=next;
-      if(!sourceCurrent() || !composerSafe() || (!journal.timeoutRecovery && rolloverSourceBusy(findConversationLimitNotice())))
+      if(!sourceCurrent() || state.rolloverId!==journal.id || !composerSafe() || (!journal.timeoutRecovery && rolloverSourceBusy(findConversationLimitNotice())))
         return blockRollover("source-state-changed");
       state.rolloverNavigationAt=Date.now();
       state.rolloverNavigationAttempts++;
