@@ -137,24 +137,25 @@ async function runChecks(read, URLCtor = URL) {
     const scope="conversation:abcdefgh",path="/g/g-p-test/c/abcdefgh",destination="/g/g-p-test/project";
     const journal={id:"tx",scope,sourcePath:path,timeoutRecovery:{id:"row"}};
     const makeHead=()=>({id:"row",status:"prepared",text:"tiếp tục",submission:{prepared:true,userKeyBefore:"u",assistantSignatureBefore:"a"}});
-    const fixture=async ({manual=false,attachments=false,changedSnapshot=false,accepted=false,invalidPlan=false,stopped=false,occupied=false,saveFail=false,changedDuringSave=false,limit=false,busy=false,priorNav=false,dictation=false,foreign=false}={})=>{
+    const fixture=async ({manual=false,attachments=false,changedSnapshot=false,accepted=false,invalidPlan=false,stopped=false,occupied=false,archiveAllowed=false,saveFail=false,changedDuringSave=false,limit=false,busy=false,priorNav=false,dictation=false,foreign=false}={})=>{
       const head=makeHead(),savedHead=makeHead();let cleared=0,opened=0,diagnostics=0,saved=0,reason="",order=[];
       if(changedSnapshot)savedHead.submission.userKeyBefore="other";
       if(accepted)head.submission.acceptedUserKey="accepted";
       const tx={...journal,...(limit?{timeoutRecovery:null}:{}),...(priorNav?{sameTabNavigationAt:9000}:{})};
       const state={queue:[head],scopeKey:scope,tabId:1,rolloverId:tx.id,rolloverJournal:tx,userStopped:stopped,rolloverNavigationAttempts:0};
-      let draft=manual?"manual edit":limit?"":head.text;
+      let draft=manual?"manual edit":limit?"":head.text,archiveCalls=0;
       const env={state,Date:{now:()=>10000},location:{pathname:path,assign:p=>{if(p!==destination)throw Error("wrong route");opened++;order.push("navigate");}},rolloverJournalKey:()=>"journal",
         storageReadKey:async()=>tx,storageGet:async key=>key===scope?{queue:[savedHead]}:{queue:occupied?[{}]:[]},validRolloverJournal:()=>true,planRollover:()=>!invalidPlan,
         findConversationLimitNotice:()=>limit?{}:null,getScopeKeyForLocation:()=>foreign?"conversation:other":scope,blockRollover:r=>{reason=r;return false;},
         compatibleRolloverDraft:target=>!target.queue.length,normalizeText:v=>String(v||"").trim(),getComposerText:()=>draft,
+        sendExtensionMessage:async m=>{archiveCalls++;if(m.type!=="CQS_ROLLOVER_ARCHIVE_DRAFT"||m.id!==tx.id||!archiveAllowed)return {ok:false,reason:"target-draft-occupied"};occupied=false;return {ok:true};},
         ownsPreparedComposer:item=>draft===item.text,manualPasteBlocksComposer:()=>false,rolloverComposerHasAttachments:()=>attachments,
         getActiveDictationControl:()=>dictation,getTranscriptionIndicator:()=>false,rolloverSourceBusy:()=>busy,
         clearComposerIfMatches:()=>{draft="";cleared++;},captureQueueDiagnostic:()=>diagnostics++,
         rolloverProjectPath:()=>destination,storageWriteKey:async()=>{saved++;order.push("save");if(changedDuringSave)draft="manual edit";return !saveFail;},renderUi:()=>{}};
       const src=extract(content,"  async function navigateCleanRollover(","  async function recoverConversationRollover(");
       await new Function(...Object.keys(env),src+";return navigateCleanRollover;")(...Object.values(env))(tx);
-      return {cleared,opened,diagnostics,draft,saved,reason,order,state};
+      return {cleared,opened,diagnostics,draft,saved,reason,order,state,archiveCalls};
     };
     const clean=await fixture();
     check("verified timeout clears only owned pre-click draft and navigates same tab",clean.cleared===1&&clean.opened===1&&clean.diagnostics===1&&clean.draft===""&&clean.order.join(",")==="save,navigate"&&clean.state.rolloverId==="tx"&&clean.state.rolloverJournal.id==="tx");
@@ -164,8 +165,12 @@ async function runChecks(read, URLCtor = URL) {
     }
     for(const opt of [{invalidPlan:true},{stopped:true},{occupied:true},{foreign:true},{priorNav:true}]) {
       const result=await fixture(opt);
-      check("unsafe navigation blocked: "+Object.keys(opt)[0],result.opened===0&&result.cleared===0);
+      check("unsafe navigation blocked: "+Object.keys(opt)[0],result.opened===0&&(opt.occupied||result.cleared===0));
     }
+    const isolated=await fixture({occupied:true,archiveAllowed:true,limit:true});
+    check("occupied draft is archived before same-tab navigation",isolated.archiveCalls===1&&isolated.opened===1);
+    const occupiedManual=await fixture({occupied:true,archiveAllowed:true,manual:true});
+    check("manual source text prevents draft archival",occupiedManual.archiveCalls===0&&occupiedManual.opened===0);
     check("journal write failure prevents navigation",(await fixture({saveFail:true})).opened===0);
     check("manual edit during journal save prevents navigation",(await fixture({changedDuringSave:true})).opened===0);
     check("timeout can leave an active response in old conversation",(await fixture({busy:true})).opened===1);

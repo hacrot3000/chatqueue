@@ -5664,12 +5664,6 @@
         && !state.scopeSwitching && !state.scheduledSendActive && state.rolloverJournal?.id===journal.id
         && state.scopeKey===journal.scope && getScopeKeyForLocation()===journal.scope && location.pathname===journal.sourcePath;
       if (!sourceCurrent() || state.rolloverId!==journal.id) return blockRollover("source-state-changed");
-      if(!compatibleRolloverDraft(target,source)) {
-        const result=await sendExtensionMessage({type:"CQS_ROLLOVER_ARCHIVE_DRAFT",id:journal.id});
-        if(!result?.ok || !sourceCurrent() || !compatibleRolloverDraft(await storageGet("draft-tab:"+state.tabId),source))
-          return blockRollover(result?.reason||"target-draft-occupied");
-        captureQueueDiagnostic("occupied-draft-archived","rollover-draft-isolated","rollover");
-      }
       // Rate limit persisted across reloads if the browser returns to source.
       if(stored.sameTabNavigationAt>0 && Date.now()-stored.sameTabNavigationAt<15000) return false;
       // The validated journal and saved source contain the entire unsent
@@ -5692,6 +5686,14 @@
         && !rolloverComposerHasAttachments() && !getActiveDictationControl() && !getTranscriptionIndicator();
       if(!composerSafe()) return blockRollover("source-draft");
       if(!journal.timeoutRecovery && rolloverSourceBusy(notice)) return blockRollover("source-busy");
+      if(!compatibleRolloverDraft(target,source)) {
+        const result=await sendExtensionMessage({type:"CQS_ROLLOVER_ARCHIVE_DRAFT",id:journal.id});
+        if(!result?.ok || !sourceCurrent() || !compatibleRolloverDraft(await storageGet("draft-tab:"+state.tabId),source))
+          return blockRollover(result?.reason||"target-draft-occupied");
+        captureQueueDiagnostic("occupied-draft-archived","rollover-draft-isolated","rollover");
+      }
+      if(!sourceCurrent() || !composerSafe() || (!journal.timeoutRecovery && rolloverSourceBusy(findConversationLimitNotice())))
+        return blockRollover("source-state-changed");
       const next={...stored,cleanProjectRoute:true,fallbackAt:Date.now(),sameTabNavigationAt:Date.now()};
       const destination=rolloverProjectPath(next);
       if(!destination) return blockRollover("target-project-unverified");
