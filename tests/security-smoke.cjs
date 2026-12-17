@@ -177,6 +177,40 @@ async function runChecks(read, URLCtor = URL) {
     check("content rollover has no tab-open path",!content.includes("openCleanRolloverTab(")&&!content.includes('type:"CQS_ROLLOVER_CLEAN_TAB"'));
   }
   {
+    // A reload on the project landing page commits the queue exactly once
+    // to the existing tab's draft scope, then releases both scope locks.
+    const scope="conversation:abcdefgh",targetScope="draft-tab:12",path="/g/g-p-test/project";
+    const journal={id:"tx",scope,project:"g-p-test",sourcePath:"/g/g-p-test/c/abcdefgh",createdAt:1000};
+    const fixture=async ({foreign=false,occupied=false,revoked=false,stopped=false,attachment=false,stopDuringAcquire=false,saveFail=false}={})=>{
+      const source={scopeKey:scope,rolloverId:"tx",queue:[{id:"row",text:"next"}],pausedReason:"error"};
+      const target={scopeKey:targetScope,queue:occupied?[{id:"other"}]:[]};
+      const state={scopeKey:targetScope,rolloverJournal:journal,userStopped:stopped};
+      let writes=[],acquired=[],released=[],applied=null,failed=false;
+      const env={state,Date:{now:()=>2000},location:{pathname:foreign?"/g/g-p-other/project":path},
+        firefoxApi:{storage:{local:{set:async v=>{if(saveFail)throw Error("disk");writes.push(v);}}}},chromeApi:null,
+        validRolloverJournal:()=>true,isDraftScope:s=>s===targetScope,getScopeKeyForLocation:()=>targetScope,
+        isVerifiedProjectDraft:p=>p===path,getComposerInput:()=>({}),normalizeText:v=>String(v||"").trim(),getComposerText:()=>"",
+        hasBusyEvidence:()=>false,getConversationTurns:()=>[],rolloverComposerHasAttachments:()=>attachment,
+        getActiveDictationControl:()=>false,getTranscriptionIndicator:()=>false,blockRollover:()=>false,
+        sendLeaseMessage:async m=>{if(m.type.endsWith("ACQUIRE")){acquired.push(m.scopeKey);if(stopDuringAcquire)state.userStopped=true;return {ok:true,token:"lease",expiresAt:100000};}released.push(m.scopeKey);return {ok:true};},
+        storageGet:async s=>s===scope?source:target,storageReadKey:async()=>revoked?null:journal,
+        rolloverJournalKey:()=>"journal:12",getScopedStorageKey:s=>s,compatibleRolloverDraft:t=>!t.queue.length,
+        planRollover:(s,id,d)=>({source:{...s,rolloverId:"",queue:[],rolloverTransfer:{id}},target:{scopeKey:d,queue:[{id:"rollover-tx",kind:"rollover",text:"Start"},...s.queue]}}),
+        applySavedQueueState:v=>{applied=v;},resetResponseMonitor:()=>{},markManagerDirty:()=>{},renderUi:()=>{},storageFailure:()=>{failed=true;}};
+      const fn=new Function(...Object.keys(env),extract(content,"  async function recoverConversationRollover(","  function rolloverDraftMatchesConversation(")+";return recoverConversationRollover;")(...Object.values(env));
+      const first=await fn(targetScope),second=await fn(targetScope);
+      return {first,second,writes,acquired,released,applied,failed};
+    };
+    const ok=await fixture();
+    check("same-tab reload commits source target and journal atomically once",ok.first&&!ok.second&&ok.writes.length===1&&ok.writes[0]["journal:12"]===null&&ok.writes[0][scope].rolloverId===""&&ok.writes[0][targetScope].queue.length===2);
+    check("same tab draft queue resumes with configured Start and original row",ok.applied.scopeKey===targetScope&&ok.applied.savedPath===path&&ok.applied.queue.map(x=>x.text).join("|")==="Start|next");
+    check("both scope locks released",ok.acquired.join("|")===scope+"|"+targetScope&&ok.released.join("|")===ok.acquired.join("|"));
+    for(const opt of [{foreign:true},{occupied:true},{revoked:true},{stopped:true},{attachment:true},{stopDuringAcquire:true},{saveFail:true}]){
+      const result=await fixture(opt);
+      check("no commit for unsafe destination: "+Object.keys(opt)[0],!result.first&&!result.second&&result.writes.length===0&&!result.applied&&result.acquired.length===result.released.length);
+    }
+  }
+  {
     // connectionlimit.json: source stopped after tab creation, not commit.
     const scope="conversation:abcdefgh",path="/g/g-p-test/c/abcdefgh",origin="https://chatgpt.com",id="tx";
     const sourceKey="cqs_queue_sender_state_v5:"+encodeURIComponent(scope),localKey="cqs_rollover_tab_v1:1",destKey="cqs_rollover_tab_v1:2";
@@ -1082,7 +1116,7 @@ async function runChecks(read, URLCtor = URL) {
     const scope="conversation:abcdefgh",target="draft-tab:12",journal={id:"test",scope,cleanProjectRoute:true};
     const value={scopeKey:scope,rolloverId:"test",rolloverJournal:journal,rolloverNavigationAt:0,rolloverNavigationAttempts:0,pausedReason:"error",newConversationMessage:"Start",queue:[{id:"q",text:"tiếp",status:"waiting",repeatRemaining:"unlimited"}]};
     check("text-only native limit allows verified clean journal navigation",helpers.canRetryRolloverNavigation(value,warning,10000));
-    check("legacy route still requires native button",!helpers.canRetryRolloverNavigation({...value,rolloverJournal:{...journal,cleanProjectRoute:false}},warning,10000));
+    check("legacy route also navigates in same tab without native button",helpers.canRetryRolloverNavigation({...value,rolloverJournal:{...journal,cleanProjectRoute:false}},warning,10000));
     check("durable clean-route journal survives vanished native notice; mismatched ID blocks retry",helpers.canRetryRolloverNavigation(value,null,10000)&&!helpers.canRetryRolloverNavigation({...value,rolloverId:"different"},warning,10000));
     check("navigation retry retains cooldown and attempt budget",!helpers.canRetryRolloverNavigation({...value,rolloverNavigationAt:8000},warning,10000)&&!helpers.canRetryRolloverNavigation({...value,rolloverNavigationAttempts:3},warning,10000));
     const idle={...value,rolloverId:"",rolloverJournal:null,pausedReason:""};
