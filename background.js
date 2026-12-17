@@ -1291,12 +1291,41 @@
     return {id:head.id,scope:value.scopeKey,path:sent.path,userKey:sent.acceptedUserKey,ackKey:ack.userKey};
   }
 
+  // A committed transfer archives only attempts that existed at commit.
+  // A later submission in the same source conversation is new work.
+  function archivedRolloverAttempt(value,item) {
+    const transfer=value.rolloverTransfer;
+    if(!transfer?.id || !["sending","uncertain","awaiting-response"].includes(item?.status)) return false;
+    const sentAt=Number(item.submission?.submittedAt), committedAt=Number(transfer.at);
+    return !(Number.isFinite(sentAt)&&Number.isFinite(committedAt)&&committedAt>0&&sentAt>committedAt);
+  }
+
+  function lengthReplayReceipt(value,scope,path) {
+    const head=value?.queue?.[0],sent=head?.submission;
+    if(!head?.id || !head.text?.trim() || head.kind==="rollover" || head.streamRecovery || head.responseRetry
+      || value.scopeKey!==scope || !scope?.startsWith("conversation:") || value.userStopped
+      || ["stopped","condition-met"].includes(value.pausedReason) || archivedRolloverAttempt(value,head)
+      || !["sending","uncertain","awaiting-response"].includes(head.status)
+      || !sent || sent.prepared===true || sent.scopeKey!==scope || sent.path!==path
+      || !Number.isFinite(sent.submittedAt) || sent.submittedAt<=0
+      || !/^user:(?:id|virtual):/.test(sent.acceptedUserKey||"")) return null;
+    return {id:head.id,scope,path,userKey:sent.acceptedUserKey,submittedAt:sent.submittedAt};
+  }
+
+  function lengthReplayMatches(value,journal) {
+    const proof=journal?.lengthRecovery;
+    if(!proof || journal.timeoutRecovery || journal.interruptedExecution || proof.scope!==journal.scope || proof.path!==journal.sourcePath) return false;
+    const actual=lengthReplayReceipt(value,proof.scope,proof.path);
+    return Boolean(actual && (value.failureCode||value.lastFailureCode)==="conversation-length-limit"
+      && ["id","scope","path","userKey","submittedAt"].every(k=>actual[k]===proof[k]));
+  }
+
   const HARD_QUEUE_TIMEOUT_MS=1800000;
   function timeoutRolloverReceipt(value,scope,path,now=Date.now()) {
     const head=value?.queue?.[0];
     if(!head?.id || !head.text?.trim() || value.scopeKey!==scope || !scope?.startsWith("conversation:")
       || value.userStopped || ["stopped","condition-met"].includes(value.pausedReason)
-      || value.rolloverTransfer?.id || (value.queueStartAt && value.queueStartAt>now)
+      || archivedRolloverAttempt(value,head) || (value.queueStartAt && value.queueStartAt>now)
       || !["pending","waiting","prepared","sending","uncertain","awaiting-response"].includes(head.status)
       || value.queue.slice(1).some(row=>row.kind==="rollover" || row.submission || !["pending","waiting"].includes(row.status))) return null;
     const sent=head.streamRecovery?.originalSubmission?.submittedAt?head.streamRecovery.originalSubmission:head.responseRetry?.previousSubmission?.submittedAt?head.responseRetry.previousSubmission:head.submission?.submittedAt?head.submission:null;
@@ -1322,7 +1351,8 @@
   }
 
   function rolloverSourceHandoffAllowed(value,journal) {
-    if(journal?.timeoutRecovery) return timeoutJournalMatches(value,journal);
+    if(journal?.timeoutRecovery) return !journal.lengthRecovery && timeoutJournalMatches(value,journal);
+    if(journal?.lengthRecovery) return lengthReplayMatches(value,journal);
     const proof=journal?.interruptedExecution;
     if(!Array.isArray(value?.queue)) return false;
     if(!value.queue.some(item=>item.kind==="rollover")) return !proof;
@@ -1348,7 +1378,7 @@
       const source=await storageGet(key(journal.scope));
       if (!source || source.scopeKey!==journal.scope || (journal.binding && (journal.binding.scope!==journal.scope || journal.binding.raw!==source.newConversationMessage || journal.binding.autoStopEnabled!==(source.autoStopEnabled===true))) || source.rolloverId!==journal.id || source.pausedReason!=="error" || (standalone&&source.standaloneRolloverConfirmed!==true) || (!journal.timeoutRecovery && !String(source.newConversationMessage||"").trim())
         || !Array.isArray(source.queue) || !source.queue.length || !rolloverSourceHandoffAllowed(source,journal)
-        || (source.rolloverTransfer?.id && !source.queue.some(item=>!["sending","uncertain","awaiting-response"].includes(item.status)
+        || (source.rolloverTransfer?.id && !source.queue.some(item=>!archivedRolloverAttempt(source,item)
           || item.repeatRemaining==="unlimited" || Number.isSafeInteger(item.repeatRemaining)&&item.repeatRemaining>1))) return {ok:false,reason:"source-plan-invalid"};
       const oldDraft="draft-tab:"+tabId;
       const {leases}=await readQueueLeaseState();
@@ -1404,7 +1434,7 @@
         // A crash can occur after persisting rolloverId but before writing
         // the journal. Rebuild only from the authoritative source failure
         // and exact route, with no live scope lock or competing journal.
-        if(all[localKey]?.id || source.rolloverTransfer?.id) return {ok:false,reason:"transfer-journal-missing"};
+        if(all[localKey]?.id || (source.rolloverTransfer?.id && !source.queue.some(item=>!archivedRolloverAttempt(source,item)))) return {ok:false,reason:"transfer-journal-missing"};
         const {leases}=await readQueueLeaseState();
         if(leases[scope]||leases["draft-tab:"+tabId]) return {ok:true,status:"pending"};
         const timeout=source.failureCode==="response-timeout-rollover"?timeoutRolloverReceipt(source,scope,path):null;
