@@ -5027,12 +5027,41 @@
     return {id:head.id,scope:value.scopeKey,path:sent.path,userKey:sent.acceptedUserKey,ackKey:ack.userKey};
   }
 
+  // A committed transfer archives only attempts that existed at commit.
+  // A later submission in the same source conversation is new work.
+  function archivedRolloverAttempt(value,item) {
+    const transfer=value.rolloverTransfer;
+    if(!transfer?.id || !["sending","uncertain","awaiting-response"].includes(item?.status)) return false;
+    const sentAt=Number(item.submission?.submittedAt), committedAt=Number(transfer.at);
+    return !(Number.isFinite(sentAt)&&Number.isFinite(committedAt)&&committedAt>0&&sentAt>committedAt);
+  }
+
+  function lengthReplayReceipt(value,scope,path) {
+    const head=value?.queue?.[0],sent=head?.submission;
+    if(!head?.id || !head.text?.trim() || head.kind==="rollover" || head.streamRecovery || head.responseRetry
+      || value.scopeKey!==scope || !scope?.startsWith("conversation:") || value.userStopped
+      || ["stopped","condition-met"].includes(value.pausedReason) || archivedRolloverAttempt(value,head)
+      || !["sending","uncertain","awaiting-response"].includes(head.status)
+      || !sent || sent.prepared===true || sent.scopeKey!==scope || sent.path!==path
+      || !Number.isFinite(sent.submittedAt) || sent.submittedAt<=0
+      || !/^user:(?:id|virtual):/.test(sent.acceptedUserKey||"")) return null;
+    return {id:head.id,scope,path,userKey:sent.acceptedUserKey,submittedAt:sent.submittedAt};
+  }
+
+  function lengthReplayMatches(value,journal) {
+    const proof=journal?.lengthRecovery;
+    if(!proof || journal.timeoutRecovery || journal.interruptedExecution || proof.scope!==journal.scope || proof.path!==journal.sourcePath) return false;
+    const actual=lengthReplayReceipt(value,proof.scope,proof.path);
+    return Boolean(actual && (value.failureCode||value.lastFailureCode)==="conversation-length-limit"
+      && ["id","scope","path","userKey","submittedAt"].every(k=>actual[k]===proof[k]));
+  }
+
   const HARD_QUEUE_TIMEOUT_MS=1800000;
   function timeoutRolloverReceipt(value,scope,path,now=Date.now()) {
     const head=value?.queue?.[0];
     if(!head?.id || !head.text?.trim() || value.scopeKey!==scope || !scope?.startsWith("conversation:")
       || value.userStopped || ["stopped","condition-met"].includes(value.pausedReason)
-      || value.rolloverTransfer?.id || (value.queueStartAt && value.queueStartAt>now)
+      || archivedRolloverAttempt(value,head) || (value.queueStartAt && value.queueStartAt>now)
       || !["pending","waiting","prepared","sending","uncertain","awaiting-response"].includes(head.status)
       || value.queue.slice(1).some(row=>row.kind==="rollover" || row.submission || !["pending","waiting"].includes(row.status))) return null;
     const sent=head.streamRecovery?.originalSubmission?.submittedAt?head.streamRecovery.originalSubmission:head.responseRetry?.previousSubmission?.submittedAt?head.responseRetry.previousSubmission:head.submission?.submittedAt?head.submission:null;
@@ -5060,7 +5089,8 @@
   }
 
   function rolloverSourceHandoffAllowed(value,journal) {
-    if(journal?.timeoutRecovery) return timeoutJournalMatches(value,journal);
+    if(journal?.timeoutRecovery) return !journal.lengthRecovery && timeoutJournalMatches(value,journal);
+    if(journal?.lengthRecovery) return lengthReplayMatches(value,journal);
     const proof=journal?.interruptedExecution;
     if(!Array.isArray(value?.queue)) return false;
     if(!value.queue.some(item=>item.kind==="rollover")) return !proof;
@@ -5087,7 +5117,7 @@
   function hasUntransferredRolloverWork(value) {
     if(!value.queue?.length) return false;
     if(!value.rolloverTransfer?.id) return true;
-    return value.queue.some(item=>!["sending","uncertain","awaiting-response"].includes(item.status)
+    return value.queue.some(item=>!archivedRolloverAttempt(value,item)
       || item.repeatRemaining==="unlimited" || normalizeRepeatRemaining(item.repeatRemaining)>1);
   }
 
@@ -5112,7 +5142,8 @@
         // Preserve only the possibly submitted attempt in the source; all
         // never-attempted repetitions travel with the continuation.
         retained.push({...item,repeatRemaining:1,status:"uncertain",submission:item.submission||null});
-        if (remaining==="unlimited" || remaining>1) pending.push({...item,id:item.id+"-rollover-"+id,repeatRemaining:remaining==="unlimited"?"unlimited":remaining-1,status:"pending",submission:null,responseRetry:null,waitStartedAt:0});
+        const replay=marker?.lengthRecovery?.id===item.id && lengthReplayMatches(saved,marker);
+        if (replay || remaining==="unlimited" || remaining>1) pending.push({...item,id:item.id+"-rollover-"+id,repeatRemaining:replay?remaining:remaining==="unlimited"?"unlimited":remaining-1,status:"pending",submission:null,responseRetry:null,waitStartedAt:0});
       } else pending.push({...item,repeatRemaining:remaining,status:"pending",submission:null,responseRetry:null,waitStartedAt:0});
     }
     return {
@@ -5429,8 +5460,15 @@
     if (state.abort || state.userStopped || state.storageFault || getScopeKeyForLocation() !== scope) return blockRollover("source-state-changed");
     if (state.rolloverId || state.rolloverJournal?.id) return blockRollover("transfer-already-pending");
     const execution=!timeout&&state.queue.some(item=>item.kind==="rollover")?interruptedExecutionReceipt(state):null;
+    const lengthCandidate=!timeout&&!execution?lengthReplayReceipt(state,scope,location.pathname):null;
+    const verifyLength=proof=>Boolean(proof && findConversationLimitNotice()?.node?.closest("aside[role='alert']")
+      && isConversationViewCurrent() && getLatestConversationRole()==="user" && !getLatestAssistantTurn()
+      && !rolloverSourceBusy(findConversationLimitNotice()) && !normalizeText(getComposerText())
+      && acceptedSubmissionKey(state.queue[0])===proof.userKey);
+    const lengthRecovery=verifyLength(lengthCandidate)?lengthCandidate:null;
     const executionStillVerified=()=>{
       if(timeout) return timeoutJournalMatches(state,{scope,sourcePath:location.pathname,timeoutRecovery:timeout});
+      if(lengthRecovery) return verifyLength(lengthRecovery)&&lengthReplayMatches(state,{scope,sourcePath:location.pathname,lengthRecovery});
       if(!state.queue.some(item=>item.kind==="rollover")&&!execution) return true;
       if(!execution) return false;
       const notice=findConversationLimitNotice();
@@ -5455,7 +5493,7 @@
     const currentNotice=findConversationLimitNotice();
     if((!timeout && (!currentNotice || rolloverSourceBusy(currentNotice) || normalizeText(getComposerText()))) || !executionStillVerified()) return blockRollover("source-state-changed");
     if(prior?.id) return blockRollover("transfer-already-pending");
-    const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now(), navigationIntent:true, cleanProjectRoute:true, binding:makeRolloverBinding(state,scope), ...(timeout?{timeoutRecovery:timeout}:{}), ...(execution?{interruptedExecution:execution}:{}), ...(project==="standalone"?{standaloneConfirmed:true}:{})};
+    const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now(), navigationIntent:true, cleanProjectRoute:true, binding:makeRolloverBinding(state,scope), ...(timeout?{timeoutRecovery:timeout}:{}), ...(lengthRecovery?{lengthRecovery}:{}), ...(execution?{interruptedExecution:execution}:{}), ...(project==="standalone"?{standaloneConfirmed:true}:{})};
     state.rolloverId = id;
     if (!(await storageSet(state,scope))) return false;
     const persisted=await storageGet(scope);
