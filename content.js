@@ -148,8 +148,8 @@
   function getScopeKeyForLocation() {
     const conversationId = getConversationId();
     if (conversationId) return `conversation:${conversationId}`;
-    const tabPart = Number.isInteger(state.tabId) && state.tabId >= 0 ? state.tabId : "unknown";
-    return `draft-tab:${tabPart}`;
+    // Unknown tab identity must never become a shared draft storage key.
+    return Number.isInteger(state.tabId) && state.tabId >= 0 ? `draft-tab:${state.tabId}` : "";
   }
 
   function getScopedStorageKey(scopeKey = state.scopeKey) {
@@ -289,9 +289,16 @@
   }
 
   async function initializeTabContext() {
-    const response = await sendExtensionMessage({ type: "CQS_GET_TAB_CONTEXT" });
-    const tabId = Number(response?.tabId);
-    state.tabId = Number.isInteger(tabId) ? tabId : -1;
+    for(let attempt=0;attempt<4;attempt++) {
+      const response=await sendExtensionMessage({type:"CQS_GET_TAB_CONTEXT"});
+      if(Number.isInteger(response?.tabId) && response.tabId>=0) {
+        state.tabId=response.tabId;
+        return true;
+      }
+      if(attempt<3) await wait(300*(attempt+1));
+    }
+    state.tabId=-1;
+    return false;
   }
 
   async function claimLegacyQueueForCurrentScope() {
@@ -763,9 +770,14 @@
       await releaseQueueLease(previousScopeKey);
       await Promise.resolve(state.pendingPersist).catch(() => undefined);
       if (state.storageFault) return;
-      await recoverConversationRollover(nextScopeKey);
+      // Same-document navigation is not the extension's location.assign
+      // rollover. Detach a journal belonging to an unrelated conversation;
+      // leave its durable source and journal intact for source recovery.
+      const journal=state.tabId>=0?await readRolloverJournalForScope(nextScopeKey,false):null;
       const saved = await storageGet(nextScopeKey);
-      if (!saved) return;
+      if (!saved || getScopeKeyForLocation()!==nextScopeKey) return;
+      state.rolloverJournal=journal;
+      state.rolloverBlock="";
 
       state.scopeKey = nextScopeKey;
       state.rolloverWatchdog=null;
@@ -4960,6 +4972,20 @@
 
   function rolloverJournalKey() { return "cqs_rollover_tab_v1:" + state.tabId; }
 
+  function rolloverJournalAppliesToRoute(journal,scope,path,allowDestination) {
+    if(!validRolloverJournal(journal)) return false;
+    if(scope===journal.scope && path===journal.sourcePath) return true;
+    // A prepared journal alone is not proof of a navigation initiated by CQS.
+    return Boolean(allowDestination && isDraftScope(scope)
+      && Number.isFinite(journal.sameTabNavigationAt) && journal.sameTabNavigationAt>=journal.createdAt
+      && isVerifiedProjectDraft(path,journal.project));
+  }
+
+  async function readRolloverJournalForScope(scope,allowDestination) {
+    const journal=await storageReadKey(rolloverJournalKey());
+    return rolloverJournalAppliesToRoute(journal,scope,location.pathname,allowDestination)?journal:null;
+  }
+
   function autoStopInstruction() {
     return "Khi tất cả công việc đã thực sự hoàn tất về mặt code (tức không tính các yêu cầu kiểm thử thực tế hoặc cần thao tác thủ công), hãy ghi `[CHATQUEUE:DONE]` trên một dòng riêng ở cuối câu trả lời. Không sử dụng mã này khi vẫn còn công việc chưa hoàn thành.";
   }
@@ -5818,7 +5844,9 @@
         if(!unchanged()) return false;
         evidence=reloadRecoveryFirstPrompt(marker,initial.target.queue[0],path,scope);
       }
-      if(!evidence) {
+      // A different first prompt with no matching acceptance receipt is not
+      // a recovery candidate. Do not block Add Queue in an unrelated chat.
+      if(!evidence || (!manual && !evidence.exact && !acceptedPromptTextMatches(evidence.user,initial.target.queue[0].text))) {
         if(state.reloadRecoveryCandidate?.scope===scope) {state.reloadRecoveryCandidate=null;markManagerDirty();}
         state.reloadRecoveryStage="accepted-turn-not-verified";return false;
       }
@@ -6104,11 +6132,13 @@
         && Date.now()-state.rolloverBlankSince>=2500 && !state.queue.length && !state.queueStartAt && !state.newConversationMessage && !state.autoStopEnabled && !state.useCurrentModel && state.pausedReason!=="condition-met" && !state.scheduleItems.length;
       if (!manual && (!(canFallbackToProject(stored,path) || verifiedBlankAllocated) || !rolloverDraftReady())) return;
       if (manual && !returnToSource && isVerifiedProjectDraft(path,stored.project) && rolloverDraftReady()) {
-        const refreshed={...stored,createdAt:Date.now(),navigationIntent:true,fallbackAt:0};
+        const now=Date.now();
+        const refreshed={...stored,createdAt:now,navigationIntent:true,fallbackAt:0,sameTabNavigationAt:now};
         if (await storageWriteKey(rolloverJournalKey(),refreshed)) state.rolloverJournal=refreshed;
         return;
       }
-      const next={...stored,...(manual?{createdAt:Date.now(),navigationIntent:true}:{}),fallbackAt:Date.now()};
+      const now=Date.now();
+      const next={...stored,...(manual?{createdAt:now,navigationIntent:true}:{}),fallbackAt:now,sameTabNavigationAt:now};
       if (!(await storageWriteKey(rolloverJournalKey(),next))) return;
       state.rolloverJournal=next;
       location.assign(returnToSource?stored.sourcePath:rolloverProjectPath(stored));
@@ -8596,12 +8626,15 @@
   }
 
   async function init() {
-    await initializeTabContext();
+    if(!(await initializeTabContext())) {
+      showToast("ChatQueue could not verify this browser tab. Reload the page; no queue was loaded.",{duration:10000});
+      return;
+    }
     state.scopeKey = getScopeKeyForLocation();
     state.scopePath = location.pathname;
     await claimLegacyQueueForCurrentScope();
     if (state.tabId >= 0) {
-      state.rolloverJournal = await storageReadKey(rolloverJournalKey());
+      state.rolloverJournal = await readRolloverJournalForScope(state.scopeKey,true);
       await recoverConversationRollover(state.scopeKey);
     }
 

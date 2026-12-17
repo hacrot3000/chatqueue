@@ -28,6 +28,9 @@
   let leaseMigrationBlockUntil = 0;
   let leaseMutationChain = Promise.resolve();
   let legacyMigrationChain = Promise.resolve();
+  // A newly created browser tab is not a continuation of an older tab with
+  // the same numeric ID. Gate its first content-script handshake on isolation.
+  const newTabIsolationTasks = new Map();
 
   // Wake hint independent of throttled content timers; never send prompts
   // or renew a lease on behalf of a tab.
@@ -329,10 +332,84 @@
     });
   }
 
+  async function isolateNewTabQueue(tabId) {
+    const draftScope="draft-tab:"+tabId;
+    const draftKey="cqs_queue_sender_state_v5:"+encodeURIComponent(draftScope);
+    const journalKey="cqs_rollover_tab_v1:"+tabId;
+    await withQueueLeaseMutation(async()=>{
+      const saved=await queueLeaseStorage.get([draftKey,journalKey]);
+      const draft=saved?.[draftKey],journal=saved?.[journalKey];
+      if(draft!=null || journal!=null) {
+        // Keep a recovery copy, but never expose orphaned prompts to a new tab.
+        const archiveKey="cqs_orphaned_tab_queue_v1:"+tabId+":"+makeToken();
+        await queueLeaseStorage.set({[archiveKey]:{tabId,archivedAt:Date.now(),draft:draft??null,journal:journal??null},
+          [draftKey]:null,[journalKey]:null});
+      }
+      const {leases,changed}=await readQueueLeaseState();
+      let removed=false;
+      for(const [key,lease] of Object.entries(leases)) {
+        if(lease.tabId===tabId) {delete leases[key];removed=true;}
+      }
+      if(removed||changed) await writeQueueLeaseState(leases);
+    });
+    await withScheduleMutation(async()=>{
+      const raw=(await queueLeaseStorage.get(SCHEDULE_STORAGE_KEY))?.[SCHEDULE_STORAGE_KEY];
+      if(!Array.isArray(raw?.items)) return;
+      const orphaned=raw.items.filter(item=>item?.scopeKey===draftScope);
+      if(!orphaned.length) return;
+      const archiveKey="cqs_orphaned_tab_schedule_v1:"+tabId+":"+makeToken();
+      await queueLeaseStorage.set({[archiveKey]:{tabId,archivedAt:Date.now(),items:orphaned},
+        [SCHEDULE_STORAGE_KEY]:{...raw,updatedAt:Date.now(),items:raw.items.filter(item=>item?.scopeKey!==draftScope)}});
+      for(const item of orphaned) {
+        try {await api.alarms?.clear?.(scheduleAlarmName(item.id));} catch (_) {}
+      }
+    });
+  }
+
+  function beginNewTabIsolation(tabId) {
+    if(!Number.isInteger(tabId)||tabId<0) return Promise.resolve(false);
+    const task=isolateNewTabQueue(tabId).then(()=>true,()=>false);
+    newTabIsolationTasks.set(tabId,task);
+    return task;
+  }
+
+  async function getQueueTabContext(sender) {
+    const tabId=senderTabId(sender);
+    if(tabId<0 || (sender.frameId!=null&&sender.frameId!==0)) return {tabId:-1};
+    const pending=newTabIsolationTasks.get(tabId);
+    if(pending && !(await pending)) {
+      const retry=newTabIsolationTasks.get(tabId)===pending
+        ?beginNewTabIsolation(tabId):newTabIsolationTasks.get(tabId);
+      if(!retry || !(await retry)) return {tabId:-1};
+    }
+    return {tabId};
+  }
+
+  function legacyQueueMatchesConversation(legacy,conversationId) {
+    if(!legacy || !conversationId) return false;
+    const identities=[];
+    if(legacy.scopeKey) {
+      if(!String(legacy.scopeKey).startsWith("conversation:")) return false;
+      identities.push(String(legacy.scopeKey).slice("conversation:".length));
+    }
+    if(legacy.conversationId) identities.push(String(legacy.conversationId));
+    if(legacy.savedPath) {
+      const match=String(legacy.savedPath).match(/(?:^|\/)c\/([A-Za-z0-9_-]{8,})(?:\/|$)/);
+      if(!match) return false;
+      identities.push(match[1]);
+    }
+    return identities.length>0 && identities.every(id=>id===conversationId);
+  }
+
   function claimLegacyQueue(message, sender) {
     const storageKey = String(message?.storageKey || "").trim();
     const scopeKey = String(message?.scopeKey || "").trim();
-    if (!storageKey || !scopeKey || senderTabId(sender) < 0) return Promise.resolve({ migrated: false });
+    const conversationId=conversationIdFromUrl(sender?.tab?.url);
+    const origin=trustedChatOrigin(sender?.tab?.url);
+    if(senderTabId(sender)<0 || (sender.frameId!=null&&sender.frameId!==0) || !origin
+      || (sender.url && (trustedChatOrigin(sender.url)!==origin || conversationIdFromUrl(sender.url)!==conversationId))
+      || !conversationId || scopeKey!=="conversation:"+conversationId
+      || storageKey!=="cqs_queue_sender_state_v5:"+encodeURIComponent(scopeKey)) return Promise.resolve({migrated:false});
 
     legacyMigrationChain = legacyMigrationChain
       .catch(() => undefined)
@@ -341,7 +418,10 @@
         const legacy = result?.[LEGACY_QUEUE_KEY];
         const migrated = result?.[QUEUE_MIGRATION_KEY];
         const target = result?.[storageKey];
-        if (target?.queue?.length || migrated || !legacy?.queue?.length) return { migrated: false };
+        // Unbound v4 queues stay preserved; a new chat must never claim a
+        // global queue merely because it initialized first.
+        if (target?.queue?.length || migrated || !legacy?.queue?.length
+          || !legacyQueueMatchesConversation(legacy,conversationId)) return { migrated: false };
         await api.storage.local.set({
           [storageKey]: {
             ...legacy,
@@ -655,6 +735,12 @@
 
   async function findScheduleTargetTab(item) {
     try {
+      const pending=newTabIsolationTasks.get(item.tabId);
+      if(pending && item.scopeKey.startsWith("draft-tab:")) {
+        if(!(await pending)) return null;
+        const {items}=await readScheduledItems();
+        if(!items.some(current=>current.id===item.id&&current.scopeKey===item.scopeKey)) return null;
+      }
       const exact = await api.tabs?.get?.(item.tabId);
       if (scheduleMatchesTab(item, exact)) return exact;
     } catch (_) {}
@@ -1442,7 +1528,7 @@
   function handleRuntimeMessage(message, sender) {
     if (!message || typeof message !== "object") return undefined;
     if (message.type === "CQS_GET_TAB_CONTEXT") {
-      return Promise.resolve({ tabId: senderTabId(sender) });
+      return getQueueTabContext(sender);
     }
     if (message.type === "CQS_CLAIM_LEGACY_QUEUE") {
       return claimLegacyQueue(message, sender);
@@ -1524,7 +1610,9 @@
   }
 
   try {
+    api.tabs?.onCreated?.addListener(tab=>{void beginNewTabIsolation(tab?.id);});
     api.tabs?.onRemoved?.addListener((tabId) => {
+      newTabIsolationTasks.delete(tabId);
       releaseQueueLeasesForTab(tabId).catch(() => undefined);
       // Diagnostics are per-tab, not an unbounded browser history.
       const keys=[QUEUE_PROBE_KEY+tabId,"cqs_queue_focus_trace_v1:"+tabId,"cqs_queue_unfocused_entry_v1:"+tabId,"cqs_queue_unfocused_failure_v1:"+tabId];

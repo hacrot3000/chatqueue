@@ -2142,6 +2142,47 @@ async function runChecks(read, URLCtor = URL) {
     drawer.hidden=true;check("activity host returns without cloning",getHost()===host&&host.parentElement===control);
     check("stale schedule refresh cannot replace current conversation data",extract(content,"  async function refreshScheduledItems(","  async function openSchedulePanel(").includes("if(scope!==state.scopeKey||scope!==getScopeKeyForLocation())"));
   }
+
+  {
+    // A newly opened chat must never adopt another tab's durable state.
+    const oldScope="draft-tab:21",otherScope="draft-tab:22",conv="conversation:abcdefgh";
+    const key=s=>"cqs_queue_sender_state_v5:"+encodeURIComponent(s),journalKey="cqs_rollover_tab_v1:21",scheduleKey="cqs_scheduled_messages_v1";
+    const draft={scopeKey:oldScope,queue:[{text:"old prompt"}]},journal={id:"old",scope:conv};
+    const schedule={id:"old-schedule",scopeKey:oldScope},other={scopeKey:otherScope,queue:[{text:"other prompt"}]};
+    const conversation={scopeKey:conv,queue:[{text:"running prompt"}]};
+    const stored={[key(oldScope)]:draft,[journalKey]:journal,[key(otherScope)]:other,[key(conv)]:conversation,
+      [scheduleKey]:{items:[schedule,{id:"other-schedule",scopeKey:otherScope}]}};
+    const leases={[oldScope]:{tabId:21},[conv]:{tabId:22}};
+    const cleared=[];let unblock;
+    const gate=new Promise(resolve=>{unblock=resolve;}),tasks=new Map();
+    const env={newTabIsolationTasks:tasks,withQueueLeaseMutation:async fn=>{await gate;return fn();},
+      withScheduleMutation:fn=>fn(),queueLeaseStorage:{get:async keys=>Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(k=>[k,stored[k]])),
+      set:async v=>Object.assign(stored,v)},readQueueLeaseState:async()=>({leases,changed:false}),writeQueueLeaseState:async()=>{},
+      makeToken:()=>"fixture",SCHEDULE_STORAGE_KEY:scheduleKey,api:{alarms:{clear:async id=>cleared.push(id)}},
+      scheduleAlarmName:id=>id,senderTabId:s=>s.tab.id};
+    const code=extract(bg,"  async function isolateNewTabQueue(","  function claimLegacyQueue(");
+    const helpers=new Function(...Object.keys(env),code+";return {beginNewTabIsolation,getQueueTabContext,legacyQueueMatchesConversation};")(...Object.values(env));
+    helpers.beginNewTabIsolation(21);
+    let replied=false;
+    const ready=helpers.getQueueTabContext({tab:{id:21},frameId:0}).then(r=>{replied=true;return r;});
+    await Promise.resolve();
+    check("new tab handshake waits for isolation",!replied);
+    unblock();
+    check("new tab handshake resolves only after old state is isolated",(await ready).tabId===21);
+    check("new tab gets empty draft and journal; other tab and running conversation unchanged",stored[key(oldScope)]===null&&stored[journalKey]===null&&stored[key(otherScope)]===other&&stored[key(conv)]===conversation);
+    check("orphaned draft/journal preserved without automatic replay",stored["cqs_orphaned_tab_queue_v1:21:fixture"].draft===draft&&stored["cqs_orphaned_tab_queue_v1:21:fixture"].journal===journal);
+    check("only reused tab's draft schedule and lease isolated",stored[scheduleKey].items.length===1&&stored[scheduleKey].items[0].scopeKey===otherScope&&stored["cqs_orphaned_tab_schedule_v1:21:fixture"].items[0]===schedule&&cleared[0]==="old-schedule"&&!leases[oldScope]&&leases[conv].tabId===22);
+    check("normal reload does not archive current draft",(await helpers.getQueueTabContext({tab:{id:22},frameId:0})).tabId===22&&stored[key(otherScope)]===other);
+    check("unknown and child frame identities rejected",(await helpers.getQueueTabContext({tab:{id:-1}})).tabId===-1&&(await helpers.getQueueTabContext({tab:{id:21},frameId:2})).tabId===-1);
+    const match=helpers.legacyQueueMatchesConversation;
+    check("legacy queue requires exact conversation identity",match({conversationId:"abcdefgh"},"abcdefgh")&&match({savedPath:"/c/abcdefgh"},"abcdefgh")&&!match({queue:[]},"abcdefgh")&&!match({conversationId:"ijklmnop"},"abcdefgh")&&!match({scopeKey:"draft-tab:21",conversationId:"abcdefgh"},"abcdefgh")&&!match({conversationId:"abcdefgh",savedPath:"/c/ijklmnop"},"abcdefgh"));
+    const src=extract(content,"  function rolloverJournalAppliesToRoute(","  async function readRolloverJournalForScope(");
+    const applies=new Function("validRolloverJournal","isDraftScope","isVerifiedProjectDraft",src+";return rolloverJournalAppliesToRoute;")(j=>!!j?.id,s=>s.startsWith("draft-tab:"),(p,project)=>p==="/g/"+project+"/project");
+    const tx={id:"tx",scope:conv,sourcePath:"/c/abcdefgh",project:"g-p-test",createdAt:100},destination="/g/g-p-test/project";
+    check("manual new chat does not adopt prepared or unrelated journal",!applies(tx,oldScope,destination,true)&&!applies({...tx,sameTabNavigationAt:101},oldScope,destination,false)&&!applies({...tx,sameTabNavigationAt:101},"conversation:ijklmnop","/c/ijklmnop",true));
+    check("source and explicitly navigated same-tab destination retain rollover",applies(tx,conv,tx.sourcePath,false)&&applies({...tx,sameTabNavigationAt:101},oldScope,destination,true));
+    check("unknown tab handshake never reads queue storage",content.includes("if(!(await initializeTabContext()))")&&!content.includes('draft-tab:unknown'));
+  }
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
   return results;
