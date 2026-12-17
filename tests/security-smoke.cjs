@@ -226,11 +226,46 @@ async function runChecks(read, URLCtor = URL) {
     check("revoked destination checked before recovery",content.includes("liveJournal?.id!==observedJournal.id"));
   }
   {
+    // nc.json: a previously committed transfer does not own a later
+    // submission in the same source. A terminal native alert rejected it.
+    const scope="conversation:abcdefgh",path="/g/g-p-test/c/abcdefgh",target="draft-tab:12",now=2000000;
+    const src=extract(content,"  function archivedRolloverAttempt(","  function interruptedExecutionSourceVerified(")
+      +extract(content,"  function hasUntransferredRolloverWork(","  // Identical handoff-only draft settings");
+    const bsrc=extract(bg,"  function archivedRolloverAttempt(","  function openRolloverCleanTab(");
+    const env={Date:{now:()=>now},normalizeRepeatRemaining:v=>v==="unlimited"?v:Number(v)||1,composeRolloverMessage:v=>v.newConversationMessage||"",rolloverBindingMatches:()=>true};
+    const f=new Function(...Object.keys(env),src+";return {archivedRolloverAttempt,lengthReplayReceipt,lengthReplayMatches,rolloverSourceHandoffAllowed,hasUntransferredRolloverWork,planRollover,timeoutRolloverReceipt};")(...Object.values(env));
+    const validator=new Function("Date",bsrc+";return {lengthReplayMatches,rolloverSourceHandoffAllowed,archivedRolloverAttempt,timeoutRolloverReceipt};")(env.Date);
+    const sent={scopeKey:scope,path,acceptedUserKey:"user:id:new:4:abcd",submittedAt:1000};
+    const head={id:"row",text:"tiếp",status:"uncertain",submission:sent,repeatRemaining:1};
+    const saved={scopeKey:scope,rolloverId:"new-tx",pausedReason:"error",failureCode:"conversation-length-limit",newConversationMessage:"Start",queue:[head],rolloverTransfer:{id:"old-tx",sourceScope:scope,at:500}};
+    check("new attempt not archived by old transfer",!f.archivedRolloverAttempt(saved,head)&&f.hasUntransferredRolloverWork(saved)&&!validator.archivedRolloverAttempt(saved,head));
+    const proof=f.lengthReplayReceipt(saved,scope,path),journal={id:"new-tx",scope,sourcePath:path,lengthRecovery:proof};
+    check("exact new acceptance proves native length replay binding",proof.userKey===sent.acceptedUserKey&&f.lengthReplayMatches(saved,journal)&&validator.lengthReplayMatches(saved,journal));
+    const plan=f.planRollover(saved,"new-tx",target,journal);
+    check("single unfinished command survives length rollover after Start",plan.target.queue.map(x=>x.text).join("|")==="Start|tiếp"&&plan.target.queue[1].repeatRemaining===1&&plan.target.queue[1].submission===null&&plan.target.queue[1].waitStartedAt===0);
+    check("previous attempt archived and never eligible again",plan.source.queue.length===1&&plan.source.queue[0].submission===sent&&plan.source.rolloverTransfer.id==="new-tx"&&!f.hasUntransferredRolloverWork(plan.source)&&!f.lengthReplayReceipt(plan.source,scope,path));
+    for(const repeats of [2,"unlimited"]) {
+      const value={...saved,queue:[{...head,repeatRemaining:repeats}]};
+      check("unfinished repetition retained: "+repeats,f.planRollover(value,"new-tx",target,journal).target.queue[1].repeatRemaining===repeats);
+    }
+    for(const value of [{...saved,rolloverTransfer:{id:"old",at:1000}},{...saved,rolloverTransfer:{id:"legacy"}},{...saved,userStopped:true},{...saved,pausedReason:"condition-met"},{...saved,queue:[{...head,submission:{...sent,acceptedUserKey:""}}]},{...saved,queue:[{...head,submission:{...sent,path:"/c/foreign"}}]}]){
+      check("unsafe replay rejected",!f.lengthReplayReceipt(value,scope,path)&&!validator.lengthReplayMatches(value,journal));
+    }
+    check("stale journal cannot replay a newer attempt",!f.lengthReplayMatches({...saved,queue:[{...head,submission:{...sent,submittedAt:1001}}]},journal));
+    check("foreign failure cannot authorize length replay",!validator.lengthReplayMatches({...saved,failureCode:"queue-error"},journal));
+    check("hard timeout applies to newer attempt despite old transfer",Boolean(f.timeoutRolloverReceipt(saved,scope,path,now))&&Boolean(validator.timeoutRolloverReceipt(saved,scope,path,now)));
+    check("archived old attempt cannot trigger hard timeout",!f.timeoutRolloverReceipt(plan.source,scope,path,now+1800000));
+    const pending={...saved,queue:[{...head,status:"pending",submission:null,waitStartedAt:1000}]};
+    check("new unsent work also gets hard timeout after prior transfer",Boolean(f.timeoutRolloverReceipt(pending,scope,path,now)));
+    check("native length replay requires exact latest user and no assistant",content.includes('getLatestConversationRole()==="user" && !getLatestAssistantTurn()')&&content.includes("acceptedSubmissionKey(state.queue[0])===proof.userKey"));
+    check("length proof persists through crash gap",content.includes("rolloverLengthRecovery=lengthRecovery?{transactionId:id,proof:lengthRecovery}:null")&&bg.includes("source.rolloverLengthRecovery?.transactionId===message.id"));
+  }
+  {
     // time2.json: old timeout staged a resend that then paused before-send.
     // timeout.json: Stop still visible; no terminal DOM state required.
-    const src=extract(content,"  const HARD_QUEUE_TIMEOUT_MS=","  function interruptedExecutionSourceVerified(")
+    const src=extract(content,"  function archivedRolloverAttempt(","  function interruptedExecutionSourceVerified(")
       +extract(content,"  function hasUntransferredRolloverWork(","  // Identical handoff-only draft settings");
-    const bsrc=extract(bg,"  const HARD_QUEUE_TIMEOUT_MS=","  function openRolloverCleanTab(");
+    const bsrc=extract(bg,"  function archivedRolloverAttempt(","  function openRolloverCleanTab(");
     const scope="conversation:abcdefgh",path="/g/g-p-test/c/abcdefgh",target="draft-tab:12",now=1801000;
     const env={Date:{now:()=>now},normalizeRepeatRemaining:v=>v==="unlimited"?v:Number(v)||1,composeRolloverMessage:v=>v.newConversationMessage||"",rolloverBindingMatches:()=>true};
     const f=new Function(...Object.keys(env),src+";return {timeoutRolloverReceipt,timeoutJournalMatches,rolloverSourceHandoffAllowed,planRollover,hasUntransferredRolloverWork};")(...Object.values(env));
