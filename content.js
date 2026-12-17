@@ -148,8 +148,8 @@
   function getScopeKeyForLocation() {
     const conversationId = getConversationId();
     if (conversationId) return `conversation:${conversationId}`;
-    const tabPart = Number.isInteger(state.tabId) && state.tabId >= 0 ? state.tabId : "unknown";
-    return `draft-tab:${tabPart}`;
+    // Unknown tab identity must never become a shared draft storage key.
+    return Number.isInteger(state.tabId) && state.tabId >= 0 ? `draft-tab:${state.tabId}` : "";
   }
 
   function getScopedStorageKey(scopeKey = state.scopeKey) {
@@ -289,9 +289,16 @@
   }
 
   async function initializeTabContext() {
-    const response = await sendExtensionMessage({ type: "CQS_GET_TAB_CONTEXT" });
-    const tabId = Number(response?.tabId);
-    state.tabId = Number.isInteger(tabId) ? tabId : -1;
+    for(let attempt=0;attempt<4;attempt++) {
+      const response=await sendExtensionMessage({type:"CQS_GET_TAB_CONTEXT"});
+      if(Number.isInteger(response?.tabId) && response.tabId>=0) {
+        state.tabId=response.tabId;
+        return true;
+      }
+      if(attempt<3) await wait(300*(attempt+1));
+    }
+    state.tabId=-1;
+    return false;
   }
 
   async function claimLegacyQueueForCurrentScope() {
@@ -763,9 +770,14 @@
       await releaseQueueLease(previousScopeKey);
       await Promise.resolve(state.pendingPersist).catch(() => undefined);
       if (state.storageFault) return;
-      await recoverConversationRollover(nextScopeKey);
+      // Same-document navigation is not the extension's location.assign
+      // rollover. Detach a journal belonging to an unrelated conversation;
+      // leave its durable source and journal intact for source recovery.
+      const journal=state.tabId>=0?await readRolloverJournalForScope(nextScopeKey,false):null;
       const saved = await storageGet(nextScopeKey);
-      if (!saved) return;
+      if (!saved || getScopeKeyForLocation()!==nextScopeKey) return;
+      state.rolloverJournal=journal;
+      state.rolloverBlock="";
 
       state.scopeKey = nextScopeKey;
       state.rolloverWatchdog=null;
@@ -4960,6 +4972,20 @@
 
   function rolloverJournalKey() { return "cqs_rollover_tab_v1:" + state.tabId; }
 
+  function rolloverJournalAppliesToRoute(journal,scope,path,allowDestination) {
+    if(!validRolloverJournal(journal)) return false;
+    if(scope===journal.scope && path===journal.sourcePath) return true;
+    // A prepared journal alone is not proof of a navigation initiated by CQS.
+    return Boolean(allowDestination && isDraftScope(scope)
+      && Number.isFinite(journal.sameTabNavigationAt) && journal.sameTabNavigationAt>=journal.createdAt
+      && isVerifiedProjectDraft(path,journal.project));
+  }
+
+  async function readRolloverJournalForScope(scope,allowDestination) {
+    const journal=await storageReadKey(rolloverJournalKey());
+    return rolloverJournalAppliesToRoute(journal,scope,location.pathname,allowDestination)?journal:null;
+  }
+
   function autoStopInstruction() {
     return "Khi tất cả công việc đã thực sự hoàn tất về mặt code (tức không tính các yêu cầu kiểm thử thực tế hoặc cần thao tác thủ công), hãy ghi `[CHATQUEUE:DONE]` trên một dòng riêng ở cuối câu trả lời. Không sử dụng mã này khi vẫn còn công việc chưa hoàn thành.";
   }
@@ -5018,6 +5044,24 @@
   // Keep this pure validation identical in content and background.
   function interruptedExecutionReceipt(value) {
     const head=value?.queue?.[0], sent=head?.submission, ack=head?.bootstrapReceipt;
+    // A normal one-shot Start can hit a terminal native context limit.
+    // Its accepted receipt can retain the pre-migration draft route.
+    if(head?.kind==="rollover" && !head.bootstrapPhase && !head.bootstrapReceipt
+      && head.id && head.text?.trim() && ["awaiting-response","uncertain"].includes(head.status)
+      && sent && sent.prepared!==true && /^user:(?:id|virtual):/.test(sent.acceptedUserKey||"")
+      && value.scopeKey?.startsWith("conversation:") && !value.rolloverDraft?.id && !value.rolloverTransfer?.id
+      && !value.userStopped && !["stopped","condition-met"].includes(value.pausedReason)
+      && (value.lastFailureCode||value.failureCode)==="conversation-length-limit"
+      && value.queue.length>=2 && value.queue.slice(1).every(item=>item.kind!=="rollover" && ["pending","waiting"].includes(item.status) && !item.submission)) {
+      const path=value.scopePath||value.savedPath||sent.path;
+      const route=String(path||"").match(/(?:^|\/)c\/([A-Za-z0-9_-]{8,})(?:\/|$)/);
+      const project=p=>String(p||"").match(/^\/g\/(g-p-[A-Za-z0-9_-]+)(?:\/|$)/)?.[1]||"";
+      const same=sent.scopeKey===value.scopeKey && sent.path===path;
+      const migrated=/^draft-tab:\d+$/.test(sent.scopeKey||"") &&
+        (project(path)?project(sent.path)===project(path):sent.path==="/" && /^\/c\//.test(path));
+      if(route && value.scopeKey==="conversation:"+route[1] && (same||migrated))
+        return {id:head.id,scope:value.scopeKey,path,userKey:sent.acceptedUserKey,ackKey:"",initialHandoff:true};
+    }
     if(!head || head.kind!=="rollover" || head.bootstrapPhase!=="execute"
       || head.text!=="hãy thực hiện" || !head.id || !["awaiting-response","uncertain"].includes(head.status)
       || !sent || sent.prepared===true || !ack || !value.scopeKey?.startsWith("conversation:")
@@ -5098,7 +5142,7 @@
     if(!value.queue.some(item=>item.kind==="rollover")) return !proof;
     const receipt=interruptedExecutionReceipt(value);
     return Boolean(receipt && proof && journal.scope===receipt.scope && journal.sourcePath===receipt.path
-      && ["id","scope","path","userKey","ackKey"].every(key=>proof[key]===receipt[key]));
+      && ["id","scope","path","userKey","ackKey","initialHandoff"].every(key=>proof[key]===receipt[key]));
   }
 
   // At a terminal native length alert, the mounted transcript may expose
@@ -5109,6 +5153,9 @@
     if(!execution || value.scopeKey!==scope || execution.scope!==scope || execution.path!==path
       || !rolloverSourceHandoffAllowed(value,{scope,sourcePath:path,interruptedExecution:execution})
       || !evidence.currentView) return false;
+    if(execution.initialHandoff===true) return Boolean(
+      (value.lastFailureCode||value.failureCode)==="conversation-length-limit" && evidence.nativeLengthAlert
+      && !evidence.busy && !evidence.draft);
     if(evidence.liveKey===execution.userKey) return true;
     return Boolean(value.lastFailureCode==="conversation-length-limit" && evidence.nativeLengthAlert
       && !evidence.busy && !evidence.draft && !evidence.latestAssistant);
@@ -5145,6 +5192,7 @@
         // never-attempted repetitions travel with the continuation.
         retained.push({...item,repeatRemaining:1,status:"uncertain",submission:item.submission||null});
         const replay=marker?.lengthRecovery?.id===item.id && lengthReplayMatches(saved,marker);
+        if (marker?.interruptedExecution?.initialHandoff===true && item.kind==="rollover") continue;
         if (replay || remaining==="unlimited" || remaining>1) pending.push({...item,id:item.id+"-rollover-"+id,repeatRemaining:replay?remaining:remaining==="unlimited"?"unlimited":remaining-1,status:"pending",submission:null,responseRetry:null,waitStartedAt:0});
       } else pending.push({...item,repeatRemaining:remaining,status:"pending",submission:null,responseRetry:null,waitStartedAt:0});
     }
@@ -5616,7 +5664,6 @@
         && !state.scopeSwitching && !state.scheduledSendActive && state.rolloverJournal?.id===journal.id
         && state.scopeKey===journal.scope && getScopeKeyForLocation()===journal.scope && location.pathname===journal.sourcePath;
       if (!sourceCurrent() || state.rolloverId!==journal.id) return blockRollover("source-state-changed");
-      if(!compatibleRolloverDraft(target,source)) return blockRollover("target-draft-occupied");
       // Rate limit persisted across reloads if the browser returns to source.
       if(stored.sameTabNavigationAt>0 && Date.now()-stored.sameTabNavigationAt<15000) return false;
       // The validated journal and saved source contain the entire unsent
@@ -5639,6 +5686,14 @@
         && !rolloverComposerHasAttachments() && !getActiveDictationControl() && !getTranscriptionIndicator();
       if(!composerSafe()) return blockRollover("source-draft");
       if(!journal.timeoutRecovery && rolloverSourceBusy(notice)) return blockRollover("source-busy");
+      if(!compatibleRolloverDraft(target,source)) {
+        const result=await sendExtensionMessage({type:"CQS_ROLLOVER_ARCHIVE_DRAFT",id:journal.id});
+        if(!result?.ok || !sourceCurrent() || !compatibleRolloverDraft(await storageGet("draft-tab:"+state.tabId),source))
+          return blockRollover(result?.reason||"target-draft-occupied");
+        captureQueueDiagnostic("occupied-draft-archived","rollover-draft-isolated","rollover");
+      }
+      if(!sourceCurrent() || !composerSafe() || (!journal.timeoutRecovery && rolloverSourceBusy(findConversationLimitNotice())))
+        return blockRollover("source-state-changed");
       const next={...stored,cleanProjectRoute:true,fallbackAt:Date.now(),sameTabNavigationAt:Date.now()};
       const destination=rolloverProjectPath(next);
       if(!destination) return blockRollover("target-project-unverified");
@@ -5818,7 +5873,9 @@
         if(!unchanged()) return false;
         evidence=reloadRecoveryFirstPrompt(marker,initial.target.queue[0],path,scope);
       }
-      if(!evidence) {
+      // A different first prompt with no matching acceptance receipt is not
+      // a recovery candidate. Do not block Add Queue in an unrelated chat.
+      if(!evidence || (!manual && !evidence.exact && !acceptedPromptTextMatches(evidence.user,initial.target.queue[0].text))) {
         if(state.reloadRecoveryCandidate?.scope===scope) {state.reloadRecoveryCandidate=null;markManagerDirty();}
         state.reloadRecoveryStage="accepted-turn-not-verified";return false;
       }
@@ -6104,11 +6161,13 @@
         && Date.now()-state.rolloverBlankSince>=2500 && !state.queue.length && !state.queueStartAt && !state.newConversationMessage && !state.autoStopEnabled && !state.useCurrentModel && state.pausedReason!=="condition-met" && !state.scheduleItems.length;
       if (!manual && (!(canFallbackToProject(stored,path) || verifiedBlankAllocated) || !rolloverDraftReady())) return;
       if (manual && !returnToSource && isVerifiedProjectDraft(path,stored.project) && rolloverDraftReady()) {
-        const refreshed={...stored,createdAt:Date.now(),navigationIntent:true,fallbackAt:0};
+        const now=Date.now();
+        const refreshed={...stored,createdAt:now,navigationIntent:true,fallbackAt:0,sameTabNavigationAt:now};
         if (await storageWriteKey(rolloverJournalKey(),refreshed)) state.rolloverJournal=refreshed;
         return;
       }
-      const next={...stored,...(manual?{createdAt:Date.now(),navigationIntent:true}:{}),fallbackAt:Date.now()};
+      const now=Date.now();
+      const next={...stored,...(manual?{createdAt:now,navigationIntent:true}:{}),fallbackAt:now,sameTabNavigationAt:now};
       if (!(await storageWriteKey(rolloverJournalKey(),next))) return;
       state.rolloverJournal=next;
       location.assign(returnToSource?stored.sourcePath:rolloverProjectPath(stored));
@@ -8596,12 +8655,15 @@
   }
 
   async function init() {
-    await initializeTabContext();
+    if(!(await initializeTabContext())) {
+      showToast("ChatQueue could not verify this browser tab. Reload the page; no queue was loaded.",{duration:10000});
+      return;
+    }
     state.scopeKey = getScopeKeyForLocation();
     state.scopePath = location.pathname;
     await claimLegacyQueueForCurrentScope();
     if (state.tabId >= 0) {
-      state.rolloverJournal = await storageReadKey(rolloverJournalKey());
+      state.rolloverJournal = await readRolloverJournalForScope(state.scopeKey,true);
       await recoverConversationRollover(state.scopeKey);
     }
 

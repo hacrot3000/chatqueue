@@ -55,6 +55,9 @@ if (scopeReady('/c/ABCDEFGH12345678', 'draft-tab:21')) throw new Error('route-ch
 if (scopeReady('/c/ABCDEFGH12345678', 'conversation:ABCDEFGH12345678', true, true)) throw new Error('scope switching state was not blocked');
 if (!content.includes('async enqueueTextAsync(text, options = {})')) throw new Error('async scope-safe enqueue API missing');
 
+const unknown = makeContext('/', -1);
+if (unknown.getScopeKeyForLocation() !== '') throw new Error('unknown tab identity must not share a draft storage key');
+
 const unrelated = makeContext('/share/abcdef123456', 30);
 if (unrelated.getConversationId() !== '') throw new Error('non-conversation route was treated as a conversation');
 
