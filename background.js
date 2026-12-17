@@ -1441,9 +1441,10 @@
         const length=source.failureCode==="conversation-length-limit"&&String(source.newConversationMessage||"").trim();
         if(!timeout&&!length) return {ok:false,reason:"transfer-journal-missing"};
         const execution=!timeout&&source.queue.some(row=>row.kind==="rollover")?interruptedExecutionReceipt(source):null;
+        const lengthRecovery=length&&source.rolloverLengthRecovery?.transactionId===message.id?source.rolloverLengthRecovery.proof:null;
         const journal={id:message.id,scope,sourcePath:path,project:route?route[1]:"standalone",createdAt:Date.now(),
           navigationIntent:true,cleanProjectRoute:true,...(standalone?{standaloneConfirmed:true}:{}),
-          ...(timeout?{timeoutRecovery:timeout}:{}),...(execution?{interruptedExecution:execution}:{})};
+          ...(timeout?{timeoutRecovery:timeout}:{}),...(lengthRecovery?{lengthRecovery}:{}),...(execution?{interruptedExecution:execution}:{})};
         if(!rolloverSourceHandoffAllowed(source,journal)) return {ok:false,reason:"source-plan-invalid"};
         await queueLeaseStorage.set({[localKey]:journal});
         return {ok:true,status:"reclaimed",journal};
