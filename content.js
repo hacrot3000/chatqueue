@@ -5044,6 +5044,24 @@
   // Keep this pure validation identical in content and background.
   function interruptedExecutionReceipt(value) {
     const head=value?.queue?.[0], sent=head?.submission, ack=head?.bootstrapReceipt;
+    // A normal one-shot Start can hit a terminal native context limit.
+    // Its accepted receipt can retain the pre-migration draft route.
+    if(head?.kind==="rollover" && !head.bootstrapPhase && !head.bootstrapReceipt
+      && head.id && head.text?.trim() && ["awaiting-response","uncertain"].includes(head.status)
+      && sent && sent.prepared!==true && /^user:(?:id|virtual):/.test(sent.acceptedUserKey||"")
+      && value.scopeKey?.startsWith("conversation:") && !value.rolloverDraft?.id && !value.rolloverTransfer?.id
+      && !value.userStopped && !["stopped","condition-met"].includes(value.pausedReason)
+      && (value.lastFailureCode||value.failureCode)==="conversation-length-limit"
+      && value.queue.length>=2 && value.queue.slice(1).every(item=>item.kind!=="rollover" && ["pending","waiting"].includes(item.status) && !item.submission)) {
+      const path=value.scopePath||value.savedPath||sent.path;
+      const route=String(path||"").match(/(?:^|\/)c\/([A-Za-z0-9_-]{8,})(?:\/|$)/);
+      const project=p=>String(p||"").match(/^\/g\/(g-p-[A-Za-z0-9_-]+)(?:\/|$)/)?.[1]||"";
+      const same=sent.scopeKey===value.scopeKey && sent.path===path;
+      const migrated=/^draft-tab:\d+$/.test(sent.scopeKey||"") &&
+        (project(path)?project(sent.path)===project(path):sent.path==="/" && /^\/c\//.test(path));
+      if(route && value.scopeKey==="conversation:"+route[1] && (same||migrated))
+        return {id:head.id,scope:value.scopeKey,path,userKey:sent.acceptedUserKey,ackKey:"",initialHandoff:true};
+    }
     if(!head || head.kind!=="rollover" || head.bootstrapPhase!=="execute"
       || head.text!=="hãy thực hiện" || !head.id || !["awaiting-response","uncertain"].includes(head.status)
       || !sent || sent.prepared===true || !ack || !value.scopeKey?.startsWith("conversation:")
@@ -5124,7 +5142,7 @@
     if(!value.queue.some(item=>item.kind==="rollover")) return !proof;
     const receipt=interruptedExecutionReceipt(value);
     return Boolean(receipt && proof && journal.scope===receipt.scope && journal.sourcePath===receipt.path
-      && ["id","scope","path","userKey","ackKey"].every(key=>proof[key]===receipt[key]));
+      && ["id","scope","path","userKey","ackKey","initialHandoff"].every(key=>proof[key]===receipt[key]));
   }
 
   // At a terminal native length alert, the mounted transcript may expose
@@ -5135,6 +5153,9 @@
     if(!execution || value.scopeKey!==scope || execution.scope!==scope || execution.path!==path
       || !rolloverSourceHandoffAllowed(value,{scope,sourcePath:path,interruptedExecution:execution})
       || !evidence.currentView) return false;
+    if(execution.initialHandoff===true) return Boolean(
+      (value.lastFailureCode||value.failureCode)==="conversation-length-limit" && evidence.nativeLengthAlert
+      && !evidence.busy && !evidence.draft);
     if(evidence.liveKey===execution.userKey) return true;
     return Boolean(value.lastFailureCode==="conversation-length-limit" && evidence.nativeLengthAlert
       && !evidence.busy && !evidence.draft && !evidence.latestAssistant);
@@ -5171,6 +5192,7 @@
         // never-attempted repetitions travel with the continuation.
         retained.push({...item,repeatRemaining:1,status:"uncertain",submission:item.submission||null});
         const replay=marker?.lengthRecovery?.id===item.id && lengthReplayMatches(saved,marker);
+        if (marker?.interruptedExecution?.initialHandoff===true && item.kind==="rollover") continue;
         if (replay || remaining==="unlimited" || remaining>1) pending.push({...item,id:item.id+"-rollover-"+id,repeatRemaining:replay?remaining:remaining==="unlimited"?"unlimited":remaining-1,status:"pending",submission:null,responseRetry:null,waitStartedAt:0});
       } else pending.push({...item,repeatRemaining:remaining,status:"pending",submission:null,responseRetry:null,waitStartedAt:0});
     }
@@ -5642,7 +5664,12 @@
         && !state.scopeSwitching && !state.scheduledSendActive && state.rolloverJournal?.id===journal.id
         && state.scopeKey===journal.scope && getScopeKeyForLocation()===journal.scope && location.pathname===journal.sourcePath;
       if (!sourceCurrent() || state.rolloverId!==journal.id) return blockRollover("source-state-changed");
-      if(!compatibleRolloverDraft(target,source)) return blockRollover("target-draft-occupied");
+      if(!compatibleRolloverDraft(target,source)) {
+        const result=await sendExtensionMessage({type:"CQS_ROLLOVER_ARCHIVE_DRAFT",id:journal.id});
+        if(!result?.ok || !sourceCurrent() || !compatibleRolloverDraft(await storageGet("draft-tab:"+state.tabId),source))
+          return blockRollover(result?.reason||"target-draft-occupied");
+        captureQueueDiagnostic("occupied-draft-archived","rollover-draft-isolated","rollover");
+      }
       // Rate limit persisted across reloads if the browser returns to source.
       if(stored.sameTabNavigationAt>0 && Date.now()-stored.sameTabNavigationAt<15000) return false;
       // The validated journal and saved source contain the entire unsent

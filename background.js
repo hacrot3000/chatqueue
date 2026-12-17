@@ -1366,6 +1366,24 @@
   // Keep this pure validation identical in content and background.
   function interruptedExecutionReceipt(value) {
     const head=value?.queue?.[0], sent=head?.submission, ack=head?.bootstrapReceipt;
+    // A normal one-shot Start can hit a terminal native context limit.
+    // Its accepted receipt can retain the pre-migration draft route.
+    if(head?.kind==="rollover" && !head.bootstrapPhase && !head.bootstrapReceipt
+      && head.id && head.text?.trim() && ["awaiting-response","uncertain"].includes(head.status)
+      && sent && sent.prepared!==true && /^user:(?:id|virtual):/.test(sent.acceptedUserKey||"")
+      && value.scopeKey?.startsWith("conversation:") && !value.rolloverDraft?.id && !value.rolloverTransfer?.id
+      && !value.userStopped && !["stopped","condition-met"].includes(value.pausedReason)
+      && (value.lastFailureCode||value.failureCode)==="conversation-length-limit"
+      && value.queue.length>=2 && value.queue.slice(1).every(item=>item.kind!=="rollover" && ["pending","waiting"].includes(item.status) && !item.submission)) {
+      const path=value.scopePath||value.savedPath||sent.path;
+      const route=String(path||"").match(/(?:^|\/)c\/([A-Za-z0-9_-]{8,})(?:\/|$)/);
+      const project=p=>String(p||"").match(/^\/g\/(g-p-[A-Za-z0-9_-]+)(?:\/|$)/)?.[1]||"";
+      const same=sent.scopeKey===value.scopeKey && sent.path===path;
+      const migrated=/^draft-tab:\d+$/.test(sent.scopeKey||"") &&
+        (project(path)?project(sent.path)===project(path):sent.path==="/" && /^\/c\//.test(path));
+      if(route && value.scopeKey==="conversation:"+route[1] && (same||migrated))
+        return {id:head.id,scope:value.scopeKey,path,userKey:sent.acceptedUserKey,ackKey:"",initialHandoff:true};
+    }
     if(!head || head.kind!=="rollover" || head.bootstrapPhase!=="execute"
       || head.text!=="hãy thực hiện" || !head.id || !["awaiting-response","uncertain"].includes(head.status)
       || !sent || sent.prepared===true || !ack || !value.scopeKey?.startsWith("conversation:")
@@ -1444,7 +1462,7 @@
     if(!value.queue.some(item=>item.kind==="rollover")) return !proof;
     const receipt=interruptedExecutionReceipt(value);
     return Boolean(receipt && proof && journal.scope===receipt.scope && journal.sourcePath===receipt.path
-      && ["id","scope","path","userKey","ackKey"].every(key=>proof[key]===receipt[key]));
+      && ["id","scope","path","userKey","ackKey","initialHandoff"].every(key=>proof[key]===receipt[key]));
   }
 
   // Old content scripts may still send this message during an upgrade.
@@ -1521,6 +1539,44 @@
     });
   }
 
+  // Preserve a conflicting draft under a separate non-executable key.
+  // Only an authorized source transaction may isolate its own tab's draft.
+  function archiveOccupiedRolloverDraft(message,sender) {
+    return withQueueLeaseMutation(async()=>withScheduleMutation(async()=>{
+      const tabId=senderTabId(sender),url=sender?.tab?.url||"",origin=trustedChatOrigin(url);
+      if(tabId<0||!origin||(sender.frameId!=null&&sender.frameId!==0)||!message?.id) return {ok:false,reason:"invalid-context"};
+      let path;
+      try {path=new URL(url).pathname;if(sender.url&&(trustedChatOrigin(sender.url)!==origin||new URL(sender.url).pathname!==path))return {ok:false,reason:"invalid-context"};}
+      catch(_) {return {ok:false,reason:"invalid-context"};}
+      const route=path.match(/^(?:\/g\/(g-p-[A-Za-z0-9_-]+)(?:\/[^/]+)?)?\/c\/([A-Za-z0-9_-]{8,})\/?$/);
+      if(!route) return {ok:false,reason:"source-project-unverified"};
+      const scope="conversation:"+route[2],draftScope="draft-tab:"+tabId;
+      const key=s=>"cqs_queue_sender_state_v5:"+encodeURIComponent(s);
+      const journalKey="cqs_rollover_tab_v1:"+tabId;
+      const data=await queueLeaseStorage.get([key(scope),key(draftScope),journalKey,SCHEDULE_STORAGE_KEY]);
+      const source=data?.[key(scope)],draft=data?.[key(draftScope)],journal=data?.[journalKey],schedule=data?.[SCHEDULE_STORAGE_KEY];
+      if(!source||source.scopeKey!==scope||source.rolloverId!==message.id||source.pausedReason!=="error"
+        ||!source.queue?.length||journal?.id!==message.id||journal.scope!==scope||journal.sourcePath!==path
+        ||journal.project!==(route[1]||"standalone")||journal.navigationIntent!==true
+        ||(!route[1]&&(source.standaloneRolloverConfirmed!==true||journal.standaloneConfirmed!==true))
+        ||!rolloverSourceHandoffAllowed(source,journal)
+        ||(journal.binding&&(journal.binding.scope!==scope||journal.binding.raw!==source.newConversationMessage||journal.binding.autoStopEnabled!==(source.autoStopEnabled===true))))
+        return {ok:false,reason:"source-plan-invalid"};
+      const {leases}=await readQueueLeaseState();
+      if(leases[scope]||leases[draftScope]) return {ok:false,reason:"transfer-lock-unavailable"};
+      const items=Array.isArray(schedule?.items)?schedule.items:[];
+      const orphaned=items.filter(item=>item?.scopeKey===draftScope);
+      if(orphaned.some(item=>item.status==="firing")) return {ok:false,reason:"draft-schedule-firing"};
+      if(draft==null&&!orphaned.length) return {ok:true};
+      const archiveKey="cqs_orphaned_tab_queue_v1:"+tabId+":"+makeToken();
+      const writes={[archiveKey]:{tabId,archivedAt:Date.now(),reason:"occupied-rollover-draft",draft:draft??null,scheduledItems:orphaned},[key(draftScope)]:null};
+      if(orphaned.length) writes[SCHEDULE_STORAGE_KEY]={...schedule,updatedAt:Date.now(),items:items.filter(item=>item?.scopeKey!==draftScope)};
+      await queueLeaseStorage.set(writes);
+      for(const item of orphaned) {try {await api.alarms?.clear?.(scheduleAlarmName(item.id));}catch(_) {}}
+      return {ok:true,archived:true};
+    }));
+  }
+
   function queueLeaseReply(task) {
     return Promise.resolve(task).catch(() => ({ok:false,reason:"lease-storage-unavailable",retryAfterMs:3000}));
   }
@@ -1535,6 +1591,9 @@
     }
     if (message.type === "CQS_ROLLOVER_CLEAN_TAB") {
       return queueLeaseReply(openRolloverCleanTab(message,sender));
+    }
+    if (message.type === "CQS_ROLLOVER_ARCHIVE_DRAFT") {
+      return queueLeaseReply(archiveOccupiedRolloverDraft(message,sender));
     }
     if (message.type === "CQS_ROLLOVER_RECOVER_PENDING") {
       return queueLeaseReply(recoverPendingRollover(message,sender));

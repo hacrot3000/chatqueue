@@ -780,7 +780,7 @@ async function runChecks(read, URLCtor = URL) {
   check("handoff failure cannot trigger recursive rollover",rollover.planRollover({...savedRollover,queue:[{kind:"rollover",text:"handoff"}]},"fixture","draft-tab:12")===null);
   check("new conversation prompt persists",(()=>{restore({newConversationMessage:"handoff",queue:[{text:"x",kind:"rollover"}]});return state.newConversationMessage==="handoff"&&state.queue[0].kind==="rollover"})());
   check("handoff prompt not mirrored into DOM attributes",!content.includes("dataset.cqsSaved")&&content.includes("rolloverInputState = new WeakMap()"));
-  check("retry at length limit does not reset uncertain items",content.indexOf("await retryConversationRollover();")<content.indexOf('const uncertain = state.queue.filter'));
+  check("retry at length limit does not reset uncertain items",content.indexOf("await retryConversationRollover(true);")>=0&&content.indexOf("await retryConversationRollover(true);")<content.indexOf('const uncertain = state.queue.filter'));
   check("rollover settings persist under existing lease",content.includes("const lease=await acquireQueueLease(scope);")&&content.includes("await storageSet(state,scope)"));
   check("rollover uses migrated conversation scope after draft creation",content.includes("prepareConversationRollover(state.activeRunScope || runScope)"));
   const limitSource=extract(content,"  const LENGTH_NOTICE", "  function projectFromConversationPath(");
@@ -2182,6 +2182,50 @@ async function runChecks(read, URLCtor = URL) {
     check("manual new chat does not adopt prepared or unrelated journal",!applies(tx,oldScope,destination,true)&&!applies({...tx,sameTabNavigationAt:101},oldScope,destination,false)&&!applies({...tx,sameTabNavigationAt:101},"conversation:ijklmnop","/c/ijklmnop",true));
     check("source and explicitly navigated same-tab destination retain rollover",applies(tx,conv,tx.sourcePath,false)&&applies({...tx,sameTabNavigationAt:101},oldScope,destination,true));
     check("unknown tab handshake never reads queue storage",content.includes("if(!(await initializeTabContext()))")&&!content.includes('draft-tab:unknown'));
+  }
+
+  {
+    const src=extract(content,"  function interruptedExecutionReceipt(","  // Identical handoff-only draft settings");
+    const predicates=extract(content,"  function canRetryRolloverNavigation(","  async function checkRolloverRecovery(");
+    const f=new Function("normalizeRepeatRemaining","composeRolloverMessage","rolloverBindingMatches",src+predicates+";return {interruptedExecutionReceipt,rolloverSourceHandoffAllowed,interruptedExecutionSourceVerified,planRollover,canAutoStartLengthRollover,hasUntransferredRolloverWork};")(n=>n??1,v=>v.newConversationMessage,()=>true);
+    const validator=new Function(extract(bg,"  function interruptedExecutionReceipt(","  function openRolloverCleanTab(")+";return rolloverSourceHandoffAllowed;")();
+    const scope="conversation:abcdefgh",path="/g/g-p-test/c/abcdefgh",target="draft-tab:12";
+    const head={id:"rollover-old",kind:"rollover",text:"Start",repeatRemaining:1,status:"uncertain",submission:{scopeKey:"draft-tab:12",path:"/g/g-p-test/project",acceptedUserKey:"user:id:accepted:5:abcd",prepared:false}};
+    const tail={id:"q",text:"tiếp",status:"pending",submission:null,repeatRemaining:"unlimited"};
+    const value={scopeKey:scope,savedPath:path,pausedReason:"error",failureCode:"conversation-length-limit",newConversationMessage:"Start",queue:[head,tail],rolloverId:"fresh"};
+    const proof=f.interruptedExecutionReceipt(value),journal={id:"fresh",scope,sourcePath:path,interruptedExecution:proof};
+    const evidence={currentView:true,liveKey:"",nativeLengthAlert:true,busy:false,draft:false,latestAssistant:true};
+    check("nc3 accepted migrated initial Start has recovery proof",proof?.initialHandoff===true&&validator(value,journal)&&f.rolloverSourceHandoffAllowed(value,journal));
+    check("nc3 terminal alert permits retry despite formatted DOM mismatch",f.interruptedExecutionSourceVerified(value,proof,scope,path,evidence));
+    check("nc3 missing native alert or busy/draft/foreign view remains blocked",[{nativeLengthAlert:false},{busy:true},{draft:true},{currentView:false}].every(c=>!f.interruptedExecutionSourceVerified(value,proof,scope,path,{...evidence,...c})));
+    check("nc3 invalid or foreign receipt cannot authorize recovery",!f.interruptedExecutionReceipt({...value,queue:[{...head,submission:{...head.submission,path:"/g/g-p-other/project"}},tail]})&&!f.interruptedExecutionReceipt({...value,queue:[{...head,submission:{...head.submission,acceptedUserKey:""}},tail]}));
+    check("nc3 paused initial Start becomes eligible for automatic recovery",f.canAutoStartLengthRollover({...value,rolloverId:""},{node:{}},10000));
+    const plan=f.planRollover(value,journal.id,target,journal);
+    check("nc3 preserves old receipt and sends only fresh Start plus Unlimited tail",plan?.source.queue.length===1&&plan.source.queue[0].submission===head.submission&&plan.target.queue.length===2&&plan.target.queue[0].id==="rollover-fresh"&&plan.target.queue[1].repeatRemaining==="unlimited");
+    check("nc3 cannot repeat old archived handoff",!f.hasUntransferredRolloverWork(plan.source));
+  }
+  {
+    const scope="conversation:abcdefgh",path="/c/abcdefgh",draftScope="draft-tab:12",other="draft-tab:13";
+    const key=s=>"cqs_queue_sender_state_v5:"+encodeURIComponent(s),jkey="cqs_rollover_tab_v1:12",skey="schedules";
+    const source={scopeKey:scope,rolloverId:"tx",pausedReason:"error",standaloneRolloverConfirmed:true,newConversationMessage:"Start",queue:[{id:"q",repeatRemaining:"unlimited"}]};
+    const journal={id:"tx",scope,sourcePath:path,project:"standalone",navigationIntent:true,standaloneConfirmed:true};
+    const draft={scopeKey:draftScope,queue:[{id:"old",text:"preserve"}]},otherDraft={scopeKey:other,queue:[{id:"other"}]};
+    const oldSchedule={id:"old-s",scopeKey:draftScope,status:"scheduled"},otherSchedule={id:"other-s",scopeKey:other,status:"scheduled"};
+    const stored={[key(scope)]:source,[key(draftScope)]:draft,[key(other)]:otherDraft,[jkey]:journal,[skey]:{items:[oldSchedule,otherSchedule]}};
+    let leases={},writes=0;const cleared=[];
+    const env={withQueueLeaseMutation:fn=>fn(),withScheduleMutation:fn=>fn(),senderTabId:s=>s.tab.id,trustedChatOrigin:u=>u.startsWith("https://chatgpt.com/")?"https://chatgpt.com":"",
+      URL:class{constructor(url){this.pathname=url.slice("https://chatgpt.com".length);}},queueLeaseStorage:{get:async keys=>Object.fromEntries(keys.map(k=>[k,stored[k]])),set:async v=>{writes++;Object.assign(stored,v);}},
+      SCHEDULE_STORAGE_KEY:skey,readQueueLeaseState:async()=>({leases}),rolloverSourceHandoffAllowed:()=>true,makeToken:()=>"fixture",api:{alarms:{clear:async id=>cleared.push(id)}},scheduleAlarmName:id=>id};
+    const archive=new Function(...Object.keys(env),extract(bg,"  function archiveOccupiedRolloverDraft(","  function queueLeaseReply(")+";return archiveOccupiedRolloverDraft;")(...Object.values(env));
+    const sender={tab:{id:12,url:"https://chatgpt.com"+path},url:"https://chatgpt.com"+path,frameId:0};
+    check("nc2 wrong journal cannot archive draft",!(await archive({id:"foreign"},sender)).ok&&writes===0);
+    leases[draftScope]={tabId:12};check("nc2 active draft lease is protected",!(await archive({id:"tx"},sender)).ok&&writes===0);leases={};
+    stored[skey].items=[{...oldSchedule,status:"firing"},otherSchedule];check("nc2 active scheduled send is protected",!(await archive({id:"tx"},sender)).ok&&writes===0);
+    stored[skey].items=[oldSchedule,otherSchedule];
+    check("nc2 occupied draft safely archived for same-tab rollover",(await archive({id:"tx"},sender)).ok&&stored[key(draftScope)]===null&&writes===1);
+    check("nc2 source journal Unlimited queue and other tab unchanged",stored[key(scope)]===source&&source.queue[0].repeatRemaining==="unlimited"&&stored[jkey]===journal&&stored[key(other)]===otherDraft);
+    check("nc2 archived draft and schedule preserved without automatic execution",stored["cqs_orphaned_tab_queue_v1:12:fixture"].draft===draft&&stored["cqs_orphaned_tab_queue_v1:12:fixture"].scheduledItems[0]===oldSchedule&&stored[skey].items[0]===otherSchedule&&cleared[0]==="old-s");
+    check("nc2 archiving is idempotent",(await archive({id:"tx"},sender)).ok&&writes===1);
   }
   const manifest=JSON.parse(load("manifest.json"));
   check("no cookie or webRequest permission",!manifest.permissions.includes("cookies")&&!manifest.permissions.includes("webRequest"));
