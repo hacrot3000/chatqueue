@@ -5594,34 +5594,15 @@
   }
 
   function navigateConversationRollover() {
-    const journal = state.rolloverJournal;
-    if (!journal?.id || journal.id !== state.rolloverId || location.pathname !== journal.sourcePath) return;
-    // A persisted clean-route journal already authorized this transfer.
-    // The old warning can disappear after reload or manual interaction.
-    if (journal.cleanProjectRoute===true) {
-      void navigateCleanRollover(journal);
-      return;
-    }
-    const notice = findConversationLimitNotice();
-    if (!journal.timeoutRecovery && normalizeText(getComposerText())) return blockRollover("source-draft");
-    if (!journal.timeoutRecovery && rolloverSourceBusy(notice)) return blockRollover("source-busy");
-    if (!journal.timeoutRecovery && !notice) return blockRollover("notice-missing");
-    if (notice.button) {
-      if (state.rolloverNavigationAttempts>=3) return blockRollover("navigation-not-confirmed");
-      state.rolloverNavigationAttempts=(state.rolloverNavigationAttempts||0)+1;
-      state.rolloverNavigationAt=Date.now(); state.rolloverBlock=""; notice.button.click(); return;
-    }
-    // Only use a same-origin project link actually present on the page.
-    const links = [...document.querySelectorAll("a[href]")].filter(a => {
-      try { const u=new URL(a.href); return u.origin===location.origin && isVerifiedProjectDraft(u.pathname,journal.project) && isVisible(a) && !isCqsUi(a); } catch (_) { return false; }
-    });
-    if (links.length) { state.rolloverNavigationAt=Date.now(); state.rolloverBlock=""; links[0].click(); return; }
-    blockRollover("project-link-missing");
-    showToast("Open a new chat in the same project. The original queue is safely paused.", {duration:8000});
+    const journal=state.rolloverJournal;
+    if (!journal?.id || journal.id!==state.rolloverId || location.pathname!==journal.sourcePath) return;
+    // Never click native New chat or request a new browser tab.
+    return navigateCleanRollover(journal);
   }
 
   async function navigateCleanRollover(journal) {
-    if (state.rolloverRecovering || state.storageFault || state.running || state.userStopped || state.rolloverJournal?.id!==journal.id) return;
+    if (state.rolloverRecovering || state.storageFault || state.running || state.userStopped || state.abort
+      || state.scopeSwitching || state.scheduledSendActive || state.rolloverJournal?.id!==journal.id) return;
     state.rolloverRecovering=true;
     state.rolloverNavigationAt=Date.now();
     try {
@@ -5630,9 +5611,13 @@
       if (!validRolloverJournal(stored) || stored.id!==journal.id || !planRollover(source||{},journal.id,"draft-tab:"+state.tabId,stored))
         return blockRollover("source-plan-invalid");
       const notice=findConversationLimitNotice();
-      if (state.storageFault || state.userStopped || state.rolloverJournal?.id!==journal.id || state.scopeKey!==journal.scope
-        || getScopeKeyForLocation()!==journal.scope || location.pathname!==journal.sourcePath)
-        return blockRollover("source-state-changed");
+      const sourceCurrent=()=>!state.storageFault && !state.userStopped && !state.abort && !state.running
+        && !state.scopeSwitching && !state.scheduledSendActive && state.rolloverJournal?.id===journal.id
+        && state.scopeKey===journal.scope && getScopeKeyForLocation()===journal.scope && location.pathname===journal.sourcePath;
+      if (!sourceCurrent()) return blockRollover("source-state-changed");
+      if(!compatibleRolloverDraft(target,source)) return blockRollover("target-draft-occupied");
+      // Rate limit persisted across reloads if the browser returns to source.
+      if(stored.sameTabNavigationAt>0 && Date.now()-stored.sameTabNavigationAt<15000) return false;
       // The validated journal and saved source contain the entire unsent
       // command. Remove only the exact extension-owned pre-click draft,
       // never an edited/manual draft or one with attachments.
@@ -5646,40 +5631,24 @@
         clearComposerIfMatches(head.text);
         captureQueueDiagnostic("timeout-owned-draft-cleared","response-timeout-rollover","before-send");
       }
-      if (journal.timeoutRecovery || !compatibleRolloverDraft(target,source) || !notice || normalizeText(getComposerText()) || rolloverSourceBusy(notice)) {
-        if(await openCleanRolloverTab(journal)) return;
-        // A browser/container may reject tabs.create. The same verified
-        // route remains safe when there is no local draft to overwrite.
-        if(!journal.timeoutRecovery || !compatibleRolloverDraft(target,source)
-          || normalizeText(getComposerText()) || manualPasteBlocksComposer()) return;
-      }
-      const next={...stored,fallbackAt:Date.now()};
+      // Timeout may leave the old generating response behind, but never
+      // discard manually edited text, attachments or dictation.
+      const composerSafe=()=>!normalizeText(getComposerText()) && !manualPasteBlocksComposer()
+        && !rolloverComposerHasAttachments() && !getActiveDictationControl() && !getTranscriptionIndicator();
+      if(!composerSafe()) return blockRollover("source-draft");
+      if(!journal.timeoutRecovery && rolloverSourceBusy(notice)) return blockRollover("source-busy");
+      const next={...stored,cleanProjectRoute:true,fallbackAt:Date.now(),sameTabNavigationAt:Date.now()};
+      const destination=rolloverProjectPath(next);
+      if(!destination) return blockRollover("target-project-unverified");
       if (!(await storageWriteKey(rolloverJournalKey(),next))) return;
       state.rolloverJournal=next;
-      const liveNotice=findConversationLimitNotice();
-      if((!journal.timeoutRecovery && (!liveNotice || rolloverSourceBusy(liveNotice))) || state.storageFault || state.userStopped || state.scopeKey!==journal.scope
-        || getScopeKeyForLocation()!==journal.scope || location.pathname!==journal.sourcePath
-        || normalizeText(getComposerText()) || (journal.timeoutRecovery && manualPasteBlocksComposer())) return blockRollover("source-state-changed");
+      if(!sourceCurrent() || !composerSafe() || (!journal.timeoutRecovery && rolloverSourceBusy(findConversationLimitNotice())))
+        return blockRollover("source-state-changed");
       state.rolloverNavigationAt=Date.now();
       state.rolloverNavigationAttempts++;
       state.rolloverBlock="";
-      location.assign(rolloverProjectPath(next));
+      location.assign(destination);
     } finally {state.rolloverRecovering=false;renderUi();}
-  }
-
-  async function openCleanRolloverTab(journal,manual=false) {
-    // One automatic clean-tab attempt per journal; explicit Recover can retry.
-    if (!manual && journal.cleanTabAttempted) return blockRollover("clean-tab-route-unverified");
-    const result=await sendExtensionMessage({type:"CQS_ROLLOVER_CLEAN_TAB",id:journal.id,manual});
-    if (!result?.ok) return blockRollover(result?.reason||"clean-tab-unavailable");
-    state.rolloverJournal=null;
-    state.rolloverBlock="";
-    state.autoRunArmed=false;
-    // A successful tab creation is not a committed transfer. The source
-    // rolloverId blocks sending; do not masquerade as a manual Stop.
-    if(state.scopeKey!==journal.scope && state.queue.length) state.userStopped=true;
-    showToast("Continuation tab opened; waiting for queue transfer confirmation.",{duration:8000});
-    return true;
   }
 
   async function recoverConversationRollover(targetScope) {
@@ -5895,7 +5864,6 @@
   function canRetryRolloverNavigation(value,notice,now=Date.now()) {
     const journal=value.rolloverJournal;
     return Boolean(journal?.id && journal.id===value.rolloverId && (notice || journal.timeoutRecovery || journal.cleanProjectRoute===true)
-      && (journal.cleanProjectRoute===true || notice?.button)
       && (!value.rolloverNavigationAt || now-value.rolloverNavigationAt>=5000)
       && (value.rolloverNavigationAttempts||0)<3);
   }
@@ -6064,11 +6032,8 @@
       && !getActiveDictationControl() && !getTranscriptionIndicator()
       && (state.queue.length || state.queueStartAt || state.rolloverDraft?.id || state.scheduleItems.length
         || (location.pathname==="/" && (normalizeText(getComposerText()) || !canFallbackToProject(state.rolloverJournal,location.pathname))))) {
-      if (Date.now() >= (state.rolloverCleanRetryAt||0)) {
-        state.rolloverCleanRetryAt=Date.now()+30000;
-        state.rolloverRecovering=true;
-        try {await openCleanRolloverTab(state.rolloverJournal);} finally {state.rolloverRecovering=false;renderUi();}
-      }
+      // Keep the journal; an occupied draft must never spawn a new tab.
+      blockRollover("target-draft-occupied");
       return;
     }
     const blankAllocated = canRecoverBlankRolloverRoute(state.rolloverJournal,location.pathname,state.rolloverNavigationAt)
@@ -6099,15 +6064,10 @@
   // into an existing conversation or overwrite a destination draft queue.
   async function openRolloverProject(manual,returnToSource=false) {
     if (manual && !returnToSource && normalizeText(getComposerText())) await recoverCarriedRolloverDraft();
-    // Explicit Recover can preserve occupied/foreign drafts and existing chats
-    // verbatim by opening a clean destination instead of overwriting them.
-    if (manual && !returnToSource && !state.running && !state.runPromise && !state.storageFault
-      && !state.scopeSwitching && !state.rolloverRecovering && !state.queueStartEditing && !state.scheduledSendActive
-      && validRolloverJournal(state.rolloverJournal) && (normalizeText(getComposerText())
-        || (isDraftScope(state.scopeKey) && (state.queue.length || state.queueStartAt || state.rolloverDraft?.id || state.scheduleItems.length))
-        || (isConversationScope(state.scopeKey) && location.pathname!==state.rolloverJournal.sourcePath))) {
-      state.rolloverRecovering=true;
-      try {await openCleanRolloverTab(state.rolloverJournal,true);} finally {state.rolloverRecovering=false;renderUi();}
+    // Manual Recover also uses the existing source tab.
+    if(manual && !returnToSource && state.rolloverJournal?.id && state.scopeKey===state.rolloverJournal.scope
+      && location.pathname===state.rolloverJournal.sourcePath) {
+      await navigateCleanRollover(state.rolloverJournal);
       return;
     }
     if (state.storageFault || state.running || state.runPromise || state.scopeSwitching || state.queueStartEditing
