@@ -514,6 +514,7 @@
       autoStopEnabled: value.autoStopEnabled === true,
       useCurrentModel: value.useCurrentModel === true,
       rolloverId: String(value.rolloverId || ""),
+      rolloverLengthRecovery: value.rolloverId && value.rolloverLengthRecovery?.transactionId===value.rolloverId ? value.rolloverLengthRecovery : null,
       rolloverTransfer: value.rolloverTransfer?.sourceScope===normalizedScopeKey ? value.rolloverTransfer : null,
       standaloneRolloverConfirmed: value.standaloneRolloverConfirmed===true,
       rolloverDraft: value.rolloverDraft?.id && (normalizedScopeKey.startsWith("draft-tab:") || value.queue[0]?.kind==="rollover" && !value.rolloverDraft.acceptedUserKey) ? value.rolloverDraft : null,
@@ -584,6 +585,7 @@
     state.autoStopEnabled = saved.autoStopEnabled === true;
     state.useCurrentModel = saved.useCurrentModel === true;
     state.rolloverId = String(saved.rolloverId || "");
+    state.rolloverLengthRecovery=saved.rolloverLengthRecovery?.transactionId===state.rolloverId?saved.rolloverLengthRecovery:null;
     state.rolloverTransfer = saved.rolloverTransfer?.id && saved.rolloverTransfer.sourceScope===saved.scopeKey ? saved.rolloverTransfer : null;
     state.standaloneRolloverConfirmed=saved.standaloneRolloverConfirmed===true;
     state.rolloverDraft = saved.rolloverDraft?.id ? saved.rolloverDraft : null;
@@ -4548,7 +4550,7 @@
       const uncertain = state.queue.filter(item => item.status === "uncertain");
       if (uncertain.length) {
         if (!window.confirm(tr("請確認這些訊息尚未送出，再重新發送。", "Some messages may already have been sent. Confirm that you checked the conversation and want to retry them."))) return;
-        for (const item of uncertain) { item.status = "pending"; item.submission=null; }
+        for (const item of uncertain) { item.status = "pending"; item.submission=null; item.waitStartedAt=0; }
       }
       state.pausedReason = "";
       state.lastError = "";
@@ -5147,9 +5149,9 @@
       } else pending.push({...item,repeatRemaining:remaining,status:"pending",submission:null,responseRetry:null,waitStartedAt:0});
     }
     return {
-      source: {...saved, rolloverId:"", queue:retained, pausedReason:"error", failureCode:"conversation-length-limit", queueStartAt:0,
+      source: {...saved, rolloverId:"", rolloverLengthRecovery:null, queue:retained, pausedReason:"error", failureCode:"conversation-length-limit", queueStartAt:0,
         rolloverTransfer:{id,sourceScope:saved.scopeKey||marker?.scope||"",targetScope:newScope,movedCount:pending.length,retainedCount:retained.length,at:Date.now()}},
-      target: {...saved, scopeKey:newScope, conversationId:"", savedPath:"", rolloverId:"", rolloverTransfer:null, pausedReason:"", failureCode:"", autoStopEnabled:saved.autoStopEnabled===true,
+      target: {...saved, scopeKey:newScope, conversationId:"", savedPath:"", rolloverId:"", rolloverLengthRecovery:null, rolloverTransfer:null, pausedReason:"", failureCode:"", autoStopEnabled:saved.autoStopEnabled===true,
         queue:[{id:"rollover-"+id,text,kind:"rollover",repeatRemaining:1,status:"pending",submission:null},...pending]},
     };
   }
@@ -5495,11 +5497,12 @@
     if(prior?.id) return blockRollover("transfer-already-pending");
     const journal = {id, scope, project, sourcePath:location.pathname, createdAt:Date.now(), navigationIntent:true, cleanProjectRoute:true, binding:makeRolloverBinding(state,scope), ...(timeout?{timeoutRecovery:timeout}:{}), ...(lengthRecovery?{lengthRecovery}:{}), ...(execution?{interruptedExecution:execution}:{}), ...(project==="standalone"?{standaloneConfirmed:true}:{})};
     state.rolloverId = id;
+    state.rolloverLengthRecovery=lengthRecovery?{transactionId:id,proof:lengthRecovery}:null;
     if (!(await storageSet(state,scope))) return false;
     const persisted=await storageGet(scope);
     if(!persisted || persisted.scopeKey!==scope || persisted.rolloverId!==id || !rolloverBindingMatches(persisted,journal) || !rolloverSourceHandoffAllowed(persisted,journal)
       || state.scopeKey!==scope || getScopeKeyForLocation()!==scope || state.storageFault || state.abort) {
-      state.rolloverId="";await storageSet(state,scope);return blockRollover("source-plan-invalid");
+      state.rolloverId="";state.rolloverLengthRecovery=null;await storageSet(state,scope);return blockRollover("source-plan-invalid");
     }
     if (!(await storageWriteKey(rolloverJournalKey(),journal))) return false;
     state.rolloverJournal = journal;
