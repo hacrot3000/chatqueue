@@ -133,35 +133,48 @@ async function runChecks(read, URLCtor = URL) {
   }
 
   {
-    // e1.json: timeout must leave only one active copy of the owned
-    // pre-click draft. Any manual edit or attachment must be preserved.
-    const scope="conversation:abcdefgh",path="/g/g-p-test/c/abcdefgh";
+    // Same-tab rollover: preserve durable source, navigate only after journal save.
+    const scope="conversation:abcdefgh",path="/g/g-p-test/c/abcdefgh",destination="/g/g-p-test/project";
     const journal={id:"tx",scope,sourcePath:path,timeoutRecovery:{id:"row"}};
     const makeHead=()=>({id:"row",status:"prepared",text:"tiếp tục",submission:{prepared:true,userKeyBefore:"u",assistantSignatureBefore:"a"}});
-    const fixture=async ({manual=false,attachments=false,changedSnapshot=false,accepted=false,invalidPlan=false,stopped=false}={})=>{
-      const head=makeHead(),savedHead=makeHead();let cleared=0,opened=0,diagnostics=0;
+    const fixture=async ({manual=false,attachments=false,changedSnapshot=false,accepted=false,invalidPlan=false,stopped=false,occupied=false,saveFail=false,changedDuringSave=false,limit=false,busy=false,priorNav=false,dictation=false,foreign=false}={})=>{
+      const head=makeHead(),savedHead=makeHead();let cleared=0,opened=0,diagnostics=0,saved=0,reason="",order=[];
       if(changedSnapshot)savedHead.submission.userKeyBefore="other";
       if(accepted)head.submission.acceptedUserKey="accepted";
-      const state={queue:[head],scopeKey:scope,tabId:1,rolloverJournal:journal,userStopped:stopped};
-      let draft=manual?"manual edit":head.text;
-      const env={state,Date:{now:()=>1000},location:{pathname:path},rolloverJournalKey:()=>"journal",
-        storageReadKey:async()=>journal,storageGet:async()=>({queue:[savedHead]}),validRolloverJournal:()=>true,planRollover:()=>!invalidPlan,
-        findConversationLimitNotice:()=>null,getScopeKeyForLocation:()=>scope,blockRollover:()=>false,
-        ownsPreparedComposer:item=>draft===item.text,manualPasteBlocksComposer:()=>attachments,
+      const tx={...journal,...(limit?{timeoutRecovery:null}:{}),...(priorNav?{sameTabNavigationAt:9000}:{})};
+      const state={queue:[head],scopeKey:scope,tabId:1,rolloverId:tx.id,rolloverJournal:tx,userStopped:stopped,rolloverNavigationAttempts:0};
+      let draft=manual?"manual edit":limit?"":head.text;
+      const env={state,Date:{now:()=>10000},location:{pathname:path,assign:p=>{if(p!==destination)throw Error("wrong route");opened++;order.push("navigate");}},rolloverJournalKey:()=>"journal",
+        storageReadKey:async()=>tx,storageGet:async key=>key===scope?{queue:[savedHead]}:{queue:occupied?[{}]:[]},validRolloverJournal:()=>true,planRollover:()=>!invalidPlan,
+        findConversationLimitNotice:()=>limit?{}:null,getScopeKeyForLocation:()=>foreign?"conversation:other":scope,blockRollover:r=>{reason=r;return false;},
+        compatibleRolloverDraft:target=>!target.queue.length,normalizeText:v=>String(v||"").trim(),getComposerText:()=>draft,
+        ownsPreparedComposer:item=>draft===item.text,manualPasteBlocksComposer:()=>false,rolloverComposerHasAttachments:()=>attachments,
+        getActiveDictationControl:()=>dictation,getTranscriptionIndicator:()=>false,rolloverSourceBusy:()=>busy,
         clearComposerIfMatches:()=>{draft="";cleared++;},captureQueueDiagnostic:()=>diagnostics++,
-        openCleanRolloverTab:async()=>{opened++;return true;},renderUi:()=>{}};
-      const src=extract(content,"  async function navigateCleanRollover(","  async function openCleanRolloverTab(");
-      await new Function(...Object.keys(env),src+";return navigateCleanRollover;")(...Object.values(env))(journal);
-      return {cleared,opened,diagnostics,draft};
+        rolloverProjectPath:()=>destination,storageWriteKey:async()=>{saved++;order.push("save");if(changedDuringSave)draft="manual edit";return !saveFail;},renderUi:()=>{}};
+      const src=extract(content,"  async function navigateCleanRollover(","  async function recoverConversationRollover(");
+      await new Function(...Object.keys(env),src+";return navigateCleanRollover;")(...Object.values(env))(tx);
+      return {cleared,opened,diagnostics,draft,saved,reason,order,state};
     };
     const clean=await fixture();
-    check("verified timeout clears only owned pre-click draft before clean tab",clean.cleared===1&&clean.opened===1&&clean.diagnostics===1&&clean.draft==="");
-    for(const opt of [{manual:true},{attachments:true},{changedSnapshot:true},{accepted:true}]) {
+    check("verified timeout clears only owned pre-click draft and navigates same tab",clean.cleared===1&&clean.opened===1&&clean.diagnostics===1&&clean.draft===""&&clean.order.join(",")==="save,navigate"&&clean.state.rolloverId==="tx"&&clean.state.rolloverJournal.id==="tx");
+    for(const opt of [{manual:true},{attachments:true},{changedSnapshot:true},{accepted:true},{dictation:true}]) {
       const result=await fixture(opt);
-      check("unsafe source draft preserved: "+Object.keys(opt)[0],result.cleared===0&&result.opened===1&&result.draft!=="");
+      check("unsafe source draft preserved: "+Object.keys(opt)[0],result.cleared===0&&result.opened===0&&result.draft!==""&&result.reason==="source-draft");
     }
-    check("invalid durable plan does not clear or navigate",(await fixture({invalidPlan:true})).opened===0&&(await fixture({invalidPlan:true})).cleared===0);
-    check("manual Stop prevents draft cleanup and rollover",(await fixture({stopped:true})).opened===0&&(await fixture({stopped:true})).cleared===0);
+    for(const opt of [{invalidPlan:true},{stopped:true},{occupied:true},{foreign:true},{priorNav:true}]) {
+      const result=await fixture(opt);
+      check("unsafe navigation blocked: "+Object.keys(opt)[0],result.opened===0&&result.cleared===0);
+    }
+    check("journal write failure prevents navigation",(await fixture({saveFail:true})).opened===0);
+    check("manual edit during journal save prevents navigation",(await fixture({changedDuringSave:true})).opened===0);
+    check("timeout can leave an active response in old conversation",(await fixture({busy:true})).opened===1);
+    check("length limit navigates same tab",(await fixture({limit:true})).opened===1);
+    check("length limit waits for genuine activity",(await fixture({limit:true,busy:true})).opened===0);
+    const legacy=extract(bg,"  function openRolloverCleanTab(","  // Source remains the durable owner");
+    const reject=new Function(legacy+";return openRolloverCleanTab;")();
+    check("legacy background request cannot open tab",!(await reject({id:"tx",manual:true},{})).ok&&!legacy.includes("tabs.create")&&!bg.includes("api.tabs.create("));
+    check("content rollover has no tab-open path",!content.includes("openCleanRolloverTab(")&&!content.includes('type:"CQS_ROLLOVER_CLEAN_TAB"'));
   }
   {
     // connectionlimit.json: source stopped after tab creation, not commit.
@@ -207,18 +220,16 @@ async function runChecks(read, URLCtor = URL) {
     check("unrelated failure cannot create journal",!(await call()).ok&&writes===2);
     stored={[sourceKey]:{...source,failureCode:"conversation-length-limit",queue:[{...head,waitStartedAt:0}]}};
     check("durable length-limit failure restores journal",(await call()).status==="reclaimed"&&!stored[localKey].timeoutRecovery&&writes===3);
-    const state={scopeKey:scope,rolloverId:id,pausedReason:"error",queue:[head],rolloverJournal:journal};
+    const state={scopeKey:scope,rolloverId:id,pausedReason:"error",queue:[head],rolloverJournal:null};
     let response={ok:true,tabId:2},calls=0,dirty=0;
     const ce={state,Date:{now:()=>now},location:{pathname:path},isConversationScope:s=>s.startsWith("conversation:"),getScopeKeyForLocation:()=>scope,
       sendExtensionMessage:async()=>{calls++;return response;},showToast:()=>{},blockRollover:()=>false,renderUi:()=>{},markManagerDirty:()=>dirty++,
       validRolloverJournal:j=>j?.id===id,storageGet:async()=>({...source,rolloverId:"",rolloverTransfer:{id},queue:[]}),applySavedQueueState:v=>Object.assign(state,v)};
-    const cleanSrc=extract(content,"  async function openCleanRolloverTab(","  async function recoverConversationRollover(");
     const sourceSrc=extract(content,"  let sourceRolloverProbeAt=0;","  async function checkRolloverRecovery(");
-    const cf=new Function(...Object.keys(ce),cleanSrc+sourceSrc+";return {openCleanRolloverTab,recoverPendingSourceRollover};")(...Object.values(ce));
-    check("tab ACK never fakes manual Stop",await cf.openCleanRolloverTab({...journal,cleanTabAttempted:false})&&state.rolloverId===id&&!state.userStopped&&!state.rolloverJournal&&calls===1);
+    const cf=new Function(...Object.keys(ce),sourceSrc+";return {recoverPendingSourceRollover};")(...Object.values(ce));
     response={ok:true,status:"pending"};
-    check("source polls without sending",await cf.recoverPendingSourceRollover()&&state.rolloverId===id&&calls===2);
-    check("source probe rate limited",!await cf.recoverPendingSourceRollover()&&calls===2);
+    check("legacy source polls without sending or faking Stop",await cf.recoverPendingSourceRollover()&&state.rolloverId===id&&!state.userStopped&&calls===1);
+    check("source probe rate limited",!await cf.recoverPendingSourceRollover()&&calls===1);
     now+=15000;response={ok:true,status:"reclaimed",journal:{...journal,cleanTabAttempted:false}};
     check("reclaimed journal restores navigation",await cf.recoverPendingSourceRollover()&&state.rolloverJournal.id===id&&state.rolloverNavigationAttempts===0);
     state.rolloverJournal=null;now+=15000;response={ok:true,status:"committed"};
@@ -317,7 +328,7 @@ async function runChecks(read, URLCtor = URL) {
     const response=extract(content,"  async function waitForResponseFinished(","  async function sendScheduledText(");
     check("both before-send and after-send enforce hard deadline",wait.includes("throwIfQueueHardTimeout();")&&response.includes("throwIfQueueHardTimeout();"));
     check("expired response never calls same-chat resend or Stop handler",!response.includes("await handleResponseDeadline(")&&!response.includes("await stageResponseResend("));
-    check("timeout journal bypasses source DOM and opens clean background tab",content.includes("if (journal.timeoutRecovery || !compatibleRolloverDraft(target,source) || !notice")&&bg.includes("active:!journal.timeoutRecovery"));
+    check("timeout journal uses same-tab route without native busy gate",content.includes("if(!journal.timeoutRecovery && rolloverSourceBusy(notice))")&&content.includes("location.assign(destination)")&&!bg.includes("api.tabs.create("));
     check("paused expired watchdog retries use same rollover transaction",content.includes("await retryTimeoutRollover();return;")&&content.includes("prepareConversationRollover(scope,true)"));
     const serialized=new Function("state","location","safeFailureCode","normalizeRepeatRemaining",extract(content,"  function serializeQueueState(","  function storageSet(")+";return serializeQueueState;")({}, {pathname:path},v=>v||"",env.normalizeRepeatRemaining)(before,scope);
     const restored={};
@@ -823,9 +834,10 @@ async function runChecks(read, URLCtor = URL) {
   try {await waitFinish({},1000);} catch(error) {escapedWait=error instanceof actualAlert.funcs.ConversationLimitError;}
   check("after-send wait exits immediately on actual native alert",escapedWait);
   const navState={rolloverId:"fixture",rolloverJournal:{id:"fixture",sourcePath:"/g/g-p-test/c/abcdefgh"},rolloverNavigationAt:0,rolloverBlock:""};
-  const nav=new Function("state","location","normalizeText","getComposerText","rolloverSourceBusy","findConversationLimitNotice",extract(content,"  function navigateConversationRollover(","  async function recoverConversationRollover(")+";return navigateConversationRollover;")(navState,{pathname:navState.rolloverJournal.sourcePath},v=>v,()=>"",()=>false,actualAlert.funcs.findConversationLimitNotice);
+  let sameTabNavigation=0;
+  const nav=new Function("state","location","navigateCleanRollover",extract(content,"  function navigateConversationRollover(","  async function navigateCleanRollover(")+";return navigateConversationRollover;")(navState,{pathname:navState.rolloverJournal.sourcePath},j=>{if(j.id==="fixture")sameTabNavigation++;});
   nav();
-  check("persisted transfer journal leads to actual native Start new chat click",actualAlert.action.clicks===1&&navState.rolloverNavigationAt>0);
+  check("persisted legacy journal uses same-tab navigation, not native click",actualAlert.action.clicks===0&&sameTabNavigation===1);
   check("diagnostics include native alert type without message text",content.includes('lengthNativeAlert: Boolean(limitNotice?.node?.closest("aside[role=\'alert\']"))')&&content.includes('alerts: "[role=\'alert\']"'));
   // Work report: native accepted-prompt turn is complete; no assistant body.
   const workSource=extract(content,"  function isWorkComposer(","  function getAssistantCompletionControl(");
